@@ -1,0 +1,17 @@
+# build outputs and local object caches
+build/
+build_lin/
+builds/
+*.o
+*.exe
+*.log
+
+# local working lanes
+evidence/
+wine/
+persist/
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,0 +1,75 @@
+<div align="center">
+
+<img src="branplayer_icon.png" width="144" alt="BranPlayer icon">
+
+# BranPlayer
+
+A Windows 10/11 x64 media player written in C, uses its own from-scratch decoders written against the ISO/IEC and RFC specs.
+
+</div>
+
+Every codec in it is a clean-room implementation, written from the normative text: MP3 against ISO/IEC 11172-3 and 13818-3, AAC-LC against ISO/IEC 14496-3, Opus against RFC 6716, H.264 against ITU-T H.264 (ISO/IEC 14496-10), AV1 against the AV1 Bitstream & Decoding Process Specification v1.0.0 with Errata 1, JPEG against ISO/IEC 10918-1, the MP4 demuxer against ISO/IEC 14496-12, and the Ogg reader against RFC 3533 and RFC 7845. Nothing is ported from ffmpeg, libav, dav1d or libass, and nothing links against them either. Reference decoders were only ever used as black-box oracles to prove the output is bit-exact, and that is the standing rule in this codebase: every optimized path (SIMD, threading, whatever) must produce byte-identical output to the plain path, or it does not ship.
+
+The shell is custom drawn (no menu bar, red accent theme, album art reactive background glow), there is a live 32 band waveform analyzer, taskbar transport buttons and the Windows volume flyout do the right thing through the System Media Transport Controls, and seeking is exact-frame. Decoding is multithreaded, tile parallel AV1 entropy decode and frame threaded H.264, with runtime SIMD dispatch that picks AVX-512 or AVX2 paths when the hardware has them.
+
+On first launch the empty player sits on its icon with an open invite: drag and drop a file anywhere, press Ctrl+O, or pick Open file from the title bar menu.
+
+## Building
+
+The player itself runs on Windows, so from any platform you build the same Windows x64 exe with a mingw-w64 GCC. There is no cmake and no makefile, one shell script does the whole build:
+
+```sh
+bash tools/build_win.sh
+```
+
+You get `builds/1.0.0/BranPlayer_v1.0.0.exe`. The command takes no flags and needs no configuration: the optimization level, the codegen policy and the full link set the release build carries are decided inside the script, and it caches object files so a second build only recompiles what changed.
+
+### Windows
+
+Get w64devkit, a portable mingw-w64 toolchain with nothing to install. It also ships bash, which the build script runs under:
+
+https://github.com/skeeto/w64devkit/releases
+
+Download the w64devkit-x64 self extracting archive, run it, open w64devkit.exe that appears in the unpacked folder (that is a terminal with the compiler on PATH), cd into this repo, run the build command above. The script also finds w64devkit on its own if you installed it into `%LOCALAPPDATA%\Programs\w64devkit`, or any `x86_64-w64-mingw32-gcc` that is already on your PATH.
+
+### Linux
+
+The mingw-w64 cross compiler from your package manager:
+
+```sh
+sudo apt install mingw-w64        # Debian, Ubuntu (https://packages.debian.org/stable/mingw-w64)
+sudo dnf install mingw64-gcc      # Fedora
+sudo pacman -S mingw-w64-gcc      # Arch
+```
+
+Then run the build command above, the script finds `x86_64-w64-mingw32-gcc` on PATH. If you would rather not install with root, unpack the Debian mingw-w64 toolchain anywhere and run `bash tools/build_lin_local.sh`; it finds the toolchain tree by itself (or set `TC=` to its location).
+
+The toolchain project itself: https://www.mingw-w64.org/
+
+### macOS
+
+Homebrew's mingw-w64:
+
+```sh
+brew install mingw-w64
+```
+
+Homebrew is at [brew.sh](https://brew.sh) and the formula page is [mingw-w64](https://formulae.brew.sh/formula/mingw-w64). Then run the build command above, same as on Linux.
+
+## File support
+
+| | what plays |
+|---|---|
+| Audio | MP3 (MPEG-1/2/2.5 Layer III), AAC-LC, Opus, WAV (16 bit PCM) |
+| Video | H.264, AV1, MJPEG |
+| Containers | MP4 (.mp4, .m4v), M4A, MKV, WebM, Ogg (.ogg, .opus) |
+| Subtitles | ASS/SSA, SRT, WebVTT and tx3g embedded in the container |
+| Playlists | .branpl, BranPlayer's own playlist format (embeds the tracks, stays seekable) |
+
+The ASS renderer is written from scratch too, and MKV font attachments get registered at open, so releases that ship their fonts render the way the subber intended. Album covers are JPEG only, pulled from ID3v2 APIC frames (2.2/2.3/2.4) and decoded by the in-house JPEG decoder; a PNG cover is ignored.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE).
+
+Maintained by [@msterbranplayz1](https://github.com/msterbranplayz1).

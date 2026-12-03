@@ -1,0 +1,24 @@
+/* BranPlayer resource script.  Keep the four version fields in step with
+ * BRAN_PLAYER_VERSION in player_win32.c -- build_win.sh checks it. */
+1 ICON "app.ico"
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "ProductName", "BranPlayer"
+      VALUE "FileDescription", "BranPlayer"
+      VALUE "FileVersion", "1.0.0"
+      VALUE "ProductVersion", "1.0.0"
+      VALUE "InternalName", "BranPlayer"
+      VALUE "OriginalFilename", "BranPlayer_v1.0.0.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 0x04B0
+  END
+END
