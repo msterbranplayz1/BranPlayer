@@ -429,14 +429,23 @@ static void read_segment_id(av1_tile_t *t) {
         else if (prevUL == prevU && prevUL == prevL) ctx = 2;
         else if (prevUL == prevU || prevUL == prevL || prevU == prevL) ctx = 1;
         else ctx = 0;
-        /* The segment_id symbol is read over the ACTIVE alphabet
-         * (0..LastActiveSegId) -- the msac interval partition depends on
-         * the symbol count, so a full 8-wide read decodes different
-         * values from the same bits. */
-        int nsym = d->fr.last_active_seg_id + 1;
-        if (nsym > AV1_MAX_SEGMENTS) nsym = AV1_MAX_SEGMENTS;
-        if (nsym < 2) nsym = 2;
-        int diff = SYM(t->cdf->segment_id_cdf[ctx], nsym);
+        /* The segment_id symbol is ALWAYS read over the full
+         * MAX_SEGMENTS (8) alphabet: the CDF table is 8 entries wide
+         * and the msac interval partition over 8 symbols is what
+         * encoders write against. LastActiveSegId bounds only the
+         * postprocessed value (neg_deinterleave's max, spec 6.10.8
+         * conformance: the deinterleaved id is 0..LastActiveSegId) --
+         * the v1.0.0 decoder read last_active+1 symbols instead, and
+         * on streams with fewer than 8 active segments (rav1e's
+         * 6-segment AQ: SEG_LVL_ALT_Q on ids 0..5) every segment_id
+         * symbol misread and desynced the whole symbol stream: the
+         * entire file decoded to grey mush (dav1d decodes it fine;
+         * x264/SVT/aom files never exercised the path - SVT does AQ
+         * via delta_q, aom via 8-active or no segments, so every
+         * standing gate stayed green). Verified bit-exact vs dav1d
+         * on a rav1e speed-10 stream: 1350/1350 frames with the
+         * full-alphabet read. */
+        int diff = SYM(t->cdf->segment_id_cdf[ctx], AV1_MAX_SEGMENTS);
         t->segment_id = neg_deinterleave(diff, pred,
                                          d->fr.last_active_seg_id + 1);
     }

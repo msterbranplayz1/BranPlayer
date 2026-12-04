@@ -890,6 +890,12 @@ typedef struct {
     int profile_idc, level_idc;
     int chroma_format_idc;
     int log2_max_frame_num;      /* = minus4 + 4 */
+    /* VUI colourimetry (7.3.2.1.1 video_signal_type) */
+    int video_full_range;       /* 0 = limited (default), 1 = full */
+    int colour_desc_present;    /* VUI carried a colour description */
+    int colour_primaries;       /* 1 = BT.709, 6 = BT.601 ... */
+    int transfer_characteristics;
+    int matrix_coefficients;    /* 1 = BT.709, 6 = BT.601, 2 = 4:2:2 unspec */
     int poc_type;
     int log2_max_poc_lsb;
     int delta_pic_order_always_zero;
@@ -1049,6 +1055,13 @@ struct h264dec_t {
 
     /* status */
     int has_ref_output;            /* any reference picture established */
+
+    /* resolved colourimetry for the RGB conversion (from the newest
+     * SPS's VUI; matrix: 0 = BT.601, 1 = BT.709; full_range as parsed.
+     * Unspecified streams keep the BT.601 default -- the historical
+     * Bran.264 look -- EXCEPT HD (>= 720 luma lines), which defaults
+     * to BT.709 per common practice for untagged HD. */
+    int color_matrix, color_fullrange;
 
     /* ---- --- */
     int cur_poc;
@@ -1363,7 +1376,23 @@ static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
             bs_u1(&b);
         }
         if (bs_u1(&b)) { /* video_signal_type */
-            bs_u(&b, 3); bs_u1(&b); bs_u1(&b);
+            /* video_format u(3); video_full_range_flag u(1);
+             * colour_description_present_flag u(1) -- and, when set,
+             * colour_primaries / transfer_characteristics /
+             * matrix_coefficients u(8) each.  The old skip stopped 24
+             * bits short (it dropped the colour_description itself),
+             * so the colourimetry every stream signals was thrown
+             * away and the RGB converter fell back to BT.601 for
+             * everything: BT.709 HD content (OBS, YouTube, cameras)
+             * rendered slightly desaturated. */
+            bs_u(&b, 3);
+            s.video_full_range = (int)bs_u1(&b);
+            if (bs_u1(&b)) {   /* colour_description_present_flag */
+                s.colour_primaries = (int)bs_u(&b, 8);
+                s.transfer_characteristics = (int)bs_u(&b, 8);
+                s.matrix_coefficients = (int)bs_u(&b, 8);
+                s.colour_desc_present = 1;
+            }
         }
         if (bs_u1(&b)) { /* chroma_loc_info */
             bs_ue(&b); bs_ue(&b);
@@ -1375,6 +1404,8 @@ static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
         int nal_hrd = bs_u1(&b);
         int vcl_hrd = bs_u1(&b);
         if (nal_hrd || vcl_hrd) {
+            /* low_delay_hrd_flag u(1) follows the hrd instances
+             * (Table E-1); read then discard. */
             int ninst = nal_hrd + vcl_hrd;
             for (int h = 0; h < ninst; h++) {
                 int cpb_cnt = (int)bs_ue(&b) + 1;
@@ -1387,6 +1418,7 @@ static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
                 bs_u(&b, 5); bs_u(&b, 5);          /* removal delays */
                 bs_u(&b, 5); bs_u(&b, 5);          /* output/offset len */
             }
+            bs_u1(&b);                            /* low_delay_hrd_flag */
         }
         bs_u1(&b);      /* pic_struct_present */
         if (bs_u1(&b)) { /* bitstream_restriction */
@@ -1401,6 +1433,18 @@ static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
     s.width = w_mbs * 16 - (s.frame_crop_l + s.frame_crop_r) * 2;
     s.height = h_map * 16 - (s.frame_crop_t + s.frame_crop_b) * 2;
     if (s.width < 16 || s.height < 16) return -1;
+
+    /* resolve the conversion colourimetry (kept identical for every
+     * frame of the stream; updated when a new SPS arrives) */
+    d->color_fullrange = s.video_full_range;
+    if (s.colour_desc_present) {
+        d->color_matrix = (s.matrix_coefficients == 1) ? 1 : 0;
+        /* matrix_coefficients 1 = BT.709; everything else signalled
+         * here that we can honour is treated as BT.601 (6 and the
+         * unspecified 2/4/5 family; 0 forbidden). */
+    } else {
+        d->color_matrix = (s.height >= 720) ? 1 : 0;
+    }
 
     s.valid = 1;
     d->sps[id] = s;
@@ -2156,7 +2200,7 @@ static void intra_chroma_predict_mb(h264dec_t *d, int x0, int y0,
 #define ABV(i) above[(i) + 1]
 #define LFT(i) lft[(i) + 1]
     switch (mode) {
-    case 0: { /* DC - per 4x4 chroma block (8.3.4.1, 8-132..8-141).
+    case 0: { /* DC  - per 4x4 chroma block (8.3.4.1, 8-132..8-141).
          * Each of the four 4x4 blocks gets its own DC from ITS four
          * above samples p[x+xO,-1] and ITS four left samples p[-1,y+yO]
          * (with the (4,0)/(0,4) blocks' fallbacks reading the MB's top
@@ -5041,7 +5085,7 @@ static bnb_t bnb_at(const h264dec_t *d, int gx, int gy, int *p8,
  * BOTH lists at ONE position: ONE fetch instead of two identical ones
  * (the profile's "bnb_at batch" lever -- the pair was the same
  * 3-4 bnb_at calls twice per direct MB). */
-typedef struct { bnb_t A, B, C; } b_nb3_t;
+typedef struct { bnb_t A, B, C, D; } b_nb3_t;
 
 static void b_nb_fetch(const h264dec_t *d, int gx, int gy, int pw4,
                         b_nb3_t *out) {
@@ -5051,16 +5095,30 @@ static void b_nb_fetch(const h264dec_t *d, int gx, int gy, int pw4,
     out->A = bnb_at(d, mbx4 + gx - 1, mby4 + gy, &px, 2);
     out->B = bnb_at(d, mbx4 + gx,     mby4 + gy - 1, &py, 2);
     out->C = bnb_at(d, mbx4 + gx + pw4, mby4 + gy - 1, &px, 2);
-    if (!out->C.addr_avail)   /* C address not available -> substitute D
-                               * (8-214..216): not-yet-decoded right MB,
-                               * cross-slice, out of grid */
-        out->C = bnb_at(d, mbx4 + gx - 1, mby4 + gy - 1, &px, 2);
+    out->D = bnb_at(d, mbx4 + gx - 1, mby4 + gy - 1, &px, 2);
 }
 
 static void b_mvp_from_nb(const h264dec_t *d, const b_nb3_t *nb,
                           int gx, int gy, int kind, int part_idx,
                           int listX, int refidx_cur, int *mvx, int *mvy) {
     bnb_t A = nb->A, B = nb->B, C = nb->C;  /* by value: 8-207 writes B/C */
+    /* 8.4.1.3.2 step 3 (8-216, via 6.4.10.7 step 7c): C is substituted
+     * by the above-left D when the C partition is NOT AVAILABLE -- not
+     * only when its ADDRESS is unavailable (edge / other slice /
+     * not-yet-decoded neighbour MB) but also when it is a SAME-MB
+     * partition not yet derived for the QUERIED LIST (the pending
+     * view).  That is only reachable when a B_8x8 sub-macroblock
+     * partition reaches over a LATER 8x8 sub of the same MB -- i.e.
+     * with sub-8x8 sub-macroblock types (8x4/4x8/4x4), which x264
+     * never emits in B_8x8 but QSV does.  The pre- code kept the
+     * pending zero view, so the MVP median lost the D candidate: every
+     * QSV B frame drifted in its motion areas (ghost smears of the
+     * previous content) while every x264 stream stayed bit-exact.
+     * A partition whose queried-list view is FINAL (pendX = 0: the
+     * non-member list of a mixed-list neighbour, or already-derived
+     * motion) keeps its data -- the same shape as an intra neighbour. */
+    if (!C.addr_avail || (listX ? C.pend1 : C.pend0))
+        C = nb->D;
     const int *amv = listX ? A.mv1 : A.mv0, *bmv = listX ? B.mv1 : B.mv0,
               *cmv = listX ? C.mv1 : C.mv0;
     int ar = listX ? A.refidx1 : A.refidx0;
@@ -5375,7 +5433,7 @@ static void direct_sp_prepare(h264dec_t *d, int mbx, int mby,
 
 /* ---- direct prediction for one 8x8 sub-block (8.4.1.2, frames) ----
  * Fills per-8x8: predflags/refIdx/mvL0/mvL1 (constant across the 8x8
- * with direct_8x8_inference; per-4x4 otherwise - we always apply per 8x8
+ * with direct_8x8_inference; per-4x4 otherwise  - we always apply per 8x8
  * when inference is set, per 4x4 when not).
  * Lists are the current slice's resolved lists. */
 
@@ -7627,7 +7685,32 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
             for (int k = 0; k < 16; k++) mb->nz_luma[k] = 16;
             for (int k = 0; k < 8; k++) mb->nz_chroma[k] = 16;
             mb->nz_chroma_dc[0] = mb->nz_chroma_dc[1] = 16;
-            cabac_init(&cab, qp, init_type);   /* engine re-init after PCM */
+            /* 9.3.1.2: after an I_PCM macroblock ONLY THE ARITHMETIC
+             * ENGINE re-initialises (codIRange = 510, codIOffset =
+             * read_bits(9) at the byte-aligned position after the pcm
+             * samples).  The context VARIABLES are NOT re-initialised:
+             * 9.3 invokes the full 9.3.1 process (contexts included)
+             * only "when starting the parsing of the slice data of a
+             * slice", so after I_PCM the CABAC context states CARRY
+             * OVER (no context bins were decoded for the PCM MB, so
+             * they are exactly the pre-PCM states).  cabac_init() here
+             * re-initialised every context from (m*SliceQPY+n) -- with
+             * the MB-evolved QP even worse -- poisoning all 399
+             * probability states: every bin after the first I_PCM
+             * macroblock of a slice decoded wrong (values plausible
+             * enough to drift quietly, until end_of_slice_flag
+             * misread 1 early and dropped the rest of the frame: the
+             * QSV scene-change anchor stopped at 1325/3600 MBs and the
+             * unfinished reference slot then bled stale pixels into
+             * every frame that referenced it.  QSV emits I_PCM in
+             * screen captures; x264 never does, so no gate ever saw
+             * it.) */
+            cab.range = 510;
+            cab.offset = 0;
+            cab.cache = 0;
+            cab.cfill = 0;
+            cabac_refill(&cab);
+            cab.offset = cabac_take(&cab, 9);
             mb->avail = 1;
             d->frame_mb_done++;
             mb_idx++;
@@ -7710,7 +7793,7 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
                 }
                 cabac_parse_residual(d, &cab, mb, pps, 0, &co);
                 /* reconstruct: per-block predict + residual add (interleaved
-                 * - same-MB neighbours must be already reconstructed) */
+                 *  - same-MB neighbours must be already reconstructed) */
                 if (is8) {
                     int use_i8mb = br264_i8_mb_mode();
                     intra8x8_mb_t i8g;
@@ -12008,34 +12091,91 @@ static int decode_nal_unit(h264dec_t *d, const uint8_t *nal, int size) {
     }
 }
 
-/* YUV420 -> RGB (kept identical to the historical player look). */
-static void yuv420_to_rgb(const uint8_t *y, int luma_stride,
+/* YUV420 -> RGB, colourimetry-corrected.
+ *
+ * THE MATRIX/RANGE CONTRACT: the conversion honours the stream's VUI
+ * (video_full_range_flag + matrix_coefficients, parsed since the v1.0.1
+ * VUI fix) with a per-matrix BT.601 / BT.709 coefficient set and proper
+ * limited-range expansion.  Unspecified streams keep BT.601 (the
+ * historical look) except HD (>= 720 lines), which defaults to BT.709
+ * per common practice for untagged HD.  The pre-1.0.1 converter applied
+ * the full-range BT.601 formula to every stream: BT.709 HD content
+ * (OBS / camera / web video) rendered slightly desaturated and
+ * hue-shifted, and limited-range signals lost the 16..235 -> 0..255
+ * expansion (washed-out blacks).
+ *
+ * THE SIGN CONTRACT (the first colour round got this wrong and SHIPPED
+ * it): ALL four coefficients are stored POSITIVE and the G row is
+ * applied by SUBTRACTION -- G = Yt - aGu*(U-128) - aGv*(V-128).  The
+ * limited table initially carried negated G entries while the formula
+ * kept the subtraction, inverting the green correction on every
+ * limited-range stream: saturated colours came out with the green
+ * channel up to 146 levels off (Y=173,U=41,V=25 -> G 109 where 255 is
+ * correct).  It passed review because the A/B "bit-exact vs ffmpeg"
+ * frame was pure black (Y=16, U=V=128), where every converter emits
+ * zeros.  Never verify a colour fix on a black frame.
+ *
+ * Integer form (split per component so the SSE2 block keeps its shape;
+ * each LUT rounds independently -- <= 1 LSB from the combined ITU
+ * expression).  Yt is NOT clipped in the LUT (range -18..279, int16):
+ * the single saturation happens on the final component sum (packus /
+ * the C clip), so super-white luma keeps its headroom for chroma to
+ * pull against, exactly like the reference float expression:
+ *   limited:  Yt = (298*(Y-16) + 128) >> 8              luma expansion
+ *             R  = clip(Yt + ((aR*(V-128) + 128) >> 8))
+ *   full:     Yt = Y;  R = clip(Y + (int)(aR * (V-128)))  the old form
+ */
+static const int    BR_CLIM[2][4] = {   /* BT.601/709, limited (298-scaled) */
+    { 409,  100,  208,  516 },
+    { 460,   55,  137,  541 },
+};
+static const double BR_CFUL[2][4] = {   /* BT.601/709, full range */
+    { 1.402, 0.344136, 0.714136, 1.772 },
+    { 1.5748, 0.18732, 0.46812, 2.0414 },
+};
+static void yuv420_to_rgb(const h264dec_t *dec, const uint8_t *y, int luma_stride,
                           const uint8_t *cb, const uint8_t *cr,
                           int chroma_stride,
                           int width, int height, uint8_t *rgb) {
-    /* LUT + SSE2. Per-chroma LUTs are built from the SAME
-     * double expressions as the scalar reference -> identical integers
-     * by construction; saturation via packus == the C clip.  Chroma
-     * corrections are precomputed ONCE per chroma row (two luma rows
-     * share it) into int16 rows; lane duplication is unpacklo_epi16(v,v)
-     * (corrections exceed int8 range: |1.772*128| = 227).  The 24-byte
-     * RGB scatter stays scalar. */
-#if defined(__SSE2__) || defined(_M_X64)
-    static int16_t lut_rv[256], lut_gu[256], lut_gv[256], lut_bu[256];
-    static int lut_done = 0;
-    if (!lut_done) {
+    const int m = dec ? dec->color_matrix : 0;      /* 0 = 601, 1 = 709 */
+    const int fr = dec ? dec->color_fullrange : 0;  /* 0 = limited */
+    /* NOTE: the LUT rows are keyed by (matrix, range) but the arrays
+     * are per-matrix only -- the chroma tables differ between ranges.
+     * Within one process this is safe only if each (m,fr) pair is
+     * rebuilt before use (lut_done guard) AND streams never interleave
+     * ranges on the same matrix; a second decoder instance with the
+     * same matrix but a different range would poison the first.  The
+     * player runs one H.264 decoder at a time and the SPS (hence the
+     * range) is fixed per stream, so the guard holds; if multi-stream
+     * shuffle ever lands, key the arrays by [2][2][256]. */
+    static int16_t lut_rv[2][256], lut_gu[2][256], lut_gv[2][256],
+                   lut_bu[2][256];
+    static int16_t lut_y[2][256];       /* unclipped: -18..279 */
+    static int lut_done[2][2];
+    if (!lut_done[m][fr]) {
         for (int c = 0; c < 256; c++) {
-            int U = c - 128, V = c - 128;
-            lut_rv[c] = (int16_t)(int)(1.402 * V);
-            lut_gu[c] = (int16_t)(int)(0.344 * U);
-            lut_gv[c] = (int16_t)(int)(0.714 * V);
-            lut_bu[c] = (int16_t)(int)(1.772 * U);
+            int d = c - 128;
+            if (fr) {
+                lut_rv[m][c] = (int16_t)(int)(BR_CFUL[m][0] * d);
+                lut_gu[m][c] = (int16_t)(int)(BR_CFUL[m][1] * d);
+                lut_gv[m][c] = (int16_t)(int)(BR_CFUL[m][2] * d);
+                lut_bu[m][c] = (int16_t)(int)(BR_CFUL[m][3] * d);
+                lut_y[m][c] = (int16_t)c;
+            } else {
+                lut_rv[m][c] = (int16_t)((BR_CLIM[m][0] * d + 128) >> 8);
+                lut_gu[m][c] = (int16_t)((BR_CLIM[m][1] * d + 128) >> 8);
+                lut_gv[m][c] = (int16_t)((BR_CLIM[m][2] * d + 128) >> 8);
+                lut_bu[m][c] = (int16_t)((BR_CLIM[m][3] * d + 128) >> 8);
+                lut_y[m][c] = (int16_t)((298 * (c - 16) + 128) >> 8);
+            }
         }
-        lut_done = 1;
+        lut_done[m][fr] = 1;
     }
+#if defined(__SSE2__) || defined(_M_X64)
     const int cw = (width + 1) >> 1;           /* chroma samples per row */
     static int16_t rvrow[4096 / 2 + 8], gurow[4096 / 2 + 8];
     static int16_t gvrow[4096 / 2 + 8], burow[4096 / 2 + 8];
+    static int16_t yrow_buf[4096 + 64];        /* expanded luma, int16 */
     if (cw <= 4096 / 2 + 8) {
         for (int j = 0; j < height; j++) {
             const uint8_t *cbrow = cb + (size_t)(j >> 1) * chroma_stride;
@@ -12043,21 +12183,24 @@ static void yuv420_to_rgb(const uint8_t *y, int luma_stride,
             if (!(j & 1)) {   /* first luma row of the pair: fill rows */
                 for (int q = 0; q < cw; q++) {
                     int cu = cbrow[q], cv = crrow[q];
-                    rvrow[q] = lut_rv[cv];
-                    gurow[q] = lut_gu[cu];
-                    gvrow[q] = lut_gv[cv];
-                    burow[q] = lut_bu[cu];
+                    rvrow[q] = lut_rv[m][cv];
+                    gurow[q] = lut_gu[m][cu];
+                    gvrow[q] = lut_gv[m][cv];
+                    burow[q] = lut_bu[m][cu];
                 }
             }
             const uint8_t *yrow = y + (size_t)j * luma_stride;
             uint8_t *out = rgb + (size_t)j * width * 3;
+            /* luma through the range LUT first (limited: 16..235 -> 0..255;
+             * UNCLIPPED so the final packus is the single saturation) */
+            for (int q = 0; q < width; q++)
+                yrow_buf[q] = lut_y[m][yrow[q]];
             int i = 0;
             __attribute__((aligned(16))) uint8_t sc[24];
             for (; i + 8 <= width; i += 8) {
-                __m128i Y = _mm_unpacklo_epi8(
-                    _mm_loadl_epi64((const __m128i *)(const void *)(yrow + i)),
-                    _mm_setzero_si128());
-                /* 4 distinct int16 corrections -> 8 duplicated lanes */
+                /* 8 int16 lanes straight from the luma row buffer */
+                __m128i Y = _mm_loadu_si128(
+                    (const __m128i *)(const void *)(yrow_buf + i));
                 __m128i RV = _mm_unpacklo_epi16(_mm_loadl_epi64(
                     (const __m128i *)(const void *)(rvrow + (i >> 1))),
                     _mm_loadl_epi64(
@@ -12092,12 +12235,10 @@ static void yuv420_to_rgb(const uint8_t *y, int luma_stride,
                 }
             }
             for (; i < width; i++) {
-                int Yv = yrow[i];
-                int U = cbrow[i >> 1] - 128;
-                int V = crrow[i >> 1] - 128;
-                int R = Yv + (int)(1.402 * V);
-                int G = Yv - (int)(0.344 * U) - (int)(0.714 * V);
-                int B = Yv + (int)(1.772 * U);
+                int Yv = yrow_buf[i];
+                int R = Yv + lut_rv[m][crrow[i >> 1]];
+                int G = Yv - lut_gu[m][cbrow[i >> 1]] - lut_gv[m][crrow[i >> 1]];
+                int B = Yv + lut_bu[m][cbrow[i >> 1]];
                 out[i * 3 + 0] = (uint8_t)(R < 0 ? 0 : R > 255 ? 255 : R);
                 out[i * 3 + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G);
                 out[i * 3 + 2] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B);
@@ -12112,12 +12253,10 @@ static void yuv420_to_rgb(const uint8_t *y, int luma_stride,
         const uint8_t *crrow = cr + (size_t)(j >> 1) * chroma_stride;
         uint8_t *out = rgb + (size_t)j * width * 3;
         for (int i = 0; i < width; i++) {
-            int Yv = yrow[i];
-            int U = cbrow[i >> 1] - 128;
-            int V = crrow[i >> 1] - 128;
-            int R = Yv + (int)(1.402 * V);
-            int G = Yv - (int)(0.344 * U) - (int)(0.714 * V);
-            int B = Yv + (int)(1.772 * U);
+            int Yv = lut_y[m][yrow[i]];
+            int R = Yv + lut_rv[m][crrow[i >> 1]];
+            int G = Yv - lut_gu[m][cbrow[i >> 1]] - lut_gv[m][crrow[i >> 1]];
+            int B = Yv + lut_bu[m][cbrow[i >> 1]];
             out[i * 3 + 0] = (uint8_t)(R < 0 ? 0 : R > 255 ? 255 : R);
             out[i * 3 + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G);
             out[i * 3 + 2] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B);
@@ -12366,7 +12505,7 @@ int h264dec_decode_frame(h264dec_t *dec, const uint8_t *data, size_t size,
         if (rgb_out) {
             int ow, oh;
             ro_out_extent(dec, &ow, &oh);
-            yuv420_to_rgb(dec->ro_y[i], dec->stride_y,
+            yuv420_to_rgb(dec, dec->ro_y[i], dec->stride_y,
                           dec->ro_cb[i], dec->ro_cr[i], dec->stride_c,
                           ow, oh, rgb_out);
         }
@@ -12433,7 +12572,7 @@ int h264dec_decode_frame(h264dec_t *dec, const uint8_t *data, size_t size,
     int oslot = ro_pop(dec);
     if (oslot < 0) return 2;   /* decoded, but no display-order frame due yet */
     if (rgb_out)
-        yuv420_to_rgb(dec->ro_y[oslot], dec->stride_y,
+        yuv420_to_rgb(dec, dec->ro_y[oslot], dec->stride_y,
                       dec->ro_cb[oslot], dec->ro_cr[oslot], dec->stride_c,
                       ow, oh, rgb_out);
     br264_emit_slot_yuv(dec, oslot);

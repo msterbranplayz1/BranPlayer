@@ -22,7 +22,7 @@ The player itself runs on Windows, so from any platform you build the same Windo
 bash tools/build_win.sh
 ```
 
-You get `builds/1.0.0/BranPlayer_v1.0.0.exe`. The command takes no flags and needs no configuration: the optimization level, the codegen policy and the full link set the release build carries are decided inside the script, and it caches object files so a second build only recompiles what changed.
+You get `builds/1.0.1/BranPlayer_v1.0.1.exe`. The command takes no flags and needs no configuration: the optimization level, the codegen policy and the full link set the release build carries are decided inside the script, and it caches object files so a second build only recompiles what changed.
 
 ### Windows
 
