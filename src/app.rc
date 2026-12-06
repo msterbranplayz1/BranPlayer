@@ -2,8 +2,8 @@
  * BRAN_PLAYER_VERSION in player_win32.c -- build_win.sh checks it. */
 1 ICON "app.ico"
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -11,10 +11,10 @@ BEGIN
     BEGIN
       VALUE "ProductName", "BranPlayer"
       VALUE "FileDescription", "BranPlayer"
-      VALUE "FileVersion", "1.0.1"
-      VALUE "ProductVersion", "1.0.1"
+      VALUE "FileVersion", "1.0.2"
+      VALUE "ProductVersion", "1.0.2"
       VALUE "InternalName", "BranPlayer"
-      VALUE "OriginalFilename", "BranPlayer_v1.0.1.exe"
+      VALUE "OriginalFilename", "BranPlayer_v1.0.2.exe"
     END
   END
   BLOCK "VarFileInfo"

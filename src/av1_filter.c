@@ -4613,21 +4613,21 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
      * documented early-return) or the block is copy-only (idx<0 / 4-mi
      * skip set). The written bytes are identical in every case. */
     if (idx == -1) {
+        /* S380: sx_copy's exact-width ladder instead of libc memcpy
+         * (runtime widths 8/4 -- one inlined move per row). */
         for (int y = startY; y < endY; y++)
-            memcpy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                   d->cur[0] + (size_t)y * ystride + startX,
-                   (size_t)(endX - startX));
+            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
+                    d->cur[0] + (size_t)y * ystride + startX,
+                    endX - startX);
         if (d->planes > 1) {
             int sy = s->subsampling_y, sx = s->subsampling_x;
             int cy0 = startY >> sy, cx0 = startX >> sx;
             int ch = (endY >> sy) - cy0, cw = (endX >> sx) - cx0;
             for (int y = 0; y < ch; y++) {
-                memcpy(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
-                       d->cur[1] + (size_t)(cy0 + y) * cstride + cx0,
-                       (size_t)cw);
-                memcpy(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
-                       d->cur[2] + (size_t)(cy0 + y) * cstride + cx0,
-                       (size_t)cw);
+                sx_copy(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
+                        d->cur[1] + (size_t)(cy0 + y) * cstride + cx0, cw);
+                sx_copy(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
+                        d->cur[2] + (size_t)(cy0 + y) * cstride + cx0, cw);
             }
         }
         return;
@@ -4648,12 +4648,10 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
             int cy0 = startY >> sy, cx0 = startX >> sx;
             int ch = (endY >> sy) - cy0, cw = (endX >> sx) - cx0;
             for (int y = 0; y < ch; y++) {
-                memcpy(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
-                       d->cur[1] + (size_t)(cy0 + y) * cstride + cx0,
-                       (size_t)cw);
-                memcpy(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
-                       d->cur[2] + (size_t)(cy0 + y) * cstride + cx0,
-                       (size_t)cw);
+                sx_copy(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
+                        d->cur[1] + (size_t)(cy0 + y) * cstride + cx0, cw);
+                sx_copy(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
+                        d->cur[2] + (size_t)(cy0 + y) * cstride + cx0, cw);
             }
         }
         return;
@@ -4705,11 +4703,12 @@ static void cdef_block_dv(av1dec_t *d, int r, int c, int idx, int yDir,
     priStr = var ? ((priStr * (4 + varStr) + 8) >> 4) : 0;
     int damping = d->fr.cdef_damping + coeffShift;
     if (priStr == 0 && secStr == 0) {
-        /* luma filter is the identity: keep the verbatim copy */
+        /* luma filter is the identity: keep the verbatim copy (S380:
+         * sx_copy, not a libc call per row) */
         for (int y = startY; y < endY; y++)
-            memcpy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                   d->cur[0] + (size_t)y * ystride + startX,
-                   (size_t)(endX - startX));
+            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
+                    d->cur[0] + (size_t)y * ystride + startX,
+                    endX - startX);
     } else {
         cdef_filter_block(d, 0, r, c, priStr, secStr, damping, dir);
     }

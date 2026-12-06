@@ -3,7 +3,7 @@
 #define COBJMACROS
 /* The one version string every log banner prints -- never hand-write
  * a copy anywhere else. */
-#define BRAN_PLAYER_VERSION "v1.0.1"
+#define BRAN_PLAYER_VERSION "v1.0.2"
 /* the UI animation tick. A WM_TIMER period rounds UP to the
  * next system clock interrupt (15.6 ms unless a process raised the
  * resolution), so the old 16 ms fired every 31 ms on a quiet box; 15 ms
@@ -81,6 +81,7 @@ static const unsigned char bran_player_bloat2[131072];
  * title-bar slot it occupied now carries the speedometer button and its
  * speech-bubble speed menu. bran_enhance.c/h are out of the build. */
 #include "jpegdec.h"
+#include "artsc.h"   /* album-art scaler (v1.0.2 resolution round) */
 #include "mp4demux.h"
 #include "mkvdemux.h"
 #include "assr.h"   /* the clean-room ASS renderer */     /* the from-scratch Matroska/WebM
@@ -2286,6 +2287,12 @@ static int playlist_build(playlist_t *pl, const char *filepath) {
  * ==========================================================================*/
 static COLORREF g_default_accent = RGB(229, 57, 53);  /* Modern red #E53935 */
 
+/* The album-art bitmap target for the CURRENT window size (defined
+ * after ComputeLayout, which owns the layout math): twice the art
+ * rect -- headroom for the D2D brush's linear downscale and for the
+ * DWM's DPI virtualization of the (not DPI-aware) window -- clamped
+ * to [300, 1024].  The floor keeps small windows at the old size. */
+static int art_bitmap_target(void);
 static void build_album_art(id3_meta_t *meta, int target_size) {
     if(g_app.hbm_art){ DeleteObject(g_app.hbm_art); g_app.hbm_art=NULL; }
     g_app.art_w=g_app.art_h=0;
@@ -2293,43 +2300,20 @@ static void build_album_art(id3_meta_t *meta, int target_size) {
     jpeg_image_t img={0};
     if(jpeg_decode(meta->art_data, meta->art_size, &img)!=0) { g_app.accent_color=g_default_accent; return; }
     if(!img.rgb || img.width<=0 || img.height<=0) { jpeg_image_free(&img); g_app.accent_color=g_default_accent; return; }
-    /* Center-crop to square */
-    int side = img.width<img.height ? img.width : img.height;
-    int xoff=(img.width-side)/2, yoff=(img.height-side)/2;
-    /* Use 32-bit BGRA DIB for better quality (no row padding issues) */
+    /* v1.0.2 resolution round: the bitmap is built at the caller's
+     * target (the DISPLAY size with headroom, see art_bitmap_target)
+     * instead of a fixed 300x300 that got stretched to the art rect
+     * (the "noticeably low quality" report), and the scale itself is
+     * the exact area-average box (artsc.c) -- the old per-pixel float
+     * bilinear sampled only 4 of the covered source pixels and
+     * aliased on large ratios.  Bilinear only for tiny covers. */
     int tw = target_size, th = target_size;
     uint8_t *scaled = malloc((size_t)tw * th * 4);
     if(!scaled){ jpeg_image_free(&img); g_app.accent_color=g_default_accent; return; }
-    /* Bilinear downscale for smoother result */
-    for(int y=0; y<th; y++){
-        /* Map to source with bilinear interpolation */
-        float sy_f = yoff + (float)y * side / th;
-        int sy0 = (int)sy_f; int sy1 = sy0 + 1; if(sy1 >= img.height) sy1 = img.height-1;
-        float fy = sy_f - sy0;
-        for(int x=0; x<tw; x++){
-            float sx_f = xoff + (float)x * side / tw;
-            int sx0 = (int)sx_f; int sx1 = sx0 + 1; if(sx1 >= img.width) sx1 = img.width-1;
-            float fx = sx_f - sx0;
-            /* 4 source pixels */
-            int i00 = (sy0 * img.width + sx0) * 3;
-            int i01 = (sy0 * img.width + sx1) * 3;
-            int i10 = (sy1 * img.width + sx0) * 3;
-            int i11 = (sy1 * img.width + sx1) * 3;
-            /* Bilinear weights */
-            float w00 = (1-fx)*(1-fy), w01 = fx*(1-fy), w10 = (1-fx)*fy, w11 = fx*fy;
-            int r = (int)(img.rgb[i00]  *w00 + img.rgb[i01]  *w01 + img.rgb[i10]  *w10 + img.rgb[i11]  *w11);
-            int g = (int)(img.rgb[i00+1]*w00 + img.rgb[i01+1]*w01 + img.rgb[i10+1]*w10 + img.rgb[i11+1]*w11);
-            int b = (int)(img.rgb[i00+2]*w00 + img.rgb[i01+2]*w01 + img.rgb[i10+2]*w10 + img.rgb[i11+2]*w11);
-            if(r>255)r=255; if(g>255)g=255; if(b>255)b=255;
-            if(r<0)r=0; if(g<0)g=0; if(b<0)b=0;
-            /* Store as BGRA (Windows DIB format: B, G, R, A) */
-            int di = (y * tw + x) * 4;
-            scaled[di]   = (uint8_t)b;
-            scaled[di+1] = (uint8_t)g;
-            scaled[di+2] = (uint8_t)r;
-            scaled[di+3] = 255;
-        }
+    if(artsc_scale(img.rgb, img.width, img.height, tw, th, scaled)!=0){
+        free(scaled); jpeg_image_free(&img); g_app.accent_color=g_default_accent; return;
     }
+    jpeg_image_free(&img);
     /* Create 32-bit DIB section (no padding needed, always 4-byte aligned) */
     BITMAPINFO bi={0};
     bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
@@ -14161,7 +14145,7 @@ static void ApplyLoadResult(load_result_t *r) {
     if(g_app.hbm_art) { DeleteObject(g_app.hbm_art); g_app.hbm_art=NULL; }
     g_app.accent_color = r->accent_color;
     if(g_app.meta.art_data && g_app.meta.art_size > 0) {
-        build_album_art(&g_app.meta, 300);
+        build_album_art(&g_app.meta, art_bitmap_target());
     } else {
         g_app.art_w = g_app.art_h = 0;
     }
@@ -20996,7 +20980,9 @@ static void ComputeLayout(layout_t *L, int w, int h) {
     int art_max_w = w * 42 / 100;
     int art_max_h = avail_h * 70 / 100;
     L->art_size = art_max_w < art_max_h ? art_max_w : art_max_h;
-    if(L->art_size > 380) L->art_size = 380;
+    /* v1.0.2: 380 -> 512 (bigger art on big windows; the bitmap is now
+     * built at the display size, so the extra pixels are real) */
+    if(L->art_size > 512) L->art_size = 512;
     if(L->art_size < 140) L->art_size = 140;
     L->art_x = (w - L->art_size) / 2;
     L->art_y = top_offset + (avail_h - L->art_size) / 2;
@@ -21029,6 +21015,23 @@ static void ComputeLayout(layout_t *L, int w, int h) {
     L->play_cx = w / 2;
     L->prev_cx = L->play_cx - 76;
     L->next_cx = L->play_cx + 76;
+}
+
+static int art_bitmap_target(void)
+{
+    layout_t L;
+    RECT rc;
+    int w, h, t;
+    if (!g_app.hwnd_main || !GetClientRect(g_app.hwnd_main, &rc))
+        return 300;
+    w = (int)(rc.right - rc.left);
+    h = (int)(rc.bottom - rc.top);
+    if (w < 1 || h < 1) return 300;
+    ComputeLayout(&L, w, h);
+    t = L.art_size * 2;
+    if (t < 300) t = 300;
+    if (t > 1024) t = 1024;
+    return t;
 }
 
 /* ---- Hit testing ---- */
@@ -32736,6 +32739,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT crc; GetClientRect(hwnd, &crc);
             d2d_resize_eager((int)(crc.right - crc.left),
                              (int)(crc.bottom - crc.top));
+        }
+        /* v1.0.2: the album-art bitmap grows with the window.  The
+         * bitmap is built with 2x headroom, so a rebuild is only
+         * needed when the window outgrew that headroom (the +64
+         * hysteresis keeps a drag from rebuilding at every step);
+         * the decode is ~2-6ms now, imperceptible mid-drag. */
+        {
+            int art_need = art_bitmap_target();
+            if (g_app.hbm_art && g_app.meta.art_data && g_app.meta.art_size > 0
+                && art_need > g_app.art_w + 64)
+                build_album_art(&g_app.meta, art_need);
         }
         /* F65: THE RESIZE INVALIDATION. The v0-form
          * InvalidateRect(hwnd, NULL, FALSE) marks the ENTIRE client

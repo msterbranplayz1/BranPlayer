@@ -86,7 +86,7 @@ cc_obj() {
 }
 
 DECOBJS=""
-for t in branpl bran_rgbconv mp3dec jpegdec mp4demux mkvdemux aacdec \
+for t in branpl bran_rgbconv mp3dec jpegdec artsc mp4demux mkvdemux aacdec \
          ogg_demux opusdec h264dec av1dec av1_env av1_filter av1_inter \
          av1_itx av1_pred av1_tables av1_tile av1_foundry assr; do
     EXTRA=""

@@ -2054,13 +2054,29 @@ static int get_tx_set(av1_tile_t *t, int txSz) {
     }
 }
 
-static void transform_type(av1_tile_t *t, int x4, int y4, int txSz) {
+/* S378: called ONLY from coeffs(), inside the TU register frame --
+ * receives coeffs' live cursor explicitly so the tx-type symbol reads
+ * hit the register frame, NOT the stale SB cursor slot (the second
+ * half of the v143.04 S371 divergence). */
+static inline __attribute__((always_inline))
+void transform_type(av1_tile_t *t, int x4, int y4, int txSz
+#ifdef AV1_MSAC_CURSOR
+                           , av1_cur_t *k
+#endif
+                           ) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
     int set = get_tx_set(t, txSz);
     int qindex = d->fr.segmentation_enabled ? get_qindex(t, 1, t->segment_id)
                                             : d->fr.base_q_idx;
     int TxType = AV1_DCT_DCT;
+#ifdef AV1_MSAC_CURSOR
+#define TTSYM(cdf, n)  cur_symbol(k, (cdf), (n))
+#define TTSYM2(cdf)    cur_symbol_n2(k, (cdf))
+#else
+#define TTSYM(cdf, n)  AV1_MSAC_SYM(&t->msac, (cdf), (n))
+#define TTSYM2(cdf)    AV1_MSAC_SYM(&t->msac, (cdf), 2)
+#endif
 #ifdef AV1_BLKDBG
     {
         /* test-only: force the MAPPED tx type for one block (symbol is
@@ -2088,14 +2104,14 @@ static void transform_type(av1_tile_t *t, int x4, int y4, int txSz) {
             int inter_tx_type;
             if (set == AV1_TX_SET_INTER_1) {
                 int sqr = av1_tx_size_sqr[txSz];
-                inter_tx_type = SYM(t->cdf->inter_tx_type_set1_cdf[sqr], 16);
+                inter_tx_type = TTSYM(t->cdf->inter_tx_type_set1_cdf[sqr], 16);
                 TxType = av1_tx_type_inter_inv_set1[inter_tx_type];
             } else if (set == AV1_TX_SET_INTER_2) {
-                inter_tx_type = SYM(t->cdf->inter_tx_type_set2_cdf, 12);
+                inter_tx_type = TTSYM(t->cdf->inter_tx_type_set2_cdf, 12);
                 TxType = av1_tx_type_inter_inv_set2[inter_tx_type];
             } else {
                 int sqr = av1_tx_size_sqr[txSz];
-                inter_tx_type = SYM2(t->cdf->inter_tx_type_set3_cdf[sqr]);
+                inter_tx_type = TTSYM2(t->cdf->inter_tx_type_set3_cdf[sqr]);
                 TxType = av1_tx_type_inter_inv_set3[inter_tx_type];
             }
         } else {
@@ -2105,11 +2121,11 @@ static void transform_type(av1_tile_t *t, int x4, int y4, int txSz) {
             int intra_tx_type;
             if (set == AV1_TX_SET_INTRA_1) {
                 int sqr = av1_tx_size_sqr[txSz];
-                intra_tx_type = SYM(t->cdf->intra_tx_type_set1_cdf[sqr][intraDir], 7);
+                intra_tx_type = TTSYM(t->cdf->intra_tx_type_set1_cdf[sqr][intraDir], 7);
                 TxType = av1_tx_type_intra_inv_set1[intra_tx_type];
             } else {
                 int sqr = av1_tx_size_sqr[txSz];
-                intra_tx_type = SYM(t->cdf->intra_tx_type_set2_cdf[sqr][intraDir], 5);
+                intra_tx_type = TTSYM(t->cdf->intra_tx_type_set2_cdf[sqr][intraDir], 5);
                 TxType = av1_tx_type_intra_inv_set2[intra_tx_type];
             }
         }
@@ -2125,6 +2141,8 @@ static void transform_type(av1_tile_t *t, int x4, int y4, int txSz) {
     sx_fill_rect(&g->txfm_types[(size_t)y4 * g->mi_stride + x4],
                  g->mi_stride, (uint8_t)TxType,
                  av1_tx_width[txSz] >> 2, av1_tx_height[txSz] >> 2);
+#undef TTSYM
+#undef TTSYM2
 }
 
 static int get_tx_class(int txType) {
@@ -2305,13 +2323,25 @@ unsigned long long av1_stat_eobhist[16];
 /* calls is IDENTICAL source in both modes.                          */
 /* ------------------------------------------------------------------ */
 #ifdef AV1_MSAC_CURSOR
-#define KSYM(cdf, n)  AV1_TSYM(t, (cdf), (n))
-#define KSYM2(cdf)    cur_symbol_n2((av1_cur_t *)(t)->curp, (cdf))
-#define KSYM4(cdf)    cur_symbol_n4((av1_cur_t *)(t)->curp, (cdf))
-#define KLIT1()       AV1_TBOOL(t)
-#define KERR          (((av1_cur_t *)t->curp)->err)
-#define KERRSET()     (((av1_cur_t *)t->curp)->err = 1)
+/* S378 (v1.0.2 AV1 round): the TU-scoped register frame (the H.264
+ * S362 shape). kreg is a coeffs local; the K-macros read/write it
+ * directly, so after the always_inline symbol readers are inlined no
+ * outlined callee ever holds &kreg and GCC SROAs the hot fields into
+ * registers for the whole TU. The frame is copied in from the SB
+ * cursor slot at entry and written back at EVERY exit (KEXIT). The
+ * v143.04 S371 attempt diverged because txb_skip's SYM2 read at the
+ * top of coeffs still updated the SB slot while the copy-back
+ * restored the stale local -- here that read is KSYM2 (the local),
+ * and transform_type receives the cursor explicitly (see its
+ * header). */
+#define KSYM(cdf, n)  cur_symbol(&kreg, (cdf), (n))
+#define KSYM2(cdf)    cur_symbol_n2(&kreg, (cdf))
+#define KSYM4(cdf)    cur_symbol_n4(&kreg, (cdf))
+#define KLIT1()       cur_bool(&kreg)
+#define KERR          (kreg.err)
+#define KERRSET()     (kreg.err = 1)
 #define KFLUSH()      ((void)0)
+#define KEXIT(v)      do { *ksb = kreg; return (v); } while (0)
 #else
 #define KSYM(cdf, n)  AV1_MSAC_SYM(&t->msac, (cdf), (n))
 #define KSYM2(cdf)    AV1_MSAC_SYM(&t->msac, (cdf), 2)
@@ -2332,6 +2362,10 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
     /* the wedge bisection probe -- which decode site the
      * stuck SB sits in (read by av1ff_dbg_state). */
     { extern volatile int g_av1_site; g_av1_site = 30; }
+#ifdef AV1_MSAC_CURSOR
+    av1_cur_t *const ksb = (av1_cur_t *)t->curp;
+    av1_cur_t kreg = *ksb;
+#endif
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
     int x4 = startX >> 2;
@@ -2471,7 +2505,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
 #else
     all_zero = 0;
 #endif
-    all_zero = SYM2(t->cdf->txb_skip_cdf[txSzCtx][ctx]);
+    all_zero = KSYM2(t->cdf->txb_skip_cdf[txSzCtx][ctx]);
     if (all_zero) AV1_CENSUS_INC(6, 1);
     AV1_PROF_LEAVE();   /* kctx */
 #ifdef AV1_BLOCK_STATS
@@ -2518,7 +2552,11 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
     } else {
         AV1_PROF_ENTER(AV1_PROF_COEF_EOB);
         if (plane == 0)
+#ifdef AV1_MSAC_CURSOR
+            transform_type(t, x4, y4, txSz, &kreg);
+#else
             transform_type(t, x4, y4, txSz);
+#endif
         t->PlaneTxType = compute_tx_type(t, plane, txSz, x4, y4);
         scan = get_scan(txSz, t->PlaneTxType);
         /* per-SB cursor is live here (decode_tile): coefficient reads
@@ -2805,7 +2843,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                     t->error = 1;
                     t->d->err = 1;
                     coeffs_release(t, txSz, eob);
-                    return 0;
+                    KEXIT(0);
                 }
                 /* prefetch slot c-1: loads issue NOW, overlapping
                  * slot c's serial symbol chain */
@@ -3003,7 +3041,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                     /* restore the zero invariant the next TU depends on
                      * (the old code re-cleared the whole array per TU) */
                     coeffs_release(t, txSz, eob);
-                    return 0;
+                    KEXIT(0);
                 }
                 int x = 1;
                 for (int i2 = length - 2; i2 >= 0; i2--)
@@ -3013,7 +3051,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                     KFLUSH();
                     AV1_PROF_LEAVE();   /* ksign error path */
                     coeffs_release(t, txSz, eob);
-                    return 0;
+                    KEXIT(0);
                 }
             }
             /* K-D: the original tail's three loads of
@@ -3115,7 +3153,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
     }
 #endif
     AV1_CEN_TU(t, eob, nz);
-    return eob;
+    KEXIT(eob);
 }
 
 /* Restore the Quant/MagCache all-zero invariant after a TU's

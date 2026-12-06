@@ -950,52 +950,89 @@ struct br264_mb_s;
 /* -------------------------------------------------------------------------- */
 /*  Per-macroblock decode state                                               */
 /* -------------------------------------------------------------------------- */
+/* S382 (v1.0.2 libc/cache round): the struct is split into a 192-byte
+ * HEADER followed by the DATA body.  Only the header is zeroed between
+ * frames (the old code memset the whole 1056-byte struct -- 8.6MB of
+ * libc memset per 1080p frame, ~4% of decode, plus the L2/L3 pollution
+ * of writing a megabyte-scale grid right before the next frame's
+ * reference reads walk it).
+ *
+ * What belongs in the header -- a field is cleared per frame when
+ * EITHER (a) it gates a cross-MB read and is only written by SOME
+ * decode paths (pcm, ts8, skip_mb, nz, refidx, b_direct are unwritten
+ * on skip, PCM, cbp=0 or syntax-absent paths yet read for DECODED
+ * neighbours), OR (b) it is OR-accumulated by a writer and so needs
+ * its zero start every frame (mv_valid/ridx_valid/maskL0/maskL1/
+ * finL0/finL1/b_direct8), OR (c) it is control state the deblock pass
+ * reads for never-decoded MBs (avail, dbk, qp, cqp_off) or the
+ * digest cache's valid bit.
+ *
+ * The DATA body keeps its bytes across frames.  That is sound because
+ * every read of a not-decoded-this-frame MB goes through the zero
+ * view (MBV below: the deblock pass, dbk_key_get, col_digest_build)
+ * or is gated on avail (every neighbour query: bnb_at, nb_mv_at,
+ * intra_mb_avail), and every read of a DECODED MB's data field is
+ * either written unconditionally by that MB's own decode or is only
+ * consumed through a membership mask this frame's parse wrote (the
+ * v1.0.2 MVP pending views; v139's pl-list selection; the colocated
+ * digest's per-list gating).  The one raw cross-MB read left -- the
+ * P path of bnb_at reading mvd -- is only consumed by the CABAC mvd
+ * context, so the paths that never write mvd (P_Skip, direct) now
+ * write the same zeros the memset used to leave there.  The poison
+ * gate (BR264_MBPOISON=1 fills the body with 0xA5 every frame) holds
+ * the line: the bench hashes and the five-stream ffmpeg A/B must be
+ * byte-identical with it on. */
+#define BR264_MB_HDR 200
 typedef struct br264_mb_s {
-    int mb_x, mb_y;
+    /* ---- per-frame header: the only cleared bytes (BR264_MB_HDR) ---- */
+    int avail;                    /* MB decoded (neighbour queries) */
+    int skip_mb;
     int qp;                       /* current MB QP'Y (for deblock) */
+    int dbk_done;                 /* in-loop filter already ran for this MB */
+    int dbk_idc;                  /* disable_deblocking_filter_idc */
+    int dbk_ao, dbk_bo;           /* slice FilterOffsetA/B (already *2) */
+    int cqp_off;                  /* chroma_qp_index_offset of the PPS */
+    int cqp_off2;
+    int pcm;
+    int ts8;                      /* transform_size_8x8_flag */
+    int mv_valid_all;
+    int b_direct16;
+    int b_direct8;                /* bit per 8x8: direct sub-partition */
+    unsigned char dbk_k_valid;    /* the deblock digest cache tag */
+    unsigned char hdr_pad_[3];
+    uint16_t mv_valid;            /* per-cell decoded mask (MVP order rule) */
+    uint16_t ridx_valid;          /* per-cell mask -- the owning 8x8's
+                                     ref_idx_lX was PARSED (pre-mvd).  Visible
+                                     to the ref_idx ctx ONLY, never to MVP. */
+    uint16_t maskL0, maskL1;      /* per-cell FINAL list membership */
+    uint16_t finL0, finL1;        /* type-parse-time membership (bnb mode 2) */
+    int cbp_luma;                 /* 4 bits -- the cbp ctx (9.3.3.1.1.3)
+                                   * reads NEIGHBOUR MBs' cbp, and skip/
+                                   * PCM MBs never write theirs */
+    int cbp_chroma;               /* 0/1/2 -- same ctx, same rule */
+    int nz_luma[16];              /* TotalCoeff per 4x4 luma block (Z idx) */
+    int nz_chroma[8];             /* per 4x4 chroma AC block (4 Cb + 4 Cr) */
+    int nz_chroma_dc[2];
+    int refidx[4];                /* per 8x8 sub-macroblock */
+    /* ---- data body: survives across frames (MBV for undecoded) ---- */
+    int mb_x, mb_y;
     int is_intra;                 /* prediction class */
     int is_16x16;                 /* I_16x16 (luma DC path) */
     int intra16_mode;
     int intra4_mode[16];          /* final modes, 0..8, Z-scan index */
     int intra_chroma_mode;
-    int cbp_luma;                 /* 4 bits */
-    int cbp_chroma;               /* 0/1/2 */
     int mv[16][2];                /* per 4x4 cell (Z-scan), quarter-pel */
-    uint16_t mv_valid;            /* per-cell decoded mask (MVP order rule) */
-    uint16_t ridx_valid;          /* per-cell mask -- the owning 8x8's
-                                     ref_idx_lX was PARSED (pre-mvd).  Visible
-                                     to the ref_idx ctx ONLY, never to MVP. */
-    int refidx[4];                /* per 8x8 sub-macroblock */
     int sub_part[4];              /* sub_mb_type per 8x8 when P_8x8 */
     int mb_type_p;                /* P-slice mb_type 0..4 (inter modes) */
     int part16x8;                 /* 1 = two 16x8, 2 = two 8x16 */
-    int pcm;
-    int skip_mb;
-    int nz_luma[16];              /* TotalCoeff per 4x4 luma block (Z idx) */
-    int nz_chroma[8];             /* per 4x4 chroma AC block (4 Cb + 4 Cr) */
-    int nz_chroma_dc[2];
-    int avail;                     /* MB decoded (neighbour queries) */
     int slice_idx;                 /* which slice of the frame decoded it */
     int constrained;                /* constrained_intra_pred of the PPS */
-    int dbk_idc;                   /* disable_deblocking_filter_idc */
-    int dbk_ao, dbk_bo;            /* slice FilterOffsetA/B (already *2) */
-    int cqp_off;                    /* chroma_qp_index_offset of the PPS */
-    int dbk_done;                  /* in-loop filter already ran for this MB */
     /* ---- B / CABAC / 8x8 ---- */
     int is_b;
-    int b_direct16;
-    int b_direct8;
     int is_intra_nxn;
-    int ts8;
     int mv1[16][2];
     int mvd[16][2], mvd1[16][2];
     int refidx1[4];
-    uint16_t maskL0, maskL1;
-    uint16_t finL0, finL1;   /* FINAL list membership per cell,
-                              * published right after the mb_type/sub_mb_type
-                              * parse (predFlagLX is syntax-final; only mv
-                              * values pend).  Keys bnb_at's mode-2 same-MB
-                              * pending view -- see b_mvp_for. */
     int ref0_pic[4], ref1_pic[4];  /* resolved pool idx per 8x8 (-1 none) */
     int intra8_mode[4];
     int intra4_mode_valid;
@@ -1004,10 +1041,41 @@ typedef struct br264_mb_s {
     int cbf_cdc[2];
     int cbf_cac[2][4];
     int qp_delta_read;
-    int cqp_off2;
-    int mv_valid_all;
+    /* v1.0.2 speed: the flat-MB deblock digest, computed ONCE per MB
+     * and cached (the deblock pass used to recompute the same key up
+     * to three times per MB -- self, left-neighbour, top-neighbour --
+     * 54% of the whole decode in the v1.0.2 profile).  The key depends
+     * only on the MB's own FINAL state and the deblock pass runs after
+     * the picture is fully decoded, so a single valid bit per frame
+     * (the header clear resets it) is sound. */
+    struct dbk_key_s { int flat; int np; int is_b;
+                       int32_t mvx, mvy, mvx1, mvy1, r0, r1; } dbk_k;
 } br264_mb_t;
 #define br264_mb_t struct br264_mb_s
+
+/* S382: the not-decoded-this-frame view.  A BSS MB of pure zeros plays
+ * exactly the role the per-frame full-struct memset used to play for
+ * every reader that would otherwise observe a gap MB's stale body:
+ * deblock_mb's data reads (ts8, slice_idx, the bs_edge P/Q sides),
+ * dbk_key_get and col_digest_build.  For a decoded MB (avail != 0)
+ * the macro is the identity -- no extra work on any hot path. */
+static br264_mb_t g_mb_zero;
+#define MBV(M) ((M)->avail ? (M) : &g_mb_zero)
+/* the flat-MB digest of the zero MB -- dbk_key_of(&g_mb_zero) folded
+ * to a constant: is_intra/pcm 0, nz all 0, masks 0 -> flat, np 0,
+ * zero MVs/refs.  Gap MBs answer dbk_key_get without touching the
+ * cache or the body at all. */
+static const struct dbk_key_s g_dbk_zero_key = { 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+/* S382 layout gate: the header must be exactly BR264_MB_HDR bytes and
+ * the data body must start immediately after it (the ft_run clear and
+ * the poison fill key off these facts). */
+#include <stddef.h>
+typedef char br264_mb_hdr_size_check1_
+    [(offsetof(struct br264_mb_s, mb_x) == BR264_MB_HDR) ? 1 : -1];
+typedef char br264_mb_hdr_size_check2_
+    [(sizeof(struct br264_mb_s) == 1056) ? 1 : -1];
+
 
 struct h264dec_t {
     /* config */
@@ -2200,7 +2268,7 @@ static void intra_chroma_predict_mb(h264dec_t *d, int x0, int y0,
 #define ABV(i) above[(i) + 1]
 #define LFT(i) lft[(i) + 1]
     switch (mode) {
-    case 0: { /* DC  - per 4x4 chroma block (8.3.4.1, 8-132..8-141).
+    case 0: { /* DC - per 4x4 chroma block (8.3.4.1, 8-132..8-141).
          * Each of the four 4x4 blocks gets its own DC from ITS four
          * above samples p[x+xO,-1] and ITS four left samples p[-1,y+yO]
          * (with the (4,0)/(0,4) blocks' fallbacks reading the MB's top
@@ -3237,6 +3305,28 @@ static void br264_bipred_blk(uint8_t *dst, int dstride,
  * ========================================================================== */
 #define BR264_STG_STRIDE 32
 
+/* v1.0.2 speed: the full-pel MC row copy.  The block widths here are
+ * the partition geometry -- 4/8/16 luma, 2/4/8 chroma -- and the old
+ * per-row memcpy() called libc for as few as TWO bytes (the 4x4 chroma
+ * partition of every 8x8 luma partition, 1.9M chroma block calls on
+ * the bench corpus).  The u16/u32/u64 inline moves cover every width
+ * the partition grid can produce; wider rows (16x16 full-MB copies)
+ * keep memcpy.  Byte-for-byte identical stores. */
+static inline void br264_row_copy(uint8_t *dst, const uint8_t *src, int w) {
+    if (w == 16) {
+        *(uint64_t *)(dst + 0) = *(const uint64_t *)(src + 0);
+        *(uint64_t *)(dst + 8) = *(const uint64_t *)(src + 8);
+    } else if (w == 8) {
+        *(uint64_t *)dst = *(const uint64_t *)src;
+    } else if (w == 4) {
+        *(uint32_t *)dst = *(const uint32_t *)src;
+    } else if (w == 2) {
+        *(uint16_t *)dst = *(const uint16_t *)src;
+    } else {
+        memcpy(dst, src, (size_t)w);
+    }
+}
+
 /* luma pred into dst[dstride] rows; xi/yi full-pel origin, fx/fy phases */
 static void br264_mc_luma_blk(uint8_t *out, int dstride,
                               const uint8_t *ref, int rstride,
@@ -3244,16 +3334,16 @@ static void br264_mc_luma_blk(uint8_t *out, int dstride,
                               int xi, int yi, int fx, int fy,
                               int w, int h) {
     if (fx == 0 && fy == 0) {           /* full-pel: clipped row copies */
+        int inb = (xi >= 0 && xi + w <= W);
         for (int y = 0; y < h; y++) {
             const uint8_t *sr = ref +
                 (size_t)clip3i(0, H - 1, yi + y) * rstride;
             uint8_t *dr = out + (size_t)y * dstride;
-            if (xi >= 0 && xi + w <= W) {
-                memcpy(dr, sr + xi, (size_t)w);
-            } else {
+            if (inb)
+                br264_row_copy(dr, sr + xi, w);
+            else
                 for (int x = 0; x < w; x++)
                     dr[x] = sr[clip3i(0, W - 1, xi + x)];
-            }
         }
         return;
     }
@@ -3287,16 +3377,16 @@ static void br264_mc_chroma_blk(uint8_t *out, int dstride,
                                 int xi, int yi, int fx, int fy,
                                 int w, int h) {
     if (fx == 0 && fy == 0) {
+        int inb = (xi >= 0 && xi + w <= W);
         for (int y = 0; y < h; y++) {
             const uint8_t *sr = ref +
                 (size_t)clip3i(0, H - 1, yi + y) * rstride;
             uint8_t *dr = out + (size_t)y * dstride;
-            if (xi >= 0 && xi + w <= W) {
-                memcpy(dr, sr + xi, (size_t)w);
-            } else {
+            if (inb)
+                br264_row_copy(dr, sr + xi, w);
+            else
                 for (int x = 0; x < w; x++)
                     dr[x] = sr[clip3i(0, W - 1, xi + x)];
-            }
         }
         return;
     }
@@ -4959,7 +5049,36 @@ static bnb_t bnb_at(const h264dec_t *d, int gx, int gy, int *p8,
     int fmb = (gy >> 2) * d->mb_w + (gx >> 2);
     const br264_mb_t *m = &d->mb[fmb];
     *p8 = fmb;
-    if (fmb == d->cur_mb_idx) {
+    /* v1.0.2 (the sub-8x8 bleed fix): a same-MB 4x4 cell that sits at
+     * EVEN col and EVEN row is its 8x8 sub-macroblock's ORIGIN (its
+     * top-left block).  6.4.10.7's C geometry (Table 6-2: C sits at
+     * xP + predPartWidth, yP - 1) makes the sub-grid MIDLINE (col 2)
+     * the only same-MB column a cross-sub C query can land on, and a
+     * LATER sub is reachable there ONLY at its origin cell (the
+     * midline row above a partition of the left-column sub is either
+     * the earlier top sub's bottom-left cell or the later bottom
+     * sub's top-left cell).  So the origin cells are exactly the
+     * same-MB positions through which a not-yet-processed 8x8 sub can
+     * be visible to an MVP query as neighbour C.  Until the owning
+     * sub's list-X mvd iteration has run -- including subs that will
+     * NEVER run it, i.e. a non-member list of a mixed-list B_8x8 /
+     * B_L0_L1_MxN -- such a partition is "not yet decoded" (6.4.10.7
+     * step 7c + NOTE 2) and 8-216 substitutes D.  The v1.0.1 code
+     * keyed the pending flag on final list membership (finLX), so an
+     * L0-only sub already carrying L0 motion answered an L1 C-query
+     * with its (0,0)@-1 non-member zero view instead of the D
+     * substitution: every mixed-list sub-8x8 B MB's MVP median was
+     * dragged toward zero, one to two pixels of wrong motion per
+     * affected partition (QSV emits these; x264 does too).  That was
+     * the v1.0.1 "left-band residual" and this round's "tiny bits of
+     * frame bleeding on most frames".  Non-origin cells can only be
+     * queried AFTER their owning sub's iteration (same sub, earlier
+     * sub-part -- or an earlier sub), so they keep the final views:
+     * member data, or the (0,0)@-1 non-member zero view (the shape an
+     * already-decoded foreign neighbour also has). */
+    int same_mb = (fmb == d->cur_mb_idx);
+    int origin = same_mb && ((gx & 1) == 0) && ((gy & 1) == 0);
+    if (same_mb) {
         /* two staged same-MB availability notions.
          * mv_valid   = the cell's sub-partition motion (mvd/MV) IS derived
          *              -- the 6.4.2.2 "derived prior" rule for MVP
@@ -4983,25 +5102,41 @@ static bnb_t bnb_at(const h264dec_t *d, int gx, int gy, int *p8,
              * is known from mb_type/sub_mb_type -- published into finL0/
              * finL1 right after the type parse) but its motion is not
              * derived yet (one-pass, the all-L0-then-all-L1 7.3.5.2
-             * order).  MVP queries (ridx_mode==2) must see the FINAL
-             * view: a list the partition will NEVER have motion in
-             * (fin bit clear) has its final (0,0)@-1 non-member view NOW
-             * -- address available, zero-vector candidate (the same
-             * shape as an intra neighbour).  That kills the spurious
-             * 8-207 D-substitution that pulled foreign motion into
-             * mixed-list B_8x8/mb_pred MVPs (the c_b poc8 mb47->mb69
-             * class).  A list it WILL have motion in stays pending:
-             * address-UNAVAILABLE ("not derived prior"), preserving the
-             * P_8x8 future-cell semantics (c_min control).  Strict
-             * consumers (mode 0) and the ref_idx ctx (mode 1) keep the
-             * old early return. */
+             * order).  MVP queries (ridx_mode==2) see, per list:
+             *  - ORIGIN cells (the only same-MB positions a later sub's
+             *    data is visible through -- see the bnb_at prologue):
+             *    pending on BOTH lists until the owning sub's iteration
+             *    runs (the member list classically pending; a non-member
+             *    list pending forever -- "not yet decoded" for that
+             *    list, so 8-216 substitutes D and 8-209..8-212 count it
+             *    unavailable).
+             *  - non-origin cells: they are only queried after their
+             *    owning sub's iteration, so the FINAL views apply -- a
+             *    non-member list keeps its (0,0)@-1 zero view (the same
+             *    shape as an intra neighbour; that shape killed the
+             *    spurious D-substitution of the c_b poc8 mb47->mb69
+             *    class in v1.0.1), a member list is derived by then.
+             * Strict consumers (mode 0) and the ref_idx ctx (mode 1)
+             * keep the old early return. */
             if (ridx_mode != 2) return r;
             int fm0 = (m->finL0 >> cell) & 1u;
             int fm1 = (m->finL1 >> cell) & 1u;
-            if (!fm0 && !fm1) return r;
+            if (!fm0 && !fm1) return r;  /* intra / not-yet-derived direct
+                                          * sub cell: plain unavailable
+                                          * (the C->D substitution fires
+                                          * through addr_avail = 0) */
             r.addr_avail = 1;
-            r.pend0 = fm0;
-            r.pend1 = fm1;
+            if (origin) {
+                /* the sub's iteration has not run for EITHER list yet
+                 * (no motion derived at all): pending on both -- the
+                 * member list classically pending, the non-member list
+                 * pending forever (never decoded for that list). */
+                r.pend0 = 1;
+                r.pend1 = 1;
+            } else {
+                r.pend0 = fm0;
+                r.pend1 = fm1;
+            }
             return r;   /* avail=0, mv (0,0), refidx -1/-1: zero view */
         }
     } else {
@@ -5018,8 +5153,10 @@ static bnb_t bnb_at(const h264dec_t *d, int gx, int gy, int *p8,
     /* (9.3.3.1.1.6): Direct-mode partitions contribute 0 to the
      * ref_idx condTerm.  Must sit AFTER the p8x8 derivation.  B_Skip is
      * covered by bskip above; this catches the non-skip direct cases the
- * code missed (same hole-class as BUG B). */
-    r.bdirect = m->b_direct16 || ((m->b_direct8 >> p8x8) & 1);
+ * code missed (same hole-class as BUG B).  S382: the is_b gate --
+     * b_direct16/8 are only ever set for B MBs, and P MBs no longer
+     * carry a memset-zero view of them. */
+    r.bdirect = m->is_b && (m->b_direct16 || ((m->b_direct8 >> p8x8) & 1));
     if (!m->is_b) {
         /* P macroblock: predFlagL0 = 1 */
         r.avail = 1;
@@ -5072,6 +5209,19 @@ static bnb_t bnb_at(const h264dec_t *d, int gx, int gy, int *p8,
         r.mv1[0] = m->mv1[cell][0]; r.mv1[1] = m->mv1[cell][1];
         r.mvd1[0] = m->mvd1[cell][0]; r.mvd1[1] = m->mvd1[cell][1];
         r.refidx1 = m->refidx1[p8x8];
+    }
+    /* v1.0.2: a same-MB ORIGIN cell whose owning sub derived motion on
+     * ONE list (mv_valid passed the gate) but is a non-member of the
+     * OTHER list: that other list's view is still "not yet decoded"
+     * (the sub will never run an mvd iteration for it) -- pend it so
+     * the 8-216 C->D substitution and the 8-209..8-212 B/C<-A
+     * availability see the cell as not-yet-derived.  The classic case:
+     * QSV's mixed-list B_8x8, where sub 2's L1 mvd read has its C land
+     * on sub 3's origin and sub 3 is B_L0_8x8 (L0-only).  Foreign
+     * cells keep final views (they are fully decoded). */
+    if (same_mb && ridx_mode == 2 && origin) {
+        r.pend0 = !((m->maskL0 >> cell) & 1u);
+        r.pend1 = !((m->maskL1 >> cell) & 1u);
     }
     return r;
 }
@@ -5260,7 +5410,11 @@ static void col_digest_build(void *cdgv, const br264_mb_t *mbg,
     if (!g || !mbg) return;
     int n = mb_w * mb_h;
     for (int i = 0; i < n; i++) {
-        const br264_mb_t *m = &mbg[i];
+        /* S382: the ref grid's body survives across frames; a gap MB
+         * (never decoded in ITS frame -- avail still 0 from that
+         * frame's header clear) presents the zero view, exactly the
+         * all-zero MB the full-struct memset used to leave here. */
+        const br264_mb_t *m = MBV(&mbg[i]);
         col_dg_t *e = &g[i];
         if (m->is_intra || m->pcm) {
             e->flags = 1; e->uniform = 1;
@@ -5433,7 +5587,7 @@ static void direct_sp_prepare(h264dec_t *d, int mbx, int mby,
 
 /* ---- direct prediction for one 8x8 sub-block (8.4.1.2, frames) ----
  * Fills per-8x8: predflags/refIdx/mvL0/mvL1 (constant across the 8x8
- * with direct_8x8_inference; per-4x4 otherwise  - we always apply per 8x8
+ * with direct_8x8_inference; per-4x4 otherwise - we always apply per 8x8
  * when inference is set, per 4x4 when not).
  * Lists are the current slice's resolved lists. */
 
@@ -6969,9 +7123,15 @@ static void apply_direct_8x8(h264dec_t *d, br264_mb_t *mb, int mbx, int mby,
             int cell = ((qy + (sub >> 1) * 4) >> 2) * 4 + ((qx + (sub & 1) * 4) >> 2);
             if (p0) { mb->mv[cell][0] = o4.mv[0][0];
                       mb->mv[cell][1] = o4.mv[0][1];
+                      /* S382: direct derives MVs without an mvd parse;
+                       * the mvd ctx (9-14) reads neighbour mvd raw for
+                       * member cells -- publish the same zeros the old
+                       * full-struct memset left here. */
+                      mb->mvd[cell][0] = 0; mb->mvd[cell][1] = 0;
                       mb->maskL0 |= 1u << cell; }
             if (p1) { mb->mv1[cell][0] = o4.mv[1][0];
                       mb->mv1[cell][1] = o4.mv[1][1];
+                      mb->mvd1[cell][0] = 0; mb->mvd1[cell][1] = 0;
                       mb->maskL1 |= 1u << cell; }
             mb->mv_valid |= 1u << cell;
             if (sub == 0) {   /* quadrant ref state: TL sub's derivation */
@@ -7010,9 +7170,12 @@ static void apply_direct_8x8(h264dec_t *d, br264_mb_t *mb, int mbx, int mby,
         for (int j = 0; j < 2; j++) {
             int cell = (gy + i) * 4 + gx + j;
             if (p0) { mb->mv[cell][0] = out8->mv[0][0];
-                      mb->mv[cell][1] = out8->mv[0][1]; }
+                      mb->mv[cell][1] = out8->mv[0][1];
+                      /* S382: see the 4x4-sub publisher above */
+                      mb->mvd[cell][0] = 0; mb->mvd[cell][1] = 0; }
             if (p1) { mb->mv1[cell][0] = out8->mv[1][0];
-                      mb->mv1[cell][1] = out8->mv[1][1]; }
+                      mb->mv1[cell][1] = out8->mv[1][1];
+                      mb->mvd1[cell][0] = 0; mb->mvd1[cell][1] = 0; }
         }
     /* the quadrant's four cells are bits {0,1,4,5} of its
      * row pair -- 0x33 << (gy*4+gx) (gx is 0 or 2: 0x33 / 0xCC), one
@@ -7124,11 +7287,16 @@ static void apply_direct_mb(h264dec_t *d, br264_mb_t *mb, int mbx, int mby,
         if (p0) { mb->maskL0 |= 0xFFFFu;
                   for (int cell = 0; cell < 16; cell++) {
                       mb->mv[cell][0] = o8->mv[0][0];
-                      mb->mv[cell][1] = o8->mv[0][1]; } }
+                      mb->mv[cell][1] = o8->mv[0][1];
+                      /* S382: direct publishes no mvd; the mvd ctx reads
+                       * member cells raw -- the memset's zeros, made
+                       * explicit (see the P_Skip note). */
+                      mb->mvd[cell][0] = 0; mb->mvd[cell][1] = 0; } }
         if (p1) { mb->maskL1 |= 0xFFFFu;
                   for (int cell = 0; cell < 16; cell++) {
                       mb->mv1[cell][0] = o8->mv[1][0];
-                      mb->mv1[cell][1] = o8->mv[1][1]; } }
+                      mb->mv1[cell][1] = o8->mv[1][1];
+                      mb->mvd1[cell][0] = 0; mb->mvd1[cell][1] = 0; } }
         mb->mv_valid |= 0xFFFFu;
         for (int p8 = 0; p8 < 4; p8++) {
             mb->refidx[p8] = p0 ? o8->refidx[0] : 0;
@@ -7159,9 +7327,12 @@ static void apply_direct_mb(h264dec_t *d, br264_mb_t *mb, int mbx, int mby,
                 for (int j = 0; j < 2; j++) {
                     int cell = (gy + i) * 4 + gx + j;
                     if (p0) { mb->mv[cell][0] = o8->mv[0][0];
-                              mb->mv[cell][1] = o8->mv[0][1]; }
+                              mb->mv[cell][1] = o8->mv[0][1];
+                              /* S382: see the uniform path above */
+                              mb->mvd[cell][0] = 0; mb->mvd[cell][1] = 0; }
                     if (p1) { mb->mv1[cell][0] = o8->mv[1][0];
-                              mb->mv1[cell][1] = o8->mv[1][1]; }
+                              mb->mv1[cell][1] = o8->mv[1][1];
+                              mb->mvd1[cell][0] = 0; mb->mvd1[cell][1] = 0; }
                 }
             /* quadrant mask nibble (see apply_direct_8x8) */
             {
@@ -7281,7 +7452,23 @@ typedef struct {
 /* parse the residual syntax for one MB (CABAC bins only, no reconstruction) */
 static int cabac_parse_residual(h264dec_t *d, br264_cabac_t *cab, br264_mb_t *mb,
                                 const br264_pps_t *pps, int i16, mb_coeffs_t *co) {
-    memset(co, 0, sizeof *co);
+    /* v1.0.2 speed: the whole-struct memset (1328 B per MB, every MB,
+     * ~7% of wall decode on skip-heavy material) is scoped down to the
+     * ONLY two unparsed-but-read classes.  residual_block_cabac zeroes
+     * every PARSED block itself (br_zero_span at entry) and every
+     * consumer reads parsed state only, EXCEPT:
+     *  - i16 with cbf16dc==1 and cbp_luma==0: apply_luma_residual reads
+     *    the UNPARSED l4 AC rows of the i16 blocks (must read as zero);
+     *  - cbp_chroma==1 with cbf_cdc==1: apply_chroma_residual reads the
+     *    UNPARSED cac AC rows (must read as zero).
+     * l8 is read only under ts8&&cbp bits (parsed), cdc only under
+     * cbp_chroma>=1 (parsed), i16dc is always parsed (the DC block call
+     * itself zeroes it).  Bit-identical reconstruction: the gates are
+     * exactly the consumers' read gates. */
+    if (i16 && !mb->cbp_luma)
+        memset(co->l4, 0, sizeof co->l4);
+    if (mb->cbp_chroma == 1)
+        memset(co->cac, 0, sizeof co->cac);
     int have8 = mb->ts8 && !i16;
     if (i16) {
         int inc = cbf_ctxinc(d, 0, 0, 0, 0);
@@ -7602,6 +7789,16 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
         mb->ref0_pic[0] = mb->ref0_pic[1] = mb->ref0_pic[2] = mb->ref0_pic[3] = -1;
         mb->ref1_pic[0] = mb->ref1_pic[1] = mb->ref1_pic[2] = mb->ref1_pic[3] = -1;
         mb->cqp_off2 = pps->chroma_qp_index_offset2;
+        /* S382: is_b's memset-zero view is gone; the B paths overwrite
+         * this, and every reader of an intra/PCM/skip MB's is_b used
+         * to see the memset's 0 (bs_edge's P/Q is_b test, colocated
+         * reads).  One store per MB buys the whole class back. */
+        mb->is_b = 0;
+        /* S382: is_16x16 is only ever written =1 by the I_16x16 paths;
+         * nb_mode_luma reads it on INTRA neighbours (the 8.3.1.1
+         * most-probable-mode rule: i16/PCM/inter -> DC), so an I_NxN
+         * MB must read 0 the way the memset left it. */
+        mb->is_16x16 = 0;
 
         /* ---- mb_skip_flag ---- */
         int skip = 0;
@@ -7626,6 +7823,11 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
                 else if (B.avail && B.refidx == 0 && B.mvx == 0 && B.mvy == 0) zero = 1;
                 if (!zero) mvp_for(d, 0, 0, 4, 0, 0, 0, &mvx, &mvy);
                 for (int k = 0; k < 16; k++) { mb->mv[k][0] = mvx; mb->mv[k][1] = mvy; }
+                /* S382: P_Skip parses no mvd, but the mvd ctx (9-14,
+                 * cabac_mvd_component) reads a P neighbour's mvd raw
+                 * for every cell -- publish the zeros the old
+                 * full-struct memset used to leave here. */
+                for (int k = 0; k < 16; k++) { mb->mvd[k][0] = 0; mb->mvd[k][1] = 0; }
                 mb->mv_valid = 0xFFFF;
                 if (list0_n > 0) {
                     mc_p_weighted(d, list0[0], &wp, 0,
@@ -7793,7 +7995,7 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
                 }
                 cabac_parse_residual(d, &cab, mb, pps, 0, &co);
                 /* reconstruct: per-block predict + residual add (interleaved
-                 *  - same-MB neighbours must be already reconstructed) */
+                 * - same-MB neighbours must be already reconstructed) */
                 if (is8) {
                     int use_i8mb = br264_i8_mb_mode();
                     intra8x8_mb_t i8g;
@@ -8647,6 +8849,10 @@ static int decode_slice_data(h264dec_t *d, br264_bs_t *b,
         mb->dbk_bo = h->beta_offset;
         mb->constrained = pps->constrained_intra_pred;
         mb->cqp_off = pps->chroma_qp_index_offset;
+        /* S382: see the CABAC preamble -- is_b's memset-zero view is
+         * gone; the B paths overwrite this. */
+        mb->is_b = 0;
+        mb->is_16x16 = 0;
 
         /* ---- CAVLC mb_skip_run (7.3.4, 7.4.4): read for ALL non-I
  * slices -- P *AND* B. FIX: the CAVLC-B driver
@@ -11222,13 +11428,7 @@ static int chroma_qp_of(const br264_mb_t *m, int qp_offset) {
  *  calls per MB to four key compares.  Non-flat MBs fall through to
  *  the per-cell reference path unchanged.
  * ========================================================================== */
-typedef struct {
-    int    flat;
-    int    np;              /* per-cell list count from the uniform masks */
-    int    is_b;
-    int32_t mvx, mvy, mvx1, mvy1;
-    int32_t r0, r1;         /* resolved pool idx (uniform across quads) */
-} dbk_key_t;
+typedef struct dbk_key_s dbk_key_t;
 
 /* the flat-MB uniformity check in four int32 lanes.
  * The scalar walk did 16 nz compares + 64 mv/mv1 compares + 6 ref
@@ -11311,33 +11511,60 @@ static int dbk_key_eq(const dbk_key_t *a, const dbk_key_t *b) {
            a->r0 == b->r0 && a->r1 == b->r1;
 }
 
-/* Deblock one macroblock (8.7.1 edge order). */
+/* v1.0.2 speed: fill-once cache around dbk_key_of.  The deblock pass
+ * walks the grid in raster order and asks for M's key, its LEFT
+ * neighbour's key and its TOP neighbour's key -- so every MB's key
+ * was computed up to three times (the gprof top hit, 54% of decode:
+ * 3.28M calls for 691K MBs).  The key is a pure function of the MB's
+ * final state and the header clear resets the tag every frame, so
+ * one valid bit per MB makes the second and third visit a pointer
+ * read.  Same integers, same verdicts, bit-identical output.
+ * S382: a not-decoded-this-frame MB answers with the ZERO-MB digest
+ * constant -- exactly what dbk_key_of saw through the old full-struct
+ * memset -- and never touches its (stale, uncleared) body. */
+static const dbk_key_t *dbk_key_get(br264_mb_t *M) {
+    if (!M->avail) return &g_dbk_zero_key;
+    if (!M->dbk_k_valid) {
+        dbk_key_of(M, &M->dbk_k);
+        M->dbk_k_valid = 1;
+    }
+    return &M->dbk_k;
+}
+
+/* Deblock one macroblock (8.7.1 edge order).  S382: M/L/T's HEADER
+ * fields (dbk_idc, qp, dbk_ao/bo, cqp_off, nz, skip) are per-frame
+ * zero for gap MBs, so they are read off the real pointers; every
+ * BODY field (slice_idx, ts8, is_intra, mv, masks, refs) is read
+ * through the zero view -- a gap MB presents exactly the all-zero
+ * data the full-struct memset used to give it. */
 static void deblock_mb(h264dec_t *d, int mbx, int mby) {
     int W = d->mb_w;
     br264_mb_t *M = &d->mb[mby * W + mbx];
     if (M->dbk_idc == 1) return;                 /* filtering disabled */
     br264_mb_t *L = (mbx > 0) ? &d->mb[mby * W + mbx - 1] : NULL;
     br264_mb_t *T = (mby > 0) ? &d->mb[(mby - 1) * W + mbx] : NULL;
-    int filterLeft = L && !(M->dbk_idc == 2 && L->slice_idx != M->slice_idx);
-    int filterTop  = T && !(M->dbk_idc == 2 && T->slice_idx != M->slice_idx);
+    const br264_mb_t *Mv = MBV(M);
+    const br264_mb_t *Lv = L ? MBV(L) : NULL;
+    const br264_mb_t *Tv = T ? MBV(T) : NULL;
+    int filterLeft = L && !(M->dbk_idc == 2 && Lv->slice_idx != Mv->slice_idx);
+    int filterTop  = T && !(M->dbk_idc == 2 && Tv->slice_idx != Mv->slice_idx);
 
     /* flat-MB digests (see dbk_key_of) -- provably-bS=0 edge
      * groups skip the per-cell bs_edge walk entirely. */
-    dbk_key_t kM, kL, kT;
-    dbk_key_of(M, &kM);
-    if (filterLeft) dbk_key_of(L, &kL);
-    if (filterTop)  dbk_key_of(T, &kT);
-    int skipL = filterLeft && kM.flat && kL.flat && dbk_key_eq(&kM, &kL);
-    int skipT = filterTop  && kM.flat && kT.flat && dbk_key_eq(&kM, &kT);
+    const dbk_key_t *kM = dbk_key_get(M);
+    const dbk_key_t *kL = filterLeft ? dbk_key_get(L) : NULL;
+    const dbk_key_t *kT = filterTop  ? dbk_key_get(T) : NULL;
+    int skipL = filterLeft && kM->flat && kL->flat && dbk_key_eq(kM, kL);
+    int skipT = filterTop  && kM->flat && kT->flat && dbk_key_eq(kM, kT);
 
     /* the SoA cell keys are built only when the BR264_BS_CELLS
      * differential switch asks for them (see bs_edge_sel -- the default
      * walk reads the L1-hot br264_mb_t directly). */
     dbk_cells_t cM, cL, cT;
     if (g_bs_cells) {
-        dbk_cells_of(M, &cM);
-        if (filterLeft && !skipL) dbk_cells_of(L, &cL);
-        if (filterTop  && !skipT) dbk_cells_of(T, &cT);
+        dbk_cells_of(Mv, &cM);
+        if (filterLeft && !skipL) dbk_cells_of(Lv, &cL);
+        if (filterTop  && !skipT) dbk_cells_of(Tv, &cT);
     }
 
     /* ---- luma vertical edges: xE = 0 (MB), 4, 8, 12.
@@ -11347,19 +11574,19 @@ static void deblock_mb(h264dec_t *d, int mbx, int mby) {
     for (int e = 0; e < 4; e++) {
         int xE = e * 4;
         if (e == 0 && !filterLeft) continue;
-        if (e == 0 ? skipL : kM.flat) continue;      /* flat skip */
-        if (M->ts8 && e != 0 && e != 2) continue;
+        if (e == 0 ? skipL : kM->flat) continue;      /* flat skip */
+        if (Mv->ts8 && e != 0 && e != 2) continue;
         int qpq = luma_qp_of(M);
         int qpp = (e == 0) ? luma_qp_of(L) : qpq;
         for (int r = 0; r < 4; r++) {
             int cp, cq;
             const br264_mb_t *P;
-            if (e == 0) { P = L; cp = B4_IDX[3][r]; }
-            else        { P = M; cp = B4_IDX[e - 1][r]; }
+            if (e == 0) { P = Lv; cp = B4_IDX[3][r]; }
+            else        { P = Mv; cp = B4_IDX[e - 1][r]; }
             cq = B4_IDX[e][r];
             if (g_bstrace)
                 fprintf(stderr, "[BSE] V mb=%d,%d e=%d r=%d\n", mbx, mby, e, r);
-            int bS = bs_edge_sel(e == 0 ? &cL : &cM, P, cp, &cM, M, cq, e == 0);
+            int bS = bs_edge_sel(e == 0 ? &cL : &cM, P, cp, &cM, Mv, cq, e == 0);
             if (bS == 0) continue;
             deblock_luma_v(d, mbx * 16 + xE, mby * 16 + r * 4,
                            bS, qpp, qpq, M->dbk_ao, M->dbk_bo);
@@ -11369,19 +11596,19 @@ static void deblock_mb(h264dec_t *d, int mbx, int mby) {
     for (int e = 0; e < 4; e++) {
         int yE = e * 4;
         if (e == 0 && !filterTop) continue;
-        if (e == 0 ? skipT : kM.flat) continue;      /* flat skip */
-        if (M->ts8 && e != 0 && e != 2) continue;
+        if (e == 0 ? skipT : kM->flat) continue;      /* flat skip */
+        if (Mv->ts8 && e != 0 && e != 2) continue;
         int qpq = luma_qp_of(M);
         int qpp = (e == 0) ? luma_qp_of(T) : qpq;
         for (int c = 0; c < 4; c++) {
             int cp, cq;
             const br264_mb_t *P;
-            if (e == 0) { P = T; cp = B4_IDX[c][3]; }
-            else        { P = M; cp = B4_IDX[c][e - 1]; }
+            if (e == 0) { P = Tv; cp = B4_IDX[c][3]; }
+            else        { P = Mv; cp = B4_IDX[c][e - 1]; }
             cq = B4_IDX[c][e];
             if (g_bstrace)
                 fprintf(stderr, "[BSE] H mb=%d,%d e=%d c=%d\n", mbx, mby, e, c);
-            int bS = bs_edge_sel(e == 0 ? &cT : &cM, P, cp, &cM, M, cq, e == 0);
+            int bS = bs_edge_sel(e == 0 ? &cT : &cM, P, cp, &cM, Mv, cq, e == 0);
             if (bS == 0) continue;
             deblock_luma_h(d, mbx * 16 + c * 4, mby * 16 + yE,
                            bS, qpp, qpq, M->dbk_ao, M->dbk_bo);
@@ -11397,7 +11624,7 @@ static void deblock_mb(h264dec_t *d, int mbx, int mby) {
     for (int e = 0; e < 2; e++) {
         int xC = e * 4;
         if (e == 0 && !filterLeft) continue;
-        if (e == 0 ? skipL : kM.flat) continue;      /* flat skip */
+        if (e == 0 ? skipL : kM->flat) continue;      /* flat skip */
         int qpcq = qpcM;
         int qpcp = (e == 0) ? chroma_qp_of(L, L->cqp_off) : qpcq;
         for (int yr = 0; yr < 4; yr++) {
@@ -11405,8 +11632,8 @@ static void deblock_mb(h264dec_t *d, int mbx, int mby) {
             int cq = B4_IDX[2 * e][yr];
             if (g_bstrace)
                 fprintf(stderr, "[BSE] CV mb=%d,%d e=%d yr=%d\n", mbx, mby, e, yr);
-            int bS = bs_edge_sel(e == 0 ? &cL : &cM, (e == 0) ? L : M, cp,
-                                 &cM, M, cq, e == 0);
+            int bS = bs_edge_sel(e == 0 ? &cL : &cM, (e == 0) ? Lv : Mv, cp,
+                                 &cM, Mv, cq, e == 0);
             if (bS == 0) continue;
 #ifdef BR264_DBK_SIMD
             if (dbk_simd_on()) {
@@ -11429,7 +11656,7 @@ static void deblock_mb(h264dec_t *d, int mbx, int mby) {
     for (int e = 0; e < 2; e++) {
         int yC = e * 4;
         if (e == 0 && !filterTop) continue;
-        if (e == 0 ? skipT : kM.flat) continue;      /* flat skip */
+        if (e == 0 ? skipT : kM->flat) continue;      /* flat skip */
         int qpcq = qpcM;
         int qpcp = (e == 0) ? chroma_qp_of(T, T->cqp_off) : qpcq;
         for (int xr = 0; xr < 4; xr++) {
@@ -11437,8 +11664,8 @@ static void deblock_mb(h264dec_t *d, int mbx, int mby) {
             int cq = B4_IDX[xr][2 * e];
             if (g_bstrace)
                 fprintf(stderr, "[BSE] CH mb=%d,%d e=%d xr=%d\n", mbx, mby, e, xr);
-            int bS = bs_edge_sel(e == 0 ? &cT : &cM, (e == 0) ? T : M, cp,
-                                 &cM, M, cq, e == 0);
+            int bS = bs_edge_sel(e == 0 ? &cT : &cM, (e == 0) ? Tv : Mv, cp,
+                                 &cM, Mv, cq, e == 0);
             if (bS == 0) continue;
 #ifdef BR264_DBK_SIMD
             if (dbk_simd_on()) {
@@ -11612,11 +11839,57 @@ static void ft_run(br264_ftask_t *t) {
     d->cur_mb_idx = 0;
     d->slice_count = 0;
     {
-        static int ab_ft = -1;
-        if (ab_ft < 0) ab_ft = getenv("BRAN_NO_FTMEMSET") ? 1 : 0;
-        if (!ab_ft)
-            memset(d->mb, 0,
-                   sizeof(br264_mb_t) * (size_t)(d->mb_w * d->mb_h));
+        static int ab_ft = -1, poison = -1;
+        if (ab_ft < 0) {
+            ab_ft = getenv("BRAN_NO_FTMEMSET") ? 1 : 0;
+            poison = getenv("BR264_MBPOISON") ? 1 : 0;
+        }
+        if (!ab_ft) {
+            /* S382 (v1.0.2 libc/cache round): clear ONLY the 200-byte
+             * per-MB header -- 12 unaligned SSE2 stores per MB, no
+             * libc call, ~1.6MB touched per 1080p frame instead of the
+             * old full-struct memset's 8.6MB (which was 100% of the
+             * profile's libc time and evicted the working set right
+             * before the reference reads).  The body keeps its bytes;
+             * every not-decoded MB is read through MBV's zero view and
+             * every OR-accumulated/conditionally-written field lives in
+             * the header (see the br264_mb_s block comment).
+             * BR264_MBPOISON=1 additionally fills the body with 0xA5
+             * every frame -- the bit-exactness differential gate for
+             * this design: hashes must not move with it on. */
+            br264_mb_t *pm = d->mb;
+            int nmb = d->mb_w * d->mb_h;
+#if defined(__SSE2__) || defined(_M_X64)
+            const __m128i z = _mm_setzero_si128();
+            for (int i = 0; i < nmb; i++, pm++) {
+                unsigned char *p = (unsigned char *)pm;
+                _mm_storeu_si128((__m128i *)(p + 0),   z);
+                _mm_storeu_si128((__m128i *)(p + 16),  z);
+                _mm_storeu_si128((__m128i *)(p + 32),  z);
+                _mm_storeu_si128((__m128i *)(p + 48),  z);
+                _mm_storeu_si128((__m128i *)(p + 64),  z);
+                _mm_storeu_si128((__m128i *)(p + 80),  z);
+                _mm_storeu_si128((__m128i *)(p + 96),  z);
+                _mm_storeu_si128((__m128i *)(p + 112), z);
+                _mm_storeu_si128((__m128i *)(p + 128), z);
+                _mm_storeu_si128((__m128i *)(p + 144), z);
+                _mm_storeu_si128((__m128i *)(p + 160), z);
+                _mm_storeu_si128((__m128i *)(p + 176), z);
+                *(uint64_t *)(void *)(p + 192) = 0;
+                if (poison)
+                    memset(p + BR264_MB_HDR, 0xA5,
+                           sizeof(br264_mb_t) - BR264_MB_HDR);
+            }
+#else
+            for (int i = 0; i < nmb; i++, pm++) {
+                unsigned int *p = (unsigned int *)pm;
+                for (int k = 0; k < BR264_MB_HDR / 4; k++) p[k] = 0;
+                if (poison)
+                    memset((unsigned char *)pm + BR264_MB_HDR, 0xA5,
+                           sizeof(br264_mb_t) - BR264_MB_HDR);
+            }
+#endif
+        }
     }
     for (int s = 0; s < t->nslices; s++) {
         br264_slrec_t *r = &t->sl[s];
