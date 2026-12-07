@@ -4376,7 +4376,7 @@ static BR_FINLINE int br_clz64(uint64_t x) {
 
 /* packed context tables (built once; 512 bytes, L1-resident):
  *   cab_rps[(pStateIdx<<2)|q]      = rLPS (T9-44 folded flat)
- *   cab_next_mps[sb] / cab_next_lps[sb]: state BYTE (pStateIdx<<1|valMPS)
+ *   cab_eng.next_mps[sb] / cab_eng.next_lps[sb]: state BYTE (pStateIdx<<1|valMPS)
  *   -> next state byte, with the 9-27 pStateIdx==0 MPS-flip folded in.
  * Identical integers to the CABAC_RANGE / CABAC_TRANSIDX_* lookups.
  *
@@ -4387,12 +4387,22 @@ static BR_FINLINE int br_clz64(uint64_t x) {
  *   cat 3 : inc = i>2?2:i (4:2:0, NumC8x8=1)
  *   cat 4 : inc = i
  *   cat 5 : 402+SIG8_CTX[i], 417+LAST8_CTX[i]   (abs base: 227+ABSOFF / 426)*/
-static uint8_t cab_rps[256], cab_next_lps[128], cab_next_mps[128];
-/* rLPS for q=0..3 packed as one u32 per state byte -- the load
+static uint8_t cab_rps[256];
+/* v1.0.3 SPEED: the three per-bin engine tables live in ONE struct so
+ * the compiler hoists a SINGLE base register for all of them (the old
+ * three separate statics made gcc reload/re-lea the q32 base every
+ * bin of the hot walks -- a dependent load pair and two RIP leas per
+ * bin, pure register-pressure artifacts).  Same bytes, same indices,
+ * bit-exact by construction (BR264_CAB_LEGACY differential + hashes).
+ * q32: rLPS for q=0..3 packed as one u32 per state byte -- the load
  * issues as soon as sb is known (previous bin's select), so only the
  * shift+mask byte extract stays on the serial per-bin chain, replacing
  * the serial dependent byte load after q. */
-static uint32_t cab_q32[128];
+static struct {
+    uint32_t q32[128];
+    uint8_t  next_lps[128];
+    uint8_t  next_mps[128];
+} cab_eng;
 static uint16_t SIGCTX[6][64], LASTCTX[6][64], ABSBASE[6];
 static int cab_lut_ready = 0;
 /* ctxIdxBlockCatOffset (Table 9-40) for cats 0..5 ( moved up --
@@ -4407,15 +4417,15 @@ static void cab_build_luts(void) {
     for (int p = 0; p < 64; p++) {
         for (int v = 0; v < 2; v++) {
             int sb = (p << 1) | v;
-            cab_next_mps[sb] = (uint8_t)((CABAC_TRANSIDX_MPS[p] << 1) | v);
-            cab_next_lps[sb] =
+            cab_eng.next_mps[sb] = (uint8_t)((CABAC_TRANSIDX_MPS[p] << 1) | v);
+            cab_eng.next_lps[sb] =
                 (uint8_t)((CABAC_TRANSIDX_LPS[p] << 1) | (p == 0 ? (1 - v) : v));
         }
-        cab_q32[p << 1] = (uint32_t)CABAC_RANGE[p][0] |
+        cab_eng.q32[p << 1] = (uint32_t)CABAC_RANGE[p][0] |
                           ((uint32_t)CABAC_RANGE[p][1] << 8) |
                           ((uint32_t)CABAC_RANGE[p][2] << 16) |
                           ((uint32_t)CABAC_RANGE[p][3] << 24);
-        cab_q32[(p << 1) | 1] = cab_q32[p << 1];
+        cab_eng.q32[(p << 1) | 1] = cab_eng.q32[p << 1];
     }
     for (int cat = 0; cat < 6; cat++)
         for (int i = 0; i < 64; i++) {
@@ -4565,7 +4575,7 @@ static BR_FINLINE int cabac_decision(br264_cabac_t *c, int ctxIdx) {
     if (c->legacy) return cabac_decision_legacy(c, ctxIdx);
     uint8_t sb = c->state[ctxIdx];
     int q = (c->range >> 6) & 3;
-    uint32_t w = cab_q32[sb];            /* loaded early off sb */
+    uint32_t w = cab_eng.q32[sb];            /* loaded early off sb */
     int lps = (int)((w >> (q << 3)) & 0xFFu);   /* 2 ops on the chain */
     int base = c->range - lps;              /* new range, MPS branch */
     uint32_t off = c->offset;
@@ -4573,12 +4583,12 @@ static BR_FINLINE int cabac_decision(br264_cabac_t *c, int ctxIdx) {
         /* LPS: offset -= base, range = lps, state = next_lps[sb] */
         c->offset = off - (uint32_t)base;
         c->range = (uint16_t)lps;
-        c->state[ctxIdx] = cab_next_lps[sb];
+        c->state[ctxIdx] = cab_eng.next_lps[sb];
         if (c->range < 256) cabac_renorm_u(c);
         return (sb & 1) ^ 1;
     }
     c->range = (uint16_t)base;
-    c->state[ctxIdx] = cab_next_mps[sb];
+    c->state[ctxIdx] = cab_eng.next_mps[sb];
     if (c->range < 256) cabac_renorm_u(c);
     return sb & 1;
 }
@@ -4769,10 +4779,31 @@ static BR_FINLINE void eng_store(br_eng_t *e, br264_cabac_t *c) {
     c->cfill  = e->cfill;
     c->bitpos = e->bitpos;
 }
-/* bitcache refill, verbatim (buf/bytes are loop-invariant loads
- * out of the frame; past-end bytes read ZERO exactly like the memory
- * engine) */
+/* bitcache refill (buf/bytes are loop-invariant loads out of the
+ * frame; past-end bytes read ZERO exactly like the memory engine).
+ * v1.0.3 SPEED: the common case takes TWO bytes per iteration -- one
+ * 16-bit load (byte-swapped into stream order) + one shift-or instead
+ * of two single-byte round trips.  The window never exceeds 64 bits
+ * (the 2-byte form only fires at cfill <= 48, so cfill+16 <= 64 --
+ * the take()'s (cfill & 63) stays exact); the tail (one byte left,
+ * or past-end zero fill) falls back to the original one-byte loop, so
+ * the consumed-bit sequence is IDENTICAL -- same bins, same stream
+ * cursor, bit-exact by construction (BR264_CAB_LEGACY differential). */
 static BR_FINLINE void eng_refill(br_eng_t *e) {
+    while (e->cfill <= 48) {
+        int bytepos = (e->bitpos + e->cfill) >> 3;
+        if (bytepos + 1 < e->bytes) {
+            uint16_t pair;
+            __builtin_memcpy(&pair, e->buf + bytepos, 2);
+            e->cache = (e->cache << 16) |
+                       (uint64_t)__builtin_bswap16(pair);
+            e->cfill += 16;
+            continue;
+        }
+        uint64_t byte = (bytepos < e->bytes) ? e->buf[bytepos] : 0;
+        e->cache = (e->cache << 8) | byte;
+        e->cfill += 8;
+    }
     while (e->cfill <= 56) {
         int bytepos = (e->bitpos + e->cfill) >> 3;
         uint64_t byte = (bytepos < e->bytes) ? e->buf[bytepos] : 0;
@@ -4802,7 +4833,7 @@ static BR_FINLINE void eng_renorm_u(br_eng_t *e) {
 static BR_FINLINE int eng_decision(br_eng_t *e, int ctxIdx) {
     uint8_t sb = e->state[ctxIdx];
     int q = (e->range >> 6) & 3;
-    uint32_t w = cab_q32[sb];            /* loaded early off sb */
+    uint32_t w = cab_eng.q32[sb];            /* loaded early off sb */
     int lps = (int)((w >> (q << 3)) & 0xFFu);   /* 2 ops on the chain */
     int base = e->range - lps;           /* new range, MPS branch */
     uint32_t off = e->offset;
@@ -4810,12 +4841,12 @@ static BR_FINLINE int eng_decision(br_eng_t *e, int ctxIdx) {
         /* LPS: offset -= base, range = lps, state = next_lps[sb] */
         e->offset = off - (uint32_t)base;
         e->range = (uint16_t)lps;
-        e->state[ctxIdx] = cab_next_lps[sb];
+        e->state[ctxIdx] = cab_eng.next_lps[sb];
         if (e->range < 256) eng_renorm_u(e);
         return (sb & 1) ^ 1;
     }
     e->range = (uint16_t)base;
-    e->state[ctxIdx] = cab_next_mps[sb];
+    e->state[ctxIdx] = cab_eng.next_mps[sb];
     if (e->range < 256) eng_renorm_u(e);
     return sb & 1;
 }
@@ -6508,20 +6539,36 @@ static int residual_block_cabac(br264_cabac_t *cab, int cat, int maxNumCoeff,
     /* sig/last walk (9-21/9-22/T9-43): same ctxIdx chain as _ref
      * (constprop-specialized per literal cat at every call site) */
     uint64_t sig = 0;   /* position i -> bit i (all cats fit: <= 64 coeffs) */
-    for (int i = startIdx; i < numCoeff - 1; i++) {
-        int inc;
-        if (cat == 5)            inc = SIG8_CTX[i];
-        else if (cat == 3)       inc = i > 2 ? 2 : i;   /* (9-22): min(i/NumC8x8,2), NumC8x8=1 (4:2:0) */
-        else                     inc = i;
-        int ctx = (cat == 5) ? (402 + inc) : (105 + SIGOFF[cat] + inc);
-        if (eng_decision(&eng, ctx)) {
-            sig |= 1ull << i;
-            int linc;
-            if (cat == 5)        linc = LAST8_CTX[i];
-            else if (cat == 3)   linc = i > 2 ? 2 : i;   /* (9-22), NumC8x8=1 (4:2:0) */
-            else                linc = i;
-            int lctx = (cat == 5) ? (417 + linc) : (166 + SIGOFF[cat] + linc);
-            if (eng_decision(&eng, lctx)) numCoeff = i + 1;
+    /* v1.0.3 SPEED: the cat dispatch (==5, ==3) was a per-BIN branch
+     * chain on the hottest loop of the decoder (the sig/last walk is
+     * the majority of all decision bins).  Three specialized loops --
+     * the cats 0/1/2 luma-4x4 chain (the common case) becomes a pure
+     * base+i context walk with no per-bin tests at all.  Same ctxIdx
+     * chain, same bin order, integers identical by construction
+     * (BR264_CAB_LEGACY differential + the three bench hashes). */
+    if (cat == 5) {
+        for (int i = startIdx; i < numCoeff - 1; i++) {
+            if (eng_decision(&eng, 402 + SIG8_CTX[i])) {
+                sig |= 1ull << i;
+                if (eng_decision(&eng, 417 + LAST8_CTX[i])) numCoeff = i + 1;
+            }
+        }
+    } else if (cat == 3) {
+        /* SIGOFF[3] = 44: sig ctx 105+44+c3, last ctx 166+44+c3 */
+        for (int i = startIdx; i < numCoeff - 1; i++) {
+            int c3 = i > 2 ? 2 : i;   /* (9-22): min(i/NumC8x8,2), NumC8x8=1 (4:2:0) */
+            if (eng_decision(&eng, 149 + c3)) {
+                sig |= 1ull << i;
+                if (eng_decision(&eng, 210 + c3)) numCoeff = i + 1;
+            }
+        }
+    } else {
+        int sbase = 105 + SIGOFF[cat], lbase = 166 + SIGOFF[cat];
+        for (int i = startIdx; i < numCoeff - 1; i++) {
+            if (eng_decision(&eng, sbase + i)) {
+                sig |= 1ull << i;
+                if (eng_decision(&eng, lbase + i)) numCoeff = i + 1;
+            }
         }
     }
     /* the last coefficient of the (possibly truncated) scan is
@@ -8556,6 +8603,13 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
                                             mb->maskL1 |= 1u << cell;
                                             if (r < list1_n)
                                                 mb->ref1_pic[s] = (int)(list1[r] - d->refs);
+                                            /* v1.0.3 FIX: same-MB member
+                                             * view (see the CAVLC B_8x8
+                                             * publish note) -- the mask
+                                             * bit is live from here, so
+                                             * the parsed ref must be
+                                             * visible with it. */
+                                            mb->refidx1[s] = r;
                                         }
                                         mb->mv_valid |= 1u << cell;
                                     }
@@ -8853,6 +8907,20 @@ static int decode_slice_data(h264dec_t *d, br264_bs_t *b,
          * gone; the B paths overwrite this. */
         mb->is_b = 0;
         mb->is_16x16 = 0;
+        /* v1.0.3 FIX (part 2): the four CAVLC B paths (B_Skip,
+         * B_Direct_16x16, B mb_pred, B_8x8) never wrote is_intra --
+         * every CAVLC B macroblock carried the PREVIOUS frame's grid
+         * occupant's is_intra.  The stale value leaked into bs_edge
+         * (8.7.2.1: bS = 4/3 whenever either side reads intra --
+         * over-filtered edges), dbk_key_of (the flat-MB digest bails on
+         * is_intra -- wrong cascade entry), colocated_mv /
+         * col_digest_build (the col MB answered as intra: mv (0,0),
+         * ref -1 -- wrong temporal direct), and nb_mode_luma (a
+         * stale-1 neighbour read the neighbour's stale intra4_mode as
+         * the most-probable mode).  One store per MB in both
+         * preambles closes the whole class; the CABAC driver already
+         * wrote it per path. */
+        mb->is_intra = 0;
 
         /* ---- CAVLC mb_skip_run (7.3.4, 7.4.4): read for ALL non-I
  * slices -- P *AND* B. FIX: the CAVLC-B driver
@@ -8946,6 +9014,31 @@ static int decode_slice_data(h264dec_t *d, br264_bs_t *b,
                     mb->dbk_bo = h->beta_offset;
                     mb->constrained = pps->constrained_intra_pred;
                     mb->cqp_off = pps->chroma_qp_index_offset;
+                    /* v1.0.3 FIX (frame smearing + bit-exactness, part 1):
+                     * this advance prologue preps the MB that follows a
+                     * skip run for DIRECT parse -- the loop-top preamble
+                     * above will NOT run for it.  It carried every header
+                     * field the S382 classification needs EXCEPT the
+                     * three body-view stores the loop top makes (is_b,
+                     * is_16x16, is_intra): an MB parsed after a skip run
+                     * kept the STALE body bytes of whatever occupied this
+                     * grid slot last frame.  A stale is_16x16=1 made every
+                     * later neighbour's nb_mode_luma (8.3.1.1
+                     * most-probable-mode: i16/PCM -> DC) and the coeff-ctx
+                     * cat-0 reader (have = is_16x16) answer from a
+                     * previous frame's occupant -- a plausible wrong
+                     * most-probable mode, a dark intra wedge that motion
+                     * compensation then smeared across every later frame
+                     * (BR264_MBPOISON=1 flipped it: the S382 gate's whole
+                     * point).  A stale is_b=1 hits bs_edge's P/Q is_b
+                     * test on intra/PCM MBs after skip runs in B slices.
+                     * A stale is_intra=1 (part 2 below) hit bs_edge,
+                     * dbk_key_of, colocated_mv/col_digest_build and
+                     * nb_mode_luma.  Three stores close the class; the
+                     * poison gate now holds on the fast_pskip corpus. */
+                    mb->is_b = 0;
+                    mb->is_16x16 = 0;
+                    mb->is_intra = 0;
                 }
             }
             if (skip_run > 0) break;   /* ran off the MB grid */
@@ -9505,6 +9598,40 @@ static int decode_slice_data(h264dec_t *d, br264_bs_t *b,
                                     mb->mvd1[cell][0] = dx;
                                     mb->mvd1[cell][1] = dy;
                                     mb->maskL1 |= 1u << cell;
+                                }
+                                /* v1.0.3 FIX (bit-exactness, B_8x8
+                                 * same-MB member view): this publish
+                                 * loop sets the cell's mask bit NOW,
+                                 * but the refidx/ref_pic stores only
+                                 * ran in the MC pass AFTER all four
+                                 * subs' mvd loops -- so a later sub's
+                                 * MVP derivation (b_mvp_for, 8.4.1.3
+                                 * refIdx matching) that queried an
+                                 * earlier same-MB sub through the
+                                 * bnb_at member view read the
+                                 * PREVIOUS frame's grid occupant's
+                                 * refidx1 (BR264_MBPOISON caught it:
+                                 * 70-108 stale reads per 12-frame
+                                 * stream).  Publish the sub's own
+                                 * parsed refs with the mask, exactly
+                                 * like the B mb_pred path's mvd
+                                 * publish -- the values are final
+                                 * (all ref_idx are parsed before any
+                                 * mvd, 7.3.5.2). */
+                                {
+                                    int p8x8 = ((gy + i) >> 1) * 2 +
+                                               ((gx + j) >> 1);
+                                    if (l == 0) {
+                                        mb->refidx[p8x8] = ridx[s];
+                                        if (ridx[s] < list0_n)
+                                            mb->ref0_pic[p8x8] =
+                                                (int)(list0[ridx[s]] - d->refs);
+                                    } else {
+                                        mb->refidx1[p8x8] = ridx1[s];
+                                        if (ridx1[s] < list1_n)
+                                            mb->ref1_pic[p8x8] =
+                                                (int)(list1[ridx1[s]] - d->refs);
+                                    }
                                 }
                                 mb->mv_valid |= 1u << cell;
                             }

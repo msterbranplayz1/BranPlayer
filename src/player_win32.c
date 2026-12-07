@@ -3,7 +3,7 @@
 #define COBJMACROS
 /* The one version string every log banner prints -- never hand-write
  * a copy anywhere else. */
-#define BRAN_PLAYER_VERSION "v1.0.2"
+#define BRAN_PLAYER_VERSION "v1.0.3"
 /* the UI animation tick. A WM_TIMER period rounds UP to the
  * next system clock interrupt (15.6 ms unless a process raised the
  * resolution), so the old 16 ms fired every 31 ms on a quiet box; 15 ms
