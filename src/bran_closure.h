@@ -70,6 +70,28 @@ static inline int bran_closure_plan(const av1_scan_hdr_t *hdrs,
 
     unsigned pending = 0;   /* bit s = slot s's content is required by
                              * some decoded frame at a higher position */
+    /* THE MFMV CHAIN. A decoded frame with use_ref_frame_mvs reads the
+     * same-precision motion field (TMVP candidates) at decode AND runs
+     * the motion-field estimation at its end -- and each estimation
+     * pass FULLY REPLACES the mfmv (the per-pass bitmap resets and the
+     * sentinel pass fills every unwritten cell), so a reader consumes
+     * EXACTLY the projection of the LAST estimator below it. A skipped
+     * estimator leaves the reader's temporal candidates stale: its
+     * blocks pick different MVs and every frame that samples its
+     * slots (or projects its saved motion field) decodes wrong -- the
+     * crafted-stream proof: a [SEF KF_copy SEF] splice after each
+     * keyframe made seeksim's landing at kf+94 mismatch 117 window
+     * frames while full sequential decode stayed exact. The sound rule
+     * is the conservative chain: every use_ref_frame_mvs frame below a
+     * DECODED use_ref_frame_mvs frame joins the decode set (its own
+     * read pulls the estimator below it in turn), and its refs become
+     * pending (the estimation projects the saved motion fields of its
+     * REFERENCE slots -- their writers must decode so the arrays are
+     * exact). The chain stops at the anchor: a keyframe cannot carry
+     * the flag and the frames above it face zero-hint-distance refs,
+     * which the temporal gates reject (the standing corpus's post-
+     * keyframe groups carry no umv frames at all). */
+    int need_mfmv = 0;
     int marked = 0;
     int s;
     for (s = wend - 1; s > lo; s--) {
@@ -113,16 +135,31 @@ static inline int bran_closure_plan(const av1_scan_hdr_t *hdrs,
                 pending = 0;
                 continue;
             }
+            /* pre-clear capture: did this frame's slot writes serve a
+             * read above? (the tail's mfmv chain test needs it) */
+            int served = (writes & pending) != 0;
             if (in_window) {
                 /* decoded unconditionally: its writes satisfy pending
                  * (the reader was above it; this is the last writer of
                  * those slots below that reader). */
                 pending &= ~writes;
-            } else if (writes & pending) {
+            } else if (served) {
                 /* skippable UNLESS it provides content a decoded frame
                  * above actually reads. */
                 if (!dec[s - lo]) { dec[s - lo] = 1; marked++; }
                 pending &= ~writes;
+            } else if (h->umv && need_mfmv) {
+                /* THE ESTIMATOR (ctx half): the reader above consumes
+                 * its projection; decode it so the grind's CDF chain
+                 * replays its (bits-determined) adaptation and the
+                 * live's full decode of it matches. Its own read is
+                 * dead -- its slot saves are read by nothing -- so the
+                 * chain STOPS here (the estimator below it serves
+                 * nothing). Its refs become pending: the estimation
+                 * projects the saved motion fields of its REF slots,
+                 * so their writers must decode. */
+                if (!dec[s - lo]) { dec[s - lo] = 1; marked++; }
+                need_mfmv = 0;   /* consumed */
             } else {
                 continue;   /* leaf: skip the whole sample */
             }
@@ -132,6 +169,14 @@ static inline int bran_closure_plan(const av1_scan_hdr_t *hdrs,
                     if (h->refs[i] >= 0)
                         pending |= 1u << h->refs[i];
             }
+            /* decoded umv frame whose reconstruction MATTERS (window
+             * output, or its slot saves are read above): its own mfmv
+             * read must be exact, so the last estimator below it joins
+             * the set. (A chain-marked estimator consumed the flag at
+             * itself: its wrong read only corrupts its own unread
+             * saves.) */
+            if (h->umv && (in_window || served))
+                need_mfmv = 1;
         }
     }
     return marked;
@@ -182,6 +227,23 @@ static inline int bran_pix_closure_plan(const av1_scan_hdr_t *hdrs,
 
     unsigned pending = 0;   /* bit s = slot s's PIXELS are required by
                              * some decoded frame at a higher position */
+    /* THE MFMV CHAIN, pixel half. A live-decoded umv frame reads the
+     * motion field, which each estimation pass fully replaces -- so
+     * the reader consumes EXACTLY the projection of the LAST estimator
+     * below it, and that projection must have run ON THE LIVE decoder
+     * (the grind's private mfmv never transfers). The last estimator
+     * therefore decodes FULL (its estimation runs at its own position,
+     * reading its REF slots' saved motion fields -- those writers are
+     * pulled into the full set so the live's arrays are fresh), but
+     * its OWN read is dead unless its slot saves are read above (the
+     * writes & pending test) -- a refresh-0 estimator leaf decodes
+     * wrong harmlessly. The recursion (reader -> estimator -> the
+     * estimator's ref writers -> their estimators...) rides the
+     * ordinary pending propagation: a writer whose saves an estimation
+     * projects is marked by the refs below, and being decoded with
+     * its saves read, ITS umv read matters, chaining to the estimator
+     * below it. */
+    int need_mfmv = 0;
     int marked = 0;
     int s;
     for (s = wend - 1; s > lo; s--) {
@@ -226,21 +288,65 @@ static inline int bran_pix_closure_plan(const av1_scan_hdr_t *hdrs,
             unsigned writes = (unsigned)h->refresh & 0xFFu;
             if (h->frame_type == AV1SCAN_KEY_FRAME && h->show_frame) {
                 /* shown key: refresh 255 satisfies every pixel
-                 * requirement (defensive; lo is the last key at/before
-                 * T, so this cannot fire for candidates) */
+                 * requirement the frames above still hold -- but
+                 * "satisfies" means THIS frame's pixels land in those
+                 * slots, so it must decode WITH PIXELS on the live
+                 * foundry whenever anything is pending. The branch
+                 * used to clear pending unmarked: a bitstream KEY
+                 * frame that the container does NOT list in stss
+                 * (mid-GOP recovery keys, remuxed open-GOP content --
+                 * prev_kf stays the last SYNC key, so the planner
+                 * treats it as an ordinary candidate) went
+                 * dec=1/full=0 = entropy-only. The grind ingested it
+                 * on its private decoder, the live never saw its
+                 * pixels, and every window frame that sampled the
+                 * post-key slots decoded against the ANCHOR's stale
+                 * picture -- seeksim on the crafted [SEF KF_copy SEF]
+                 * stream: the instant landing at kf=253/T=350
+                 * mismatched 60 window frames while kf=0 targets
+                 * passed (the copy equaled the anchor's own bytes).
+                 * Mark full when pending & writes; the invariant
+                 * full[] <= dec[] holds (the ctx walk marks every
+                 * shown-key candidate dec=1 under the same writes
+                 * test). */
+                if ((pending & writes) && !in_window && dec[s - lo] &&
+                    !full[s - lo]) {
+                    full[s - lo] = 1;
+                    marked++;
+                }
                 pending = 0;
                 continue;
             }
             if (in_window) {
                 /* decoded by the LIVE decoder: its refresh writes are
                  * real pixel writes (its own decode produces them), so
-                 * they serve pending; its refs are pixel reads. */
+                 * they serve the pending reads of the frames ABOVE --
+                 * apply them FIRST; its own refs then read the
+                 * PRE-REFRESH content of those slots, which only the
+                 * writers BELOW can provide. The order is the dec
+                 * walk's order and it is load-bearing: a window frame
+                 * that READS a slot it also REFRESHES (the rolling-
+                 * slot pattern: altref chains that keep the slot they
+                 * project from, low-latency P frames rolling LAST)
+                 * must keep that requirement alive for the writer
+                 * below it. The inverted order (reads then writes)
+                 * cancelled the requirement at the frame itself, the
+                 * true pixel provider below went entropy-only, and
+                 * the landing window decoded against keyframe-stale
+                 * reference pixels -- seeksim on av1_4k_grain: the
+                 * T=32 landing corrupted samples 33..47 (14 frames),
+                 * T=40 corrupted 41..47, while T=8/12/96 passed --
+                 * the "sometimes a seek to a position I already
+                 * played is not bit-exact" field report. */
+                pending &= ~writes;
                 if (h->has_refs) {
                     for (int i = 0; i < 7; i++)
                         if (h->refs[i] >= 0)
                             pending |= 1u << h->refs[i];
                 }
-                pending &= ~writes;
+                /* live-decoded umv reader: the last estimator below
+                 * must have run its projection ON the live */
+                if (h->umv) need_mfmv = 1;
                 continue;
             }
             /* candidate below T */
@@ -256,6 +362,27 @@ static inline int bran_pix_closure_plan(const av1_scan_hdr_t *hdrs,
                         if (h->refs[i] >= 0)
                             pending |= 1u << h->refs[i];
                 }
+                /* decoded with its saves read above: if it reads the
+                 * motion field itself, the estimator below it must
+                 * have projected on the live too */
+                if (h->umv) need_mfmv = 1;
+            } else if (h->umv && need_mfmv) {
+                /* THE ESTIMATOR: no slot of its own is read, but the
+                 * live-decoded reader directly above consumes its
+                 * projection. Decode FULL on the live so the
+                 * estimation runs at its own position; its REF slots'
+                 * saved motion fields are the projection SOURCE, so
+                 * their writers join the full set (the live's arrays
+                 * must be fresh at this frame). Its own mfmv read is
+                 * dead -- its saves are read by nothing -- so the
+                 * chain does NOT continue through it. */
+                if (!full[s - lo]) { full[s - lo] = 1; marked++; }
+                if (h->has_refs) {
+                    for (int i = 0; i < 7; i++)
+                        if (h->refs[i] >= 0)
+                            pending |= 1u << h->refs[i];
+                }
+                need_mfmv = 0;   /* consumed: the reader is served */
             }
             /* else: ctx-chain only -- the background entropy grind
              * carries it; its reads never touch pixels */

@@ -5013,11 +5013,39 @@ static void rt_task_end(av1_tile_t *t, recon_task_t *rt) {
      * wrote tuFirst, so the read side needs no annotation */
     __atomic_store_n(&rt->tuCount, L->nTus - rt->tuFirst,
                      __ATOMIC_RELAXED);
-    /* fix: the task record's plain field stores (rt_task_begin
-     * fills the arena slot directly now) must be ordered before the
-     * nTasks RMW the live-band readers bound by. */
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_fetch_add(&L->nTasks, 1, __ATOMIC_RELAXED);
+    /* v1.0.4-reship: the publication is a single-writer RELEASE
+     * STORE, not a locked RMW. Proof through the foundry live-band
+     * model, which this change keeps intact end to end:
+     *   (1) SINGLE WRITER: nTasks is incremented ONLY here, on this
+     *       tile's entropy lane (every call site of rt_task_end is
+     *       the producing thread; helpers/rt_run_band/rt_help only
+     *       ever LOAD it). No other thread can interleave an update,
+     *       so old+1 via a relaxed load + release store produces the
+     *       identical monotonic value stream the fetch_add produced.
+     *   (2) ORDERING: the record stores (rt_task_begin's plain field
+     *       fills, this tuCount store) must be visible before the
+     *       counter value that bounds them. A release store orders
+     *       ALL prior stores before itself -- the same edge the old
+     *       fence(RELEASE)+RMW pair provided (on x86-TSO the RMW was
+     *       also a full barrier; the release store is the minimal
+     *       sufficient form, and compiles to a plain mov).
+     *   (3) READER SIDE unchanged: live-band readers bound their
+     *       walks by RELAXED loads of this counter followed by the
+     *       ACQUIRE fence at rt_run_band, which orders their plain
+     *       record reads after the bound load. A reader that
+     *       observes counter == N thereby observes every record
+     *       store sequenced before the N-publication.
+     *   (4) RACE DETECTORS: both sides remain __atomic accesses, so
+     *       the C11 contract (no data race on the counter itself) is
+     *       untouched; the records' plain accesses stay covered by
+     *       the produced/published synchronizes-with edges and the
+     *       live-band fence pair exactly as before.
+     * The locked RMW cost ~20-40 serialized cycles per task on the
+     * producer's critical path; the release store is free. Same
+     * published bytes, same values. */
+    __atomic_store_n(&L->nTasks,
+                     __atomic_load_n(&L->nTasks, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELEASE);
 }
 
 /* transform_block entropy half: log one TU (called with eob known;
@@ -5028,10 +5056,17 @@ static void rt_log_tu(av1_tile_t *t, int plane, int startX, int startY,
     if (!rt_grow(L->rb, (void **)&L->tus, &L->capTus, L->nTus + 1,
                  sizeof(recon_tu_t)))
         return;
-    recon_tu_t tu_scratch_;
-    recon_tu_t *tu = &tu_scratch_;   /* private fill, plain put
-                                     * (see the memory-model note at
-                                     * the bottom of this function) */
+    /* v1.0.4-reship: fill the ARENA SLOT directly -- no 20-byte
+     * stack scratch + struct copy. The slot pointer is taken AFTER
+     * the rt_grow above (same pattern rt_task_begin uses for the
+     * task record), so a realloc of L->tus cannot move it under us;
+     * the coeffs/payload rt_grows below touch other arrays. The
+     * fill is plain stores by the producing thread, published by
+     * the nTus release store at the bottom (same memory-model
+     * contract as before: readers pass produced/published ACQUIRE
+     * or the live-band bound-load + ACQUIRE fence). Published bytes
+     * identical field for field, including the memset zeros. */
+    recon_tu_t *tu = &L->tus[L->nTus];
     memset(tu, 0, sizeof *tu);
     tu->startX = (uint16_t)startX;
     tu->startY = (uint16_t)startY;
@@ -5096,8 +5131,13 @@ static void rt_log_tu(av1_tile_t *t, int plane, int startX, int startY,
          * recon_block). RELEASE fence: orders all prior stores,
          * compiles to nothing on x86 (TSO already orders stores;
          * only the compiler was free to sink them). */
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_fetch_add(&L->nCoeffs, tu->nrec, __ATOMIC_RELAXED);
+        /* v1.0.4-reship: single-writer release store (see the
+         * proof in rt_task_end): nCoeffs is updated ONLY on this
+         * lane (the register `nc` already holds the post-count),
+         * the record stores above are ordered by the release, and
+         * the live-band readers' bound loads + ACQUIRE fence see
+         * them no later than the counter. Replaces the locked RMW. */
+        __atomic_store_n(&L->nCoeffs, nc, __ATOMIC_RELEASE);
     }
     /* memory model: the record stores above (coeff pairs
      * and this struct copy) are PLAIN accesses on this thread, made
@@ -5111,12 +5151,13 @@ static void rt_log_tu(av1_tile_t *t, int plane, int startX, int startY,
      * store or the 20-byte TU record into SSE copies; the cold
      * payload paths (palette/warp/BlockDecoded) keep rt_xput/rt_xget.
      * Published bytes are identical, field for field. */
-    L->tus[L->nTus] = *tu;   /* plain put (see above) */
-    /* fix: same release fence as the coeff publication above
-     * -- orders the TU record copy before the nTus RMW the live-band
-     * readers walk to. */
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_fetch_add(&L->nTus, 1, __ATOMIC_RELAXED);
+    /* v1.0.4-reship: single-writer release store for nTus (the full
+     * proof is in rt_task_end's comment; same shape as the nCoeffs
+     * publication above). No struct copy: the slot was filled in
+     * place. Frees one locked RMW per TU. */
+    __atomic_store_n(&L->nTus,
+                     __atomic_load_n(&L->nTus, __ATOMIC_RELAXED) + 1,
+                     __ATOMIC_RELEASE);
 }
 
 /* ---------------- recon replay ---------------- */

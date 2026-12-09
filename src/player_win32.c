@@ -3,7 +3,7 @@
 #define COBJMACROS
 /* The one version string every log banner prints -- never hand-write
  * a copy anywhere else. */
-#define BRAN_PLAYER_VERSION "v1.0.3"
+#define BRAN_PLAYER_VERSION "v1.0.4"
 /* the UI animation tick. A WM_TIMER period rounds UP to the
  * next system clock interrupt (15.6 ms unless a process raised the
  * resolution), so the old 16 ms fired every 31 ms on a quiet box; 15 ms
@@ -3015,14 +3015,23 @@ static mp3_bg_t *mp3_bg_create(z_mp3dec_t *dec, uint8_t *data, size_t size,
     return bg;
 }
 
+/* the house HARD join (def below the thread procs; the forward decl
+ * is repeated here because the bg-stop family lives this early in
+ * the TU). NEVER abandons a live thread: the escalating waits only
+ * log, the close happens after a proven exit. */
+static void join_thread_hard(HANDLE *ph, const char *who);
+
 /* Stop + destroy (joins the thread, frees dec + data; never buf). */
 static void mp3_bg_stop(mp3_bg_t *bg) {
     if (!bg) return;
     InterlockedExchange(&bg->quit, 1);
     bg->run_cancel = 1;
     if (bg->thread) {
-        WaitForSingleObject(bg->thread, 5000);
-        CloseHandle(bg->thread);
+        /* the house HARD join (the old 5000ms cap closed the handle
+         * and freed bg under a still-running decoder on timeout --
+         * the open-after-play crash family; the decode loop checks
+         * quit per frame, so the exit is guaranteed) */
+        join_thread_hard(&bg->thread, "mp3 bg decode (stop)");
     }
     if (bg->dec) z_mp3dec_destroy(bg->dec);
     if (!bg->data_borrowed) free(bg->data);   /* VFS views are
@@ -4865,6 +4874,11 @@ static void hold_release_safe(void) {
  * submit from the NEW current_sample. */
 static volatile LONG g_hold_quiet = 0;
 static volatile LONG g_dev_reset_pending = 0;
+/* the seek gen whose clock-hold budget EXPIRED mid-grind (the audio
+ * thread marks it at the hold exit; the video thread's present valve
+ * reads it to turn the seek grind's previews on -- see the expiry
+ * block in AudioFillThread). -1 = none. */
+static volatile LONG g_hold_expired_gen = -1;
 
 
 /* dead-slot paint refusals -- OUTSIDE the telem guard:
@@ -5343,7 +5357,20 @@ static int vq_present(int disp) {
          * (blurred, see the staging sites) so the video surface shows
  * steers the decode ( scrub steering re-targets the grind
          * every <=80ms). Release = the exact frame, sharp, playing. */
-        seek_prev_on = sp || (g_app.seek_dragging ? 1 : 0);
+        /* HOLD-EXPIRY PREVIEWS: when the audio hold's budget gives
+         * out mid-grind (monster GOPs on a slow box), the audio
+         * thread marks g_hold_expired_gen -- from that moment the
+         * grind's landed frames paint as visible progress, so the
+         * released audio runs against a MOVING picture closing on
+         * the target instead of a frozen pre-seek frame ("plays
+         * audio before finalizing the position"). The exact-frame
+         * latch still owns the landing itself; this only changes
+         * what the screen shows on the way there. */
+        seek_prev_on = sp || (g_app.seek_dragging ? 1 : 0) ||
+            (vq_seek_land_smp >= 0 &&
+             (int64_t)g_app.seek_gen == vq_seek_land_gen &&
+             InterlockedAdd(&g_hold_expired_gen, 0) ==
+                 (LONG)g_app.seek_gen);
     }
     vq_pres_t act;
     {
@@ -6995,7 +7022,20 @@ static int s247_init(void);
 static int s247_pass_arm(int gen, int kf, int target);
 static void s247_wait_clear(const char *why);
 static void s247_shutdown(void);
-#define S247_PREVIEW_MS_DEFAULT 0
+static void join_thread_hard(HANDLE *ph, const char *who);  /* house
+    HARD join (def below the thread procs); the s247 teardown must
+    never give up on a live thread -- the why is at the shutdown */
+/* THE KF-PREVIEW DEFAULT IS OFF (-1). The round-3 default painted the
+ * seek KEYFRAME the moment it decoded -- "the instant response" -- but
+ * the field read it as a bug: "seeking forwards to a random position
+ * sometimes plays audio and visibly paints frames before finalizing
+ * the position." The standing directive is the exact-frame contract:
+ * the FIRST paint after a seek is the frame requested ("immediately
+ * decode the frame that I am supposed to land on, then start
+ * playback"), so the screen holds the pre-seek picture while the exact
+ * landing cooks. BRAN_SEEK_PREVIEW_MS=0 restores the kf-paint A/B
+ * twin; >= N delays it N ms; -1 (default) never paints it. */
+#define S247_PREVIEW_MS_DEFAULT (-1)
 #define S247_DEADLINE_MS       15000
 #define S247_MAX_BLOBS         64
 /* the wait state (video thread private; the grind thread's liveness
@@ -7043,6 +7083,8 @@ static int g_s247_cmd_lo, g_s247_cmd_hi;   /* the snapshot's span */
 
 extern _Thread_local int av1_ent_tls_no_stamp;   /* av1dec.c */
 
+static int s247_needed_bit(int s);   /* fwd: snapshot helpers below */
+
 /* the shadow scanner feed for the virtually-ingested span (video
  * thread, at every boundary restore): the install made the live
  * decoder's state exactly what a map-honoring sequential decode would
@@ -7053,11 +7095,15 @@ extern _Thread_local int av1_ent_tls_no_stamp;   /* av1dec.c */
  * submits below, so the feed moved to the restores.) */
 static void s247_shadow_span(int from, int to) {
     for (int s = from; s < to; s++) {
-        size_t ssz = 0;
-        const uint8_t *sd = mp4_sample_view(g_app.mp4,
-                                             g_app.video_track, s, &ssz);
-        if (sd && ssz > 0)
-            seekscan_shadow(sd, ssz, s);
+        if (s247_needed_bit(s)) {
+            size_t ssz = 0;
+            const uint8_t *sd = mp4_sample_view(g_app.mp4,
+                                                 g_app.video_track, s, &ssz);
+            if (sd && ssz > 0)
+                seekscan_shadow(sd, ssz, s);
+        } else {
+            g_shadow_pos = s;   /* the codec passed it by un-ingested */
+        }
     }
 }
 
@@ -7197,6 +7243,7 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
 static int s247_pass_arm(int gen, int kf, int target) {
     if (!s247_enabled()) return 0;
     if (!s247_init()) return 0;
+    if (g_s247_wait_gen == gen) return 1;   /* already armed this gen */
     /* the closure maps must be armed for THIS landing (the plan built
      * them one block above the jump site); without them there is no
      * entropy/full split to exploit */
@@ -7353,6 +7400,10 @@ static int s247_wait_drive(int *out_tgt, int decode_idx) {
         s247_wait_clear("new seek");
         return 0;
     }
+    /* the plan-phase head-start can arm (and post the grind) before
+     * the seek keyframe submits; until the frontier passes the
+     * anchor, stand down (r==0) so the normal loop submits it */
+    if (decode_idx <= g_s247_wait_kf) return 0;
     int tgt = g_s247_wait_tgt;
     if (decode_idx >= tgt) {   /* the frontier reached/passed it */
         s247_wait_clear(NULL);
@@ -7441,6 +7492,10 @@ static int s247_wait_drive(int *out_tgt, int decode_idx) {
  * the arm-time pre-feed would double-scan the samples
          * the live now REALLY submits below. */
         s247_shadow_span(decode_idx, p);
+    } else if (p > decode_idx) {
+        /* pure-skip leap: nothing ingested -- advance the shadow over
+         * the span or the next submit feed distrusts it */
+        g_shadow_pos = p - 1;
     }
     if (p == tgt) {
         /* the landing submit: the frontier jumps to the target and
@@ -7464,9 +7519,27 @@ static void s247_shutdown(void) {
     WakeAllConditionVariable(&g_s247_cv);
     LeaveCriticalSection(&g_s247_cs);
     if (g_s247_thread) {
-        WaitForSingleObject(g_s247_thread, 4000);
-        CloseHandle(g_s247_thread);
-        g_s247_thread = NULL;
+        /* THE OPEN-AFTER-PLAY CRASH (the field report: "crashing in
+         * rare cases when opening video files after playing another
+         * video file", ACCESS_VIOLATION on the rig). The old join
+         * was WaitForSingleObject(.., 4000) + CloseHandle EVEN ON
+         * TIMEOUT: a grind pass wedged or crawling longer than 4s
+         * (a monster-GOP entropy pass on a memory-pressured i3 box,
+         * one pathological av1dec_decode_frame) left the thread
+         * RUNNING while this shutdown freed the parked seek states,
+         * DELETED g_s247_cs under it (EnterCriticalSection on a
+         * deleted CS = undefined), and returned into StopPlayback --
+         * which then closed the demuxer and unmapped the file view
+         * the still-running pass reads on EVERY sample
+         * (mp4_sample_view(g_app.mp4, ...)). The follow-on decode
+         * touched freed heap or the unmapped view: the rare AV.
+         * The join is now the house HARD join: the grind checks
+         * g_s247_quit between every sample (the per-iteration test
+         * in S247GrindProc), so it is guaranteed to exit -- a
+         * slow pass only delays the open, and the join-stall log
+         * names it. The CS delete + blob frees below are safe by
+         * construction once the thread is provably gone. */
+        join_thread_hard(&g_s247_thread, "s247 grind thread (session teardown)");
     }
     /* the thread is gone: any parked state dies here */
     EnterCriticalSection(&g_s247_cs);
@@ -8228,7 +8301,25 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             }
                         }
                     }
-                    seek_closure_arm(plan.start, disp, wend);
+                    int nskipped = seek_closure_arm(plan.start, disp,
+                                                    wend);
+                    /* THE HONEST HOLD ESTIMATE. The commit-time estimate
+                     * priced the FULL keyframe..target span at the
+                     * pace EMA; the closure now proves the real decode
+                     * set (vq_nfull + vq_nentropy samples, the mfmv
+                     * chain included). Re-price the budget from the
+                     * honest count so the audio hold covers exactly
+                     * the grind that will actually run: monster-GOP
+                     * files no longer blow past a stale span-based
+                     * estimate (the "audio starts playing before the
+                     * seek finalizes" field report), and tight closure
+                     * plans stop over-holding silence. */
+                    if (nskipped > 0 && vq_pace_ms > 0.0) {
+                        double e = (double)(vq_nfull + vq_nentropy + 2)
+                                       * vq_pace_ms + 250.0;
+                        if (e > 30000.0) e = 30000.0;
+                        InterlockedExchange(&g_hold_est_ms, (LONG)e);
+                    }
                 } else {
                     vq_skip_clear();
                 }
@@ -8305,6 +8396,16 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                          * kf's refresh-255 overwrites every slot, so
                          * the pre-seek shadow state is irrelevant). */
                         g_shadow_pos = plan.start - 1;
+                        /* the grind head-start: post the entropy pass
+                         * NOW, from the plan phase -- the grind thread
+                         * decodes its own kf copy entropy-only, so
+                         * the kf-decode window runs concurrent with
+                         * the grind's span walk instead of ahead of
+                         * it. Declined here: the kf-landing site
+                         * retries unchanged. */
+                        if (s247_pass_arm((int)g_app.seek_gen,
+                                          s234_start, target))
+                            s247_try_post();
                     }
                 }
             }
@@ -10724,6 +10825,21 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
             continue;
         }
         InterlockedExchange(&g_app.clock_hold_active, 0);
+        /* HOLD EXPIRED mid-grind (the budget gave out before the exact
+         * landing). The old behavior released the audio and left the
+         * SCREEN frozen on the pre-seek picture until the landing --
+         * the "plays audio before finalizing the position" field read:
+         * sound running against a still frame, then a sudden jump.
+         * Mark the expiry for the video thread's present valve: the
+         * seek grind turns its previews ON (each landed frame paints,
+         * the visible progress-to-target every real player shows on a
+         * slow seek) so audio and video resume TOGETHER and the seek
+         * reads as finalizing, not frozen. */
+        if (vq_seek_land_smp >= 0 &&
+            g_app.seek_gen == vq_seek_land_gen &&
+            g_app.seek_gen == g_app.clock_hold_gen) {
+            InterlockedExchange(&g_hold_expired_gen, (LONG)g_app.seek_gen);
+        }
         /* leaving the hold = no longer quiet (we may fill+write
          * on this pass). Also: if the UI thread deferred a device
          * reset to us (its quiet-skip -- see SeekCommit), this is the
@@ -12221,6 +12337,7 @@ static void StopPlayback(int reset) {
     g_vt_painted_gen = -1;         /* the paint-gen mirror */
     vq_paint_gen = -1;
     InterlockedExchange(&g_hold_est_ms, 0);   /* est is per-seek */
+    InterlockedExchange(&g_hold_expired_gen, -1);
     /* PARK, don't close -- the next session (replay, next
      * playlist track, seek-restart) adopts the device when the format
      * matches and skips the 100s-of-ms WASAPI open/close cycle the
@@ -12254,6 +12371,12 @@ static void StopPlayback(int reset) {
     /* Set SMTC to Closed so Action Center knows nothing is playing. */
     if (g_smtc) g_smtc->lpVtbl->put_PlaybackStatus(g_smtc, 0); /* 0 = Closed */
     if(reset) {
+        /* SPILL + RAM: whether this reset actually tears a loaded
+         * session down (type is set to MEDIA_NONE only at the block's
+         * tail; the boot-open and the double-stop paths reach here
+         * with nothing loaded, where the boundary repaint and the
+         * working-set trim below would be pure cost). */
+        int had_session = (g_app.type != MEDIA_NONE);
         /* the SMTC thumbnail hunt reads the mapped view
          * -- it must be DEAD before the mapping/heap data goes away
          * (same rule as the bg decode threads above). */
@@ -12283,7 +12406,46 @@ static void StopPlayback(int reset) {
         if(g_app.hbm_art) { DeleteObject(g_app.hbm_art); g_app.hbm_art=NULL; }
         g_app.art_w=0; g_app.art_h=0;
         free_id3_meta(&g_app.meta);
-        if(g_app.hwnd_play) EnableWindow(g_app.hwnd_play,FALSE); }
+        if(g_app.hwnd_play) EnableWindow(g_app.hwnd_play,FALSE);
+        if (had_session) {
+            /* THE LAST-FRAME SPILL FIX ("the last played frame in
+             * previous video files caching spilling to the next video
+             * file"): the teardown above freed every pixel the old
+             * session owned, but NOTHING invalidated the window --
+             * the D2D swapchain (and the GDI backbuffer) retain the
+             * last PRESENTED frame until the next Present, so the
+             * old video's final picture stayed on screen through
+             * the whole next-file load (100s of ms on a big MKV;
+             * longer on a cold disk) and read as the PREVIOUS file
+             * bleeding into the new one. Force the repaint HERE,
+             * synchronously: with type already MEDIA_NONE, PaintAll
+             * draws the full idle deck over every pixel of the old
+             * frame, and UpdateWindow pushes it through the D2D
+             * present before the loader even starts. Covers every
+             * reset path: open-next, Stop, END-no-advance, close. */
+            if (g_app.hwnd_main && IsWindow(g_app.hwnd_main)) {
+                InvalidateRect(g_app.hwnd_main, NULL, FALSE);
+                UpdateWindow(g_app.hwnd_main);
+            }
+            /* THE OPENED-FILES-RAM FIX ("opened files caching in
+             * RAM"): the session frees are complete and the census
+             * is clean, but the process WORKING SET still holds the
+             * old file's touched mapping pages, the freed ring/
+             * decoder buffers at their high-water, and the malloc
+             * arena's decommitted-but-resident tails -- Windows
+             * trims them lazily, so Task Manager shows the player
+             * "caching" every file it opened for minutes. Trim the
+             * set ONCE, exactly at the boundary (nothing of the new
+             * session exists yet -- the only re-fault cost lands on
+             * the loader's I/O-bound walk; the standing mptrim
+             * VirtualUnlock keeps the MAPPING trimmed during
+             * playback, this closes the same story at session end).
+             * Guarded by had_session: never at the boot open (the
+             * just-warmed code/data pages are exactly what the
+             * first playback needs) and never on the soft stop. */
+            SetProcessWorkingSetSize(GetCurrentProcess(),
+                                     (SIZE_T)-1, (SIZE_T)-1);
+        } }
     sub_free_all();   /* tracks die with the session */
     /* with every worker joined above, any queued WM_PLAYBACK_END /
      * WM_LOAD_DONE / WM_LOAD_FINISHED is stale by construction (no live
@@ -12596,8 +12758,9 @@ static void opus_bg_stop(opus_bg_t *bg) {
     if (!bg) return;
     InterlockedExchange(&bg->quit, 1);
     if (bg->thread) {
-        WaitForSingleObject(bg->thread, 5000);
-        CloseHandle(bg->thread);
+        /* the house HARD join (see mp3_bg_stop: the capped wait freed
+         * bg under a live decoder on timeout -- never abandon a thread) */
+        join_thread_hard(&bg->thread, "opus bg decode (stop)");
     }
     if (bg->dec) opusdec_destroy(bg->dec);
     ogg_free(&bg->of);
@@ -25646,8 +25809,18 @@ static void ass_worker_stop(void)
 {
     if (!g_ass_thr) return;
     SetEvent(g_ass_dead);
-    WaitForSingleObject(g_ass_thr, 4000);
-    CloseHandle(g_ass_thr); g_ass_thr = NULL;
+    /* THE HARD JOIN (same family as the s247 grind teardown): the
+     * old 4000ms-capped wait closed the handle EVEN ON TIMEOUT and
+     * freed g_ass_stg right below -- while a worker mid-render of a
+     * heavy fansub effect (a karaoke/blur compose can run for
+     * seconds at 1440p on the i3 class) kept rendering into the
+     * freed staging buffer and, one stop later, the freed assr
+     * engines (sub_free_all's "join FIRST" order only holds when
+     * the join actually waits). The open-after-open crash class.
+     * The worker breaks on the dead event between ticks and between
+     * renders, so it is guaranteed to exit; the house hard join
+     * waits it out and the join-stall log names a slow exit. */
+    join_thread_hard(&g_ass_thr, "ass worker (session teardown)");
     CloseHandle(g_ass_wake); g_ass_wake = NULL;
     CloseHandle(g_ass_dead); g_ass_dead = NULL;
     /* clear the drag-hold state (a stale latch from a previous
@@ -31557,6 +31730,10 @@ static void SeekCommit(int new_pos) {
             est = (LONG)e;
         }
         InterlockedExchange(&g_hold_est_ms, est);
+        /* the expiry marker is per-seek: a NEW commit re-arms silence
+         * (its grind starts hidden again -- the previous seek's
+         * expiry must not leak its previews into this one) */
+        InterlockedExchange(&g_hold_expired_gen, -1);
     }
     clock_hold_arm(g_app.seek_gen);
     if (g_app.hwave) {

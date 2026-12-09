@@ -3862,6 +3862,26 @@ static void yuv420_to_bgra_cc_avx512(const uint8_t *y, const uint8_t *cb,
                                      const uint8_t *cr, int y_stride,
                                      int c_stride, int width, int height,
                                      uint8_t *bgra, const av1_cc_t *cc);
+/* the v1.0.4 fused converters (twin section below): vmix+hmix+row
+ * in one pass, no ul/vl/tbuf scratch round-trip.  BRAN_NO_CCFUSE=1
+ * pins the old two-stage kernels (the A/B differential). */
+static void yuv420_to_rgb_cc_fused_avx512(const uint8_t *y, const uint8_t *cb,
+                                          const uint8_t *cr, int y_stride,
+                                          int c_stride, int width, int height,
+                                          uint8_t *rgb, const av1_cc_t *cc);
+static void yuv420_to_bgra_cc_fused_avx512(const uint8_t *y, const uint8_t *cb,
+                                           const uint8_t *cr, int y_stride,
+                                           int c_stride, int width, int height,
+                                           uint8_t *bgra, const av1_cc_t *cc);
+static void yuv420_to_rgb_cc_fused_avx2(const uint8_t *y, const uint8_t *cb,
+                                        const uint8_t *cr, int y_stride,
+                                        int c_stride, int width, int height,
+                                        uint8_t *rgb, const av1_cc_t *cc);
+static void yuv420_to_bgra_cc_fused_avx2(const uint8_t *y, const uint8_t *cb,
+                                         const uint8_t *cr, int y_stride,
+                                         int c_stride, int width, int height,
+                                         uint8_t *bgra, const av1_cc_t *cc);
+static int cc_fuse_ok(void);
 #endif
 
 /* Resolve a parsed sequence header (plus the frame height, used only
@@ -4090,6 +4110,12 @@ static void yuv420_to_bgra_cc_c(const uint8_t *y, const uint8_t *cb,
     cc_scratch_free(&sc);
 }
 
+static int cc_fuse_ok(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("BRAN_NO_CCFUSE") ? 0 : 1;
+    return cached;
+}
+
 void av1dec_yuv420_to_rgb_cc(const uint8_t *y, const uint8_t *cb,
                              const uint8_t *cr, int y_stride, int c_stride,
                              int width, int height, uint8_t *rgb,
@@ -4100,6 +4126,20 @@ void av1dec_yuv420_to_rgb_cc(const uint8_t *y, const uint8_t *cb,
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
+    /* the v1.0.4 fused converters first (no scratch round-trip);
+     * the width guards keep every vector load in-row */
+    if (cc_fuse_ok() && (cc->nearest || cc->csp == 0)) {
+        if (yuvrgb_have_avx512() && width >= 64) {
+            yuv420_to_rgb_cc_fused_avx512(y, cb, cr, y_stride, c_stride,
+                                          width, height, rgb, cc);
+            return;
+        }
+        if (yuvrgb_have_avx2() && width >= 32) {
+            yuv420_to_rgb_cc_fused_avx2(y, cb, cr, y_stride, c_stride,
+                                        width, height, rgb, cc);
+            return;
+        }
+    }
     if (yuvrgb_have_avx512() && (cc->nearest || cc->csp == 0)) {
         yuv420_to_rgb_cc_avx512(y, cb, cr, y_stride, c_stride, width,
                                 height, rgb, cc);
@@ -4126,6 +4166,20 @@ void av1dec_yuv420_to_bgra_cc(const uint8_t *y, const uint8_t *cb,
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
+    /* the v1.0.4 fused converters first (no scratch round-trip);
+     * the width guards keep every vector load in-row */
+    if (cc_fuse_ok() && (cc->nearest || cc->csp == 0)) {
+        if (yuvrgb_have_avx512() && width >= 64) {
+            yuv420_to_bgra_cc_fused_avx512(y, cb, cr, y_stride, c_stride,
+                                          width, height, bgra, cc);
+            return;
+        }
+        if (yuvrgb_have_avx2() && width >= 32) {
+            yuv420_to_bgra_cc_fused_avx2(y, cb, cr, y_stride, c_stride,
+                                        width, height, bgra, cc);
+            return;
+        }
+    }
     if (yuvrgb_have_avx512() && (cc->nearest || cc->csp == 0)) {
         yuv420_to_bgra_cc_avx512(y, cb, cr, y_stride, c_stride, width,
                                  height, bgra, cc);
@@ -4738,6 +4792,17 @@ static const unsigned char cc_rgb_idx1[64] = {
     21, 37, 6, 22, 38, 7, 23, 39, 8, 24, 40, 9, 25, 41, 10, 26,
     21, 37, 6, 22, 38, 7, 23, 39, 8, 24, 40, 9, 25, 41, 10, 26
 };
+/* the v1.0.4 single-pass RGB24 table: 16 px = 48 bytes from z =
+ * [R16|G16|B16|X16] in ONE vpermb; the store pair writes the low
+ * 48 bytes (32B + 16B), the high 16 table lanes are never stored. */
+__attribute__((aligned(64)))
+static const unsigned char cc_rgb_idx48[64] = {
+    0, 16, 32, 1, 17, 33, 2, 18, 34, 3, 19, 35, 4, 20, 36, 5,
+    21, 37, 6, 22, 38, 7, 23, 39, 8, 24, 40, 9, 25, 41, 10, 26,
+    42, 11, 27, 43, 12, 28, 44, 13, 29, 45, 14, 30, 46, 15, 31, 47,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
 __attribute__((aligned(64)))
 static const unsigned char cc_rgb_idx2[64] = {
     42, 11, 27, 43, 12, 28, 44, 13, 29, 45, 14, 30, 46, 15, 31, 47,
@@ -4753,6 +4818,17 @@ static const unsigned char cc_bgra_idx0[64] = {
     32, 16, 0, 48, 33, 17, 1, 49, 34, 18, 2, 50, 35, 19, 3, 51,
     36, 20, 4, 52, 37, 21, 5, 53, 38, 22, 6, 54, 39, 23, 7, 55
 };
+/* the v1.0.4 single-pass table: 16 BGRA pixels from z = [R16|G16|
+ * B16|FF16] in ONE vpermb + ONE 64B store (replaces the split
+ * idx0/idx1 pair + two 32B stores; pure permutation, same bytes). */
+__attribute__((aligned(64)))
+static const unsigned char cc_bgra_idx64[64] = {
+    32, 16, 0, 48, 33, 17, 1, 49, 34, 18, 2, 50, 35, 19, 3, 51,
+    36, 20, 4, 52, 37, 21, 5, 53, 38, 22, 6, 54, 39, 23, 7, 55,
+    40, 24, 8, 56, 41, 25, 9, 57, 42, 26, 10, 58, 43, 27, 11, 59,
+    44, 28, 12, 60, 45, 29, 13, 61, 46, 30, 14, 62, 47, 31, 15, 63
+};
+
 __attribute__((aligned(64)))
 static const unsigned char cc_bgra_idx1[64] = {
     40, 24, 8, 56, 41, 25, 9, 57, 42, 26, 10, 58, 43, 27, 11, 59,
@@ -5037,6 +5113,324 @@ static void yuv420_to_bgra_cc_avx512(const uint8_t *y, const uint8_t *cb,
     cc_scratch_free(&sc);
 }
 
+/* ---- the v1.0.4 fused converters --------------------------------
+ * The documented #1 AV1 lever (the v1.0.2 i3-class profile: the
+ * cc_lines scratch round-trip class is 6.8-7.9% of the sync
+ * window).  MEASURED SHAPE (this round's isolated A/B, 4K frames,
+ * scripts/cc_fuse_bench.c): a full fusion that recomputes the
+ * vertical mix from shifted chroma loads was SLOWER (avx2 +10%:
+ * the recompute's deeper dependency chains cost more than the
+ * round-trip they removed -- tbuf/ul/vl are L1-resident at these
+ * sizes, not bandwidth-bound).  What DOES win: keep the small
+ * padded tbuf (the vmix landing zone, cw+2 words, L1-hot, shallow
+ * independent t/tl/tr load chains) and fuse the HORIZONTAL mix
+ * into the row converter -- the full-width ul/vl lines (the
+ * biggest scratch, 2*width words per row per plane) and the row
+ * stage's per-chunk reload of them are GONE.  Every mixed word the
+ * row stage consumes now comes from a register produced by the
+ * same t3+tl / t3+tr adds the old hmix did, and the interleave is
+ * one vpermi2w per 32 output words (permutex2var with the d0/d1
+ * index tables) instead of unpack+permutex2var pairs.
+ *
+ * VALUE DISCIPLINE (bit-exact by construction; the C twin above is
+ * the differential, BRAN_NO_CCFUSE=1 the old-kernel A/B): the
+ * tbuf is built by the SAME vmix expressions (3*cj+cn x4 csp-0 /
+ * 4*cj nearest, with the tbuf[0]/tbuf[cw+1] edge duplicates), the
+ * e/o words are the SAME 3*T[i]+T[i-1] / 3*T[i]+T[i+1] epi16 sums
+ * (max 4080) the old hmix computed from the same tbuf bytes, and
+ * the RGB/BGRA algebra is the row kernels' verbatim epi32
+ * expressions fed through register extracts.  The scalar tail is
+ * the old tail verbatim (tbuf-based).  Dispatch contract
+ * unchanged: csp==0 || nearest only, legacy never reaches these,
+ * width >= 64. */
+
+/* d0/d1: result[2j] = e[j], result[2j+1] = o[j] (32 chroma words
+ * -> 64 luma words in natural pixel order). */
+__attribute__((aligned(64)))
+static const unsigned short cc_d0_idx[32] = {
+    0, 32, 1, 33, 2, 34, 3, 35, 4, 36, 5, 37, 6, 38, 7, 39,
+    8, 40, 9, 41, 10, 42, 11, 43, 12, 44, 13, 45, 14, 46, 15, 47
+};
+__attribute__((aligned(64)))
+static const unsigned short cc_d1_idx[32] = {
+    16, 48, 17, 49, 18, 50, 19, 51, 20, 52, 21, 53, 22, 54, 23, 55,
+    24, 56, 25, 57, 26, 58, 27, 59, 28, 60, 29, 61, 30, 62, 31, 63
+};
+
+/* one padded tbuf row -> the 64 upsampled words of one plane
+ * (d0 = luma px [2k, 2k+32), d1 = [2k+32, 2k+64)).  tbuf[0] and
+ * tbuf[cw+1] carry the edge duplicates, so NO block needs a
+ * special case: t/tl/tr are plain in-scratch loads. */
+__attribute__((target("avx512f,avx512bw,avx512vbmi"),
+               always_inline))
+static inline void cc_fused_tblock_512(const uint16_t *tbuf,
+                                       int k, int nearest,
+                                       const __m512i *d0i,
+                                       const __m512i *d1i,
+                                       __m512i *d0, __m512i *d1) {
+    const __m512i t = _mm512_loadu_si512((const __m512i *)(tbuf + 1 + k));
+    __m512i e, o;
+    if (nearest) {
+        /* 4*T[i] for both pixels of the pair (the geometry's
+         * plain-sample rule) */
+        e = o = _mm512_slli_epi16(t, 2);
+    } else {
+        const __m512i tl = _mm512_loadu_si512((const __m512i *)(tbuf + k));
+        const __m512i tr = _mm512_loadu_si512((const __m512i *)(tbuf + 2 + k));
+        __m512i t3 = _mm512_add_epi16(_mm512_add_epi16(t, t), t);
+        e = _mm512_add_epi16(t3, tl);
+        o = _mm512_add_epi16(t3, tr);
+    }
+    *d0 = _mm512_permutex2var_epi16(e, *d0i, o);
+    *d1 = _mm512_permutex2var_epi16(e, *d1i, o);
+}
+
+/* the vmix half of the old cc_lines (verbatim value expressions):
+ * tbuf[1+i] = 3*cj[i] + cn[i] (csp 0, x4 exact) or 4*cj[i]
+ * (nearest), plus the two edge duplicates.  32 chroma per step. */
+__attribute__((target("avx512f,avx512bw,avx512vbmi"),
+               always_inline))
+static inline void cc_fused_vmix_512(uint16_t *tbuf,
+                                     const uint8_t *cj,
+                                     const uint8_t *cn, int cw,
+                                     int nearest) {
+    int i = 0;
+    if (nearest) {
+        for (; i + 32 <= cw; i += 32) {
+            __m512i a = _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256((const __m256i *)(cj + i)));
+            _mm512_storeu_si512((__m512i *)(tbuf + 1 + i),
+                                _mm512_slli_epi16(a, 2));
+        }
+        for (; i < cw; i++) tbuf[1 + i] = (uint16_t)(4 * cj[i]);
+    } else {
+        for (; i + 32 <= cw; i += 32) {
+            __m512i a = _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256((const __m256i *)(cj + i)));
+            __m512i b = _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256((const __m256i *)(cn + i)));
+            __m512i t = _mm512_add_epi16(
+                _mm512_add_epi16(_mm512_add_epi16(a, a), a), b);
+            _mm512_storeu_si512((__m512i *)(tbuf + 1 + i), t);
+        }
+        for (; i < cw; i++) tbuf[1 + i] = (uint16_t)(3 * cj[i] + cn[i]);
+    }
+    tbuf[0] = tbuf[1];
+    tbuf[cw + 1] = tbuf[cw];
+}
+
+/* the 16-px RGB stage: yuv420_to_rgb_cc_row_avx512's body verbatim,
+ * the ul/vl loads replaced by the in-register ymm halves. */
+__attribute__((target("avx512f,avx512bw,avx512vbmi"),
+               always_inline))
+static inline void cc_fused_rgb16_512(const uint8_t *yrow, int x,
+                                      __m256i uw, __m256i vw,
+                                      uint8_t *out, const av1_cc_t *cc,
+                                      const cc_k512_t *k,
+                                      const __m512i *pi0,
+                                      const __m512i *pi1,
+                                      const __m512i *pi2) {
+    __m512i Yi = _mm512_cvtepu8_epi32(
+        _mm_loadu_si128((const __m128i *)(yrow + x)));
+    __m512i Ui = _mm512_cvtepu16_epi32(uw);
+    __m512i Vi = _mm512_cvtepu16_epi32(vw);
+    Ui = _mm512_sub_epi32(Ui, k->c2048);
+    Vi = _mm512_sub_epi32(Vi, k->c2048);
+    __m512i Yt = _mm512_mullo_epi32(
+        _mm512_sub_epi32(Yi, k->yoff), k->ymul);
+    __m512i R = _mm512_srai_epi32(
+        _mm512_add_epi32(_mm512_add_epi32(Yt,
+            _mm512_mullo_epi32(Vi, k->rv)), k->rnd), 20);
+    __m512i G = _mm512_srai_epi32(
+        _mm512_sub_epi32(_mm512_sub_epi32(
+            _mm512_add_epi32(Yt, k->rnd),
+            _mm512_mullo_epi32(Ui, k->gu)),
+            _mm512_mullo_epi32(Vi, k->gv)), 20);
+    __m512i B = _mm512_srai_epi32(
+        _mm512_add_epi32(_mm512_add_epi32(Yt,
+            _mm512_mullo_epi32(Ui, k->bu)), k->rnd), 20);
+    const __m512i z0 = _mm512_setzero_si512();
+    const __m512i z255 = _mm512_set1_epi32(255);
+    __m512i z = _mm512_inserti32x4(
+        _mm512_inserti32x4(
+            _mm512_castsi128_si512(_mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(R, z0), z255))),
+            _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(G, z0), z255)), 1),
+        _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(B, z0), z255)), 2);
+    __m512i d = _mm512_permutexvar_epi8(*pi2, z);
+    _mm256_storeu_si256((__m256i *)(out + (size_t)x * 3),
+                        _mm512_castsi512_si256(d));
+    _mm_storeu_si128((__m128i *)(out + (size_t)x * 3 + 32),
+                     _mm512_extracti32x4_epi32(d, 2));
+    (void)cc; (void)pi0; (void)pi1;
+}
+
+/* the 16-px BGRA stage (same discipline; pi2 unused -- the bgra
+ * tables fit two vpermb passes). */
+__attribute__((target("avx512f,avx512bw,avx512vbmi"),
+               always_inline))
+static inline void cc_fused_bgra16_512(const uint8_t *yrow, int x,
+                                       __m256i uw, __m256i vw,
+                                       uint8_t *out, const av1_cc_t *cc,
+                                       const cc_k512_t *k,
+                                       const __m512i *pi0,
+                                       const __m512i *pi1,
+                                       const __m512i *pi2) {
+    __m512i Yi = _mm512_cvtepu8_epi32(
+        _mm_loadu_si128((const __m128i *)(yrow + x)));
+    __m512i Ui = _mm512_cvtepu16_epi32(uw);
+    __m512i Vi = _mm512_cvtepu16_epi32(vw);
+    Ui = _mm512_sub_epi32(Ui, k->c2048);
+    Vi = _mm512_sub_epi32(Vi, k->c2048);
+    __m512i Yt = _mm512_mullo_epi32(
+        _mm512_sub_epi32(Yi, k->yoff), k->ymul);
+    __m512i R = _mm512_srai_epi32(
+        _mm512_add_epi32(_mm512_add_epi32(Yt,
+            _mm512_mullo_epi32(Vi, k->rv)), k->rnd), 20);
+    __m512i G = _mm512_srai_epi32(
+        _mm512_sub_epi32(_mm512_sub_epi32(
+            _mm512_add_epi32(Yt, k->rnd),
+            _mm512_mullo_epi32(Ui, k->gu)),
+            _mm512_mullo_epi32(Vi, k->gv)), 20);
+    __m512i B = _mm512_srai_epi32(
+        _mm512_add_epi32(_mm512_add_epi32(Yt,
+            _mm512_mullo_epi32(Ui, k->bu)), k->rnd), 20);
+    const __m512i z0 = _mm512_setzero_si512();
+    const __m512i z255 = _mm512_set1_epi32(255);
+    const __m128i ff = _mm_set1_epi32(-1);
+    __m512i z = _mm512_inserti32x4(
+        _mm512_inserti32x4(
+            _mm512_inserti32x4(
+                _mm512_castsi128_si512(_mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(R, z0), z255))),
+                _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(G, z0), z255)), 1),
+            _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(B, z0), z255)), 2), ff, 3);
+    _mm512_storeu_si512((__m512i *)(out + (size_t)x * 4),
+        _mm512_permutexvar_epi8(*pi2, z));
+    (void)cc; (void)pi0; (void)pi1;
+}
+
+/* the shared fused row driver body (rgb | bgra via the stage
+ * helper, 3 | 4 bytes per px): vmix into the padded tbuf, then the
+ * horizontal mix + RGB stage in one pass -- emits whole 16-px
+ * chunks while they fit, hands the remainder to the exact scalar
+ * tail (the old tail, verbatim, tbuf-based). */
+#define CC_FUSED_512_BODY(STAGE_, FALLBACK_, OUT_, PIX_)                   \
+    av1_cc_scratch sc;                                                     \
+    if (!cc_scratch_init(&sc, width)) {                                    \
+        FALLBACK_(y, cb, cr, y_stride, c_stride, width, height,            \
+                  OUT_, cc);                                               \
+        return;                                                            \
+    }                                                                      \
+    int cw = (width + 1) >> 1, crows = (height + 1) >> 1;                  \
+    cc_k512_t k;                                                           \
+    cc_k512_init(&k, cc);                                                  \
+    const __m512i d0i = _mm512_load_si512((const __m512i *)cc_d0_idx);     \
+    const __m512i d1i = _mm512_load_si512((const __m512i *)cc_d1_idx);     \
+    for (int j = 0; j < height; j++) {                                     \
+        int cj = j >> 1, jodd = j & 1;                                     \
+        const uint8_t *un = cc_neighbor_row(cb, c_stride, cj, crows, jodd);\
+        const uint8_t *vn = cc_neighbor_row(cr, c_stride, cj, crows, jodd);\
+        cc_fused_vmix_512(sc.tu, cb + (size_t)cj * c_stride, un, cw,       \
+                          cc->nearest);                                    \
+        cc_fused_vmix_512(sc.tv, cr + (size_t)cj * c_stride, vn, cw,       \
+                          cc->nearest);                                    \
+        const uint8_t *yrow = y + (size_t)j * y_stride;                    \
+        uint8_t *out = OUT_ + (size_t)j * width * (PIX_);                  \
+        int xe = 0;   /* first unemitted px */                             \
+        for (int kb = 0; kb + 32 <= cw; kb += 32) {                        \
+            __m512i ud0, ud1, vd0, vd1;                                    \
+            cc_fused_tblock_512(sc.tu, kb, cc->nearest, &d0i, &d1i,        \
+                                &ud0, &ud1);                               \
+            cc_fused_tblock_512(sc.tv, kb, cc->nearest, &d0i, &d1i,        \
+                                &vd0, &vd1);                               \
+            /* 4 x 16-px chunks; stop at the row edge -- the scalar
+             * tail finishes this block's remaining words */               \
+            if (xe + 16 <= width) {                                        \
+                STAGE_(yrow, xe, _mm512_castsi512_si256(ud0),              \
+                      _mm512_castsi512_si256(vd0), out, cc, &k,            \
+                      &i0, &i1, &i2);                                      \
+                xe += 16;                                                  \
+            }                                                              \
+            if (xe + 16 <= width) {                                        \
+                STAGE_(yrow, xe, _mm512_extracti64x4_epi64(ud0, 1),        \
+                      _mm512_extracti64x4_epi64(vd0, 1), out, cc, &k,      \
+                      &i0, &i1, &i2);                                      \
+                xe += 16;                                                  \
+            }                                                              \
+            if (xe + 16 <= width) {                                        \
+                STAGE_(yrow, xe, _mm512_castsi512_si256(ud1),              \
+                      _mm512_castsi512_si256(vd1), out, cc, &k,            \
+                      &i0, &i1, &i2);                                      \
+                xe += 16;                                                  \
+            }                                                              \
+            if (xe + 16 <= width) {                                        \
+                STAGE_(yrow, xe, _mm512_extracti64x4_epi64(ud1, 1),        \
+                      _mm512_extracti64x4_epi64(vd1, 1), out, cc, &k,      \
+                      &i0, &i1, &i2);                                      \
+                xe += 16;                                                  \
+            }                                                              \
+        }                                                                  \
+        for (; xe < width; xe++) {   /* the old tail, verbatim */          \
+            int i2 = xe >> 1;                                              \
+            int tu = sc.tu[1 + i2];                                        \
+            int tv = sc.tv[1 + i2];                                        \
+            int uw, vw;                                                    \
+            if (cc->nearest) {                                             \
+                uw = 4 * tu; vw = 4 * tv;                                  \
+            } else {                                                       \
+                int pu = (xe & 1) ? sc.tu[2 + i2] : sc.tu[i2];             \
+                int pv = (xe & 1) ? sc.tv[2 + i2] : sc.tv[i2];             \
+                uw = 3 * tu + pu; vw = 3 * tv + pv;                        \
+            }                                                              \
+            int Yt = (yrow[xe] - cc->y_off) * cc->y_mul;                   \
+            int U = uw - 2048, V = vw - 2048;                              \
+            int R = (Yt + V * cc->r_v + CC_RND) >> 20;                     \
+            int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;      \
+            int B = (Yt + U * cc->b_u + CC_RND) >> 20;                     \
+            out[xe * (PIX_) + 0] =                                         \
+                (uint8_t)av1_clip_pix8((PIX_) == 3 ? R : B);               \
+            out[xe * (PIX_) + 1] = (uint8_t)av1_clip_pix8(G);              \
+            out[xe * (PIX_) + 2] =                                         \
+                (uint8_t)av1_clip_pix8((PIX_) == 3 ? B : R);               \
+            if ((PIX_) == 4) out[xe * 4 + 3] = 255;                        \
+        }                                                                  \
+    }                                                                      \
+    cc_scratch_free(&sc);
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi")))
+static void yuv420_to_rgb_cc_fused_avx512(const uint8_t *y,
+                                          const uint8_t *cb,
+                                          const uint8_t *cr,
+                                          int y_stride, int c_stride,
+                                          int width, int height,
+                                          uint8_t *rgb,
+                                          const av1_cc_t *cc) {
+    if (!rgb) return;
+    const __m512i i0 =
+        _mm512_load_si512((const __m512i *)cc_rgb_idx0);
+    const __m512i i1 =
+        _mm512_load_si512((const __m512i *)cc_rgb_idx1);
+    const __m512i i2 =
+        _mm512_load_si512((const __m512i *)cc_rgb_idx48);
+    CC_FUSED_512_BODY(cc_fused_rgb16_512, yuv420_to_rgb_cc_c, rgb, 3);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi")))
+static void yuv420_to_bgra_cc_fused_avx512(const uint8_t *y,
+                                           const uint8_t *cb,
+                                           const uint8_t *cr,
+                                           int y_stride, int c_stride,
+                                           int width, int height,
+                                           uint8_t *bgra,
+                                           const av1_cc_t *cc) {
+    if (!bgra) return;
+    const __m512i i0 =
+        _mm512_load_si512((const __m512i *)cc_bgra_idx0);
+    const __m512i i1 =
+        _mm512_load_si512((const __m512i *)cc_bgra_idx1);
+    const __m512i i2 =
+        _mm512_load_si512((const __m512i *)cc_bgra_idx64);
+    CC_FUSED_512_BODY(cc_fused_bgra16_512, yuv420_to_bgra_cc_c, bgra, 4);
+}
 typedef struct {
     __m256i yoff, ymul, rv, gu, gv, bu, rnd, c2048;
 } cc_k_t;
@@ -5140,6 +5534,247 @@ static void cc_lines_avx2(uint16_t *dst, uint16_t *tbuf,
         _mm256_permute4x64_epi64(_mm256_packs_epi32(v32_, v32_), 0x08), \
         _mm256_setzero_si256()))
 
+/* ---- the v1.0.4 fused converters, AVX2 twins ---------------------
+ * Same Design-D discipline as the 512 section above: the padded
+ * tbuf carries the edge duplicates (no block special cases), the
+ * horizontal mix feeds the row stage in-register, and the ul/vl
+ * round-trip is gone.  16 chroma words (32 luma px) per block;
+ * the vmix uses one vpmovzxbw pair + one 32-byte store per 16
+ * chroma (the old cc_lines_avx2 vmix walked SSE halves). */
+__attribute__((target("avx2"), always_inline))
+static inline void cc_fused_vmix_256(uint16_t *tbuf,
+                                     const uint8_t *cj,
+                                     const uint8_t *cn, int cw,
+                                     int nearest) {
+    int i = 0;
+    if (nearest) {
+        for (; i + 16 <= cw; i += 16) {
+            __m256i a = _mm256_cvtepu8_epi16(
+                _mm_loadu_si128((const __m128i *)(cj + i)));
+            _mm256_storeu_si256((__m256i *)(tbuf + 1 + i),
+                                _mm256_slli_epi16(a, 2));
+        }
+        for (; i < cw; i++) tbuf[1 + i] = (uint16_t)(4 * cj[i]);
+    } else {
+        for (; i + 16 <= cw; i += 16) {
+            __m256i a = _mm256_cvtepu8_epi16(
+                _mm_loadu_si128((const __m128i *)(cj + i)));
+            __m256i b = _mm256_cvtepu8_epi16(
+                _mm_loadu_si128((const __m128i *)(cn + i)));
+            __m256i t = _mm256_add_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(a, a), a), b);
+            _mm256_storeu_si256((__m256i *)(tbuf + 1 + i), t);
+        }
+        for (; i < cw; i++) tbuf[1 + i] = (uint16_t)(3 * cj[i] + cn[i]);
+    }
+    tbuf[0] = tbuf[1];
+    tbuf[cw + 1] = tbuf[cw];
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline void cc_fused_tblock_256(const uint16_t *tbuf, int k,
+                                       int nearest, __m256i *d0,
+                                       __m256i *d1) {
+    const __m256i t = _mm256_loadu_si256((const __m256i *)(tbuf + 1 + k));
+    __m256i e, o;
+    if (nearest) {
+        e = o = _mm256_slli_epi16(t, 2);
+    } else {
+        const __m256i tl = _mm256_loadu_si256((const __m256i *)(tbuf + k));
+        const __m256i tr = _mm256_loadu_si256((const __m256i *)(tbuf + 2 + k));
+        __m256i t3 = _mm256_add_epi16(_mm256_add_epi16(t, t), t);
+        e = _mm256_add_epi16(t3, tl);
+        o = _mm256_add_epi16(t3, tr);
+    }
+    __m256i lo = _mm256_unpacklo_epi16(e, o);
+    __m256i hi = _mm256_unpackhi_epi16(e, o);
+    *d0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+    *d1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+}
+
+/* the 8-px stages: the row kernels' math verbatim; the ul/vl
+ * loads replaced by in-register xmm quarters and the saturation +
+ * interleave tail replaced by the v1.0.4 packus chain (see the
+ * comments inside; clip-exact by the cc_fuse_ab differential). */
+__attribute__((target("avx2"), always_inline))
+static inline void cc_fused_rgb8_256(const uint8_t *yrow, int x,
+                                     __m128i uw, __m128i vw,
+                                     uint8_t *out, const av1_cc_t *cc,
+                                     const cc_k_t *k) {
+    __m256i Yi = _mm256_cvtepu8_epi32(
+        _mm_loadl_epi64((const __m128i *)(yrow + x)));
+    __m256i Ui = _mm256_cvtepu16_epi32(uw);
+    __m256i Vi = _mm256_cvtepu16_epi32(vw);
+    Ui = _mm256_sub_epi32(Ui, k->c2048);
+    Vi = _mm256_sub_epi32(Vi, k->c2048);
+    __m256i Yt = _mm256_mullo_epi32(
+        _mm256_sub_epi32(Yi, k->yoff), k->ymul);
+    __m256i R = _mm256_srai_epi32(
+        _mm256_add_epi32(_mm256_add_epi32(Yt,
+            _mm256_mullo_epi32(Vi, k->rv)), k->rnd), 20);
+    __m256i G = _mm256_srai_epi32(
+        _mm256_sub_epi32(_mm256_sub_epi32(
+            _mm256_add_epi32(Yt, k->rnd),
+            _mm256_mullo_epi32(Ui, k->gu)),
+            _mm256_mullo_epi32(Vi, k->gv)), 20);
+    __m256i B = _mm256_srai_epi32(
+        _mm256_add_epi32(_mm256_add_epi32(Yt,
+            _mm256_mullo_epi32(Ui, k->bu)), k->rnd), 20);
+    /* the v1.0.4 saturation chain: packus_epi32 x2 + packus_epi16
+     * give the PLANAR bytes [r0-3 g0-3 b0-3 | r4-7 g4-7 b4-7] per
+     * lane (clip-exact: negatives -> 0 at the word pack, >255 -> 255
+     * at the byte pack -- the same final bytes CC_SAT8 produced,
+     * scripts/cc_fuse_ab.c gate), then three pshufb + one blend
+     * build the straddling RGB24 stores.  p5 pressure drops from
+     * ~13 shuffles per 8 px to 7. */
+    __m256i RG = _mm256_packus_epi32(R, G);
+    __m256i Bf = _mm256_packus_epi32(B, B);
+    __m256i by = _mm256_packus_epi16(RG, Bf);
+    __m128i lo = _mm256_castsi256_si128(by);
+    __m128i hi = _mm256_extracti128_si256(by, 1);
+    const __m128i mA = _mm_setr_epi8(
+        0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, -16, -16, -16, -16);
+    const __m128i mB = _mm_setr_epi8(
+        -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16, -16,
+        0, 4, 8, 1);
+    const __m128i mC = _mm_setr_epi8(
+        5, 9, 2, 6, 10, 3, 7, 11, -16, -16, -16, -16, -16, -16, -16, -16);
+    __m128i A = _mm_blend_epi16(_mm_shuffle_epi8(lo, mA),
+                                _mm_shuffle_epi8(hi, mB), 0xC0);
+    _mm_storeu_si128((__m128i *)(out + (size_t)x * 3), A);
+    _mm_storel_epi64((__m128i *)(out + (size_t)x * 3 + 16),
+                     _mm_shuffle_epi8(hi, mC));
+    (void)cc;
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline void cc_fused_bgra8_256(const uint8_t *yrow, int x,
+                                      __m128i uw, __m128i vw,
+                                      uint8_t *out, const av1_cc_t *cc,
+                                      const cc_k_t *k) {
+    __m256i Yi = _mm256_cvtepu8_epi32(
+        _mm_loadl_epi64((const __m128i *)(yrow + x)));
+    __m256i Ui = _mm256_cvtepu16_epi32(uw);
+    __m256i Vi = _mm256_cvtepu16_epi32(vw);
+    Ui = _mm256_sub_epi32(Ui, k->c2048);
+    Vi = _mm256_sub_epi32(Vi, k->c2048);
+    __m256i Yt = _mm256_mullo_epi32(
+        _mm256_sub_epi32(Yi, k->yoff), k->ymul);
+    __m256i R = _mm256_srai_epi32(
+        _mm256_add_epi32(_mm256_add_epi32(Yt,
+            _mm256_mullo_epi32(Vi, k->rv)), k->rnd), 20);
+    __m256i G = _mm256_srai_epi32(
+        _mm256_sub_epi32(_mm256_sub_epi32(
+            _mm256_add_epi32(Yt, k->rnd),
+            _mm256_mullo_epi32(Ui, k->gu)),
+            _mm256_mullo_epi32(Vi, k->gv)), 20);
+    __m256i B = _mm256_srai_epi32(
+        _mm256_add_epi32(_mm256_add_epi32(Yt,
+            _mm256_mullo_epi32(Ui, k->bu)), k->rnd), 20);
+    /* the v1.0.4 saturation chain (verified clip-exact in
+     * scripts/cc_fuse_ab.c + /tmp/sat_test.c): planar words ->
+     * planar bytes -> ONE ymm pshufb interleave -> ONE 32B store.
+     * p5 pressure drops from ~13 shuffles per 8 px to 3. */
+    __m256i RG = _mm256_packus_epi32(R, G);
+    __m256i Bf = _mm256_packus_epi32(B, _mm256_set1_epi32(255));
+    __m256i by = _mm256_packus_epi16(RG, Bf);
+    const __m128i m1 = _mm_setr_epi8(
+        8, 4, 0, 12, 9, 5, 1, 12, 10, 6, 2, 12, 11, 7, 3, 12);
+    __m256i px = _mm256_shuffle_epi8(by, _mm256_broadcastsi128_si256(m1));
+    _mm256_storeu_si256((__m256i *)(out + (size_t)x * 4), px);
+    (void)cc;
+}
+
+#define CC_FUSED_256_BODY(STAGE_, FALLBACK_, OUT_, PIX_)                   \
+    av1_cc_scratch sc;                                                     \
+    if (!cc_scratch_init(&sc, width)) {                                    \
+        FALLBACK_(y, cb, cr, y_stride, c_stride, width, height,            \
+                  OUT_, cc);                                               \
+        return;                                                            \
+    }                                                                      \
+    int cw = (width + 1) >> 1, crows = (height + 1) >> 1;                  \
+    cc_k_t k;                                                              \
+    cc_k_init(&k, cc);                                                     \
+    for (int j = 0; j < height; j++) {                                     \
+        int cj = j >> 1, jodd = j & 1;                                     \
+        const uint8_t *un = cc_neighbor_row(cb, c_stride, cj, crows, jodd);\
+        const uint8_t *vn = cc_neighbor_row(cr, c_stride, cj, crows, jodd);\
+        cc_fused_vmix_256(sc.tu, cb + (size_t)cj * c_stride, un, cw,       \
+                          cc->nearest);                                    \
+        cc_fused_vmix_256(sc.tv, cr + (size_t)cj * c_stride, vn, cw,       \
+                          cc->nearest);                                    \
+        const uint8_t *yrow = y + (size_t)j * y_stride;                    \
+        uint8_t *out = OUT_ + (size_t)j * width * (PIX_);                  \
+        int xe = 0;                                                        \
+        for (int kb = 0; kb + 16 <= cw; kb += 16) {                        \
+            __m256i ud0, ud1, vd0, vd1;                                    \
+            cc_fused_tblock_256(sc.tu, kb, cc->nearest, &ud0, &ud1);       \
+            cc_fused_tblock_256(sc.tv, kb, cc->nearest, &vd0, &vd1);       \
+            if (xe + 8 <= width) {                                         \
+                STAGE_(yrow, xe, _mm256_castsi256_si128(ud0),              \
+                      _mm256_castsi256_si128(vd0), out, cc, &k);           \
+                xe += 8;                                                   \
+            }                                                              \
+            if (xe + 8 <= width) {                                         \
+                STAGE_(yrow, xe, _mm256_extracti128_si256(ud0, 1),         \
+                      _mm256_extracti128_si256(vd0, 1), out, cc, &k);      \
+                xe += 8;                                                   \
+            }                                                              \
+            if (xe + 8 <= width) {                                         \
+                STAGE_(yrow, xe, _mm256_castsi256_si128(ud1),              \
+                      _mm256_castsi256_si128(vd1), out, cc, &k);           \
+                xe += 8;                                                   \
+            }                                                              \
+            if (xe + 8 <= width) {                                         \
+                STAGE_(yrow, xe, _mm256_extracti128_si256(ud1, 1),         \
+                      _mm256_extracti128_si256(vd1, 1), out, cc, &k);      \
+                xe += 8;                                                   \
+            }                                                              \
+        }                                                                  \
+        for (; xe < width; xe++) {   /* the old tail, verbatim */          \
+            int i2 = xe >> 1;                                              \
+            int tu = sc.tu[1 + i2];                                        \
+            int tv = sc.tv[1 + i2];                                        \
+            int uw, vw;                                                    \
+            if (cc->nearest) {                                             \
+                uw = 4 * tu; vw = 4 * tv;                                  \
+            } else {                                                       \
+                int pu = (xe & 1) ? sc.tu[2 + i2] : sc.tu[i2];             \
+                int pv = (xe & 1) ? sc.tv[2 + i2] : sc.tv[i2];             \
+                uw = 3 * tu + pu; vw = 3 * tv + pv;                        \
+            }                                                              \
+            int Yt = (yrow[xe] - cc->y_off) * cc->y_mul;                   \
+            int U = uw - 2048, V = vw - 2048;                              \
+            int R = (Yt + V * cc->r_v + CC_RND) >> 20;                     \
+            int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;      \
+            int B = (Yt + U * cc->b_u + CC_RND) >> 20;                     \
+            out[xe * (PIX_) + 0] =                                         \
+                (uint8_t)av1_clip_pix8((PIX_) == 3 ? R : B);               \
+            out[xe * (PIX_) + 1] = (uint8_t)av1_clip_pix8(G);              \
+            out[xe * (PIX_) + 2] =                                         \
+                (uint8_t)av1_clip_pix8((PIX_) == 3 ? B : R);               \
+            if ((PIX_) == 4) out[xe * 4 + 3] = 255;                        \
+        }                                                                  \
+    }                                                                      \
+    cc_scratch_free(&sc);
+
+__attribute__((target("avx2")))
+static void yuv420_to_rgb_cc_fused_avx2(const uint8_t *y, const uint8_t *cb,
+                                        const uint8_t *cr, int y_stride,
+                                        int c_stride, int width, int height,
+                                        uint8_t *rgb, const av1_cc_t *cc) {
+    if (!rgb) return;
+    CC_FUSED_256_BODY(cc_fused_rgb8_256, yuv420_to_rgb_cc_c, rgb, 3);
+}
+
+__attribute__((target("avx2")))
+static void yuv420_to_bgra_cc_fused_avx2(const uint8_t *y, const uint8_t *cb,
+                                         const uint8_t *cr, int y_stride,
+                                         int c_stride, int width, int height,
+                                         uint8_t *bgra, const av1_cc_t *cc) {
+    if (!bgra) return;
+    CC_FUSED_256_BODY(cc_fused_bgra8_256, yuv420_to_bgra_cc_c, bgra, 4);
+}
 __attribute__((target("avx2")))
 static void yuv420_to_rgb_cc_row_avx2(const uint8_t *yrow,
                                       const uint16_t *ul,
@@ -9380,6 +10015,12 @@ int av1scan_sample(void *ctx, const uint8_t *sample, size_t size,
                     if (d->fr.frame_refs_short_signaling) return -1;
                     for (int i = 0; i < 7; i++)
                         o->refs[i] = d->fr.ref_frame_idx[i];
+                    /* the mfmv chain flag: this frame reads temporal
+                     * candidates at decode AND runs the motion-field
+                     * estimation at its end (the same flag gates both).
+                     * The closure must model the chain or its skips
+                     * corrupt every TMVP read above them. */
+                    o->umv = d->fr.use_ref_frame_mvs;
                 } else {
                     for (int i = 0; i < 7; i++) o->refs[i] = -1;
                 }

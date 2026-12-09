@@ -359,6 +359,10 @@ typedef struct {
     int refresh;         /* refresh_frame_flags (SEF: 0, or 255 of-key) */
     int has_refs;        /* 1 = inter/switch (refs[] valid) */
     int refs[7];         /* ref_frame_idx[7]; -1 when !has_refs */
+    int umv;             /* use_ref_frame_mvs: the frame READS the mfmv
+                          * (TMVP) at decode AND runs the motion-field
+                          * estimation at its end (the same flag gates
+                          * both) -- the closure's mfmv chain seed */
 } av1_scan_hdr_t;
 
 /* Create a scanner seeded from the MP4 av1C box (codec_config).
