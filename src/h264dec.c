@@ -2268,7 +2268,7 @@ static void intra_chroma_predict_mb(h264dec_t *d, int x0, int y0,
 #define ABV(i) above[(i) + 1]
 #define LFT(i) lft[(i) + 1]
     switch (mode) {
-    case 0: { /* DC - per 4x4 chroma block (8.3.4.1, 8-132..8-141).
+    case 0: { /* DC — per 4x4 chroma block (8.3.4.1, 8-132..8-141).
          * Each of the four 4x4 blocks gets its own DC from ITS four
          * above samples p[x+xO,-1] and ITS four left samples p[-1,y+yO]
          * (with the (4,0)/(0,4) blocks' fallbacks reading the MB's top
@@ -5618,7 +5618,7 @@ static void direct_sp_prepare(h264dec_t *d, int mbx, int mby,
 
 /* ---- direct prediction for one 8x8 sub-block (8.4.1.2, frames) ----
  * Fills per-8x8: predflags/refIdx/mvL0/mvL1 (constant across the 8x8
- * with direct_8x8_inference; per-4x4 otherwise - we always apply per 8x8
+ * with direct_8x8_inference; per-4x4 otherwise — we always apply per 8x8
  * when inference is set, per 4x4 when not).
  * Lists are the current slice's resolved lists. */
 
@@ -8042,7 +8042,7 @@ static int decode_slice_data_cabac(h264dec_t *d, br264_bs_t *b,
                 }
                 cabac_parse_residual(d, &cab, mb, pps, 0, &co);
                 /* reconstruct: per-block predict + residual add (interleaved
-                 * - same-MB neighbours must be already reconstructed) */
+                 * — same-MB neighbours must be already reconstructed) */
                 if (is8) {
                     int use_i8mb = br264_i8_mb_mode();
                     intra8x8_mb_t i8g;

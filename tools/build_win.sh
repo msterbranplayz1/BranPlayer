@@ -49,7 +49,10 @@ m() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
 # stay baseline, and WinMain gates on the CPU reporting AVX2 before any
 # of that code can run.
 OPT=-O3
-DEFINES="-DBRAN_SYNTH_FAST"
+# BRAN_TELEM compiles the deep-telemetry core (src/bran_telem.h) in --
+# the flavor the v1.0.5 release exe is built with.  Without it the tree
+# still builds: every telemetry site is inside #ifdef BRAN_TELEM.
+DEFINES="-DBRAN_TELEM -DBRAN_SYNTH_FAST"
 WARN="-Wall -Wno-unused-variable -Wno-format -Wno-unknown-pragmas -Wno-misleading-indentation"
 PLAYER_INIT=-ftrivial-auto-var-init=zero
 LINK="-Wl,--subsystem,windows"

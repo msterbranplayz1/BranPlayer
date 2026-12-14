@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
 #ifdef BRAN_VALIDATE
 #include <stdio.h>
@@ -290,11 +291,15 @@ typedef struct {
      * (99.98% of corpus pairs; 10-bit was tried and reverted -- the
      * extra 1.8% extended-path bails cost more than the smaller table
      * saved, because cold misses scale with TOUCHED lines, not table
-     * size). Entry: [3:0] len (1..12 leaf/dead, 0 = extended), [7:4] x,
-     * [11:8] y, both pre-linbits and <= 15 (verified against every
-     * table). Same walk semantics as lut1: dead prefix -> synthetic
-     * (0,0) leaf at the depth it died; still internal at depth 12 ->
-     * len 0 (extended path). Longest pair codeword is 19 bits. */
+     * size. v1.0.5 re-tried 11-bit for the 4-stream kernel's combined
+     * 32 KB live set and measured it flat on the corpus -- the streams
+     * mostly share tables, so the live set already sits in L1 -- so the
+     * 12-bit width stands). Entry: [3:0] len (1..12 leaf/dead, 0 =
+     * extended), [7:4] x, [11:8] y, both pre-linbits and <= 15
+     * (verified against every table), [15] the linbits-escape mark.
+     * Same walk semantics as lut1: dead prefix -> synthetic (0,0) leaf
+     * at the depth it died; still internal at depth 12 -> len 0
+     * (extended path). Longest pair codeword is 19 bits. */
     uint16_t lut12[4096];
 } huff_tree_t;
 
@@ -1546,7 +1551,65 @@ static int huff_pairs_bulk2(const uint8_t *data, const huff_tree_t *tA, int linA
 #define B4_B_EXT 2
 #define B4_C_EXT 4
 #define B4_D_EXT 8
-__attribute__((noinline))
+/* ---- the unified branchless pair decode (v1.0.5) -----------------------
+ * One formula for BOTH LUT entry classes (plain and linbits-escape) and
+ * every value/sign combination -- the old kernel branched on
+ * (entry & 0x8000), (x == 15), (x > 0), (y == 15), (y > 0) per pair, up
+ * to three data-dependent, effectively random branches per stream per
+ * pair on linbits-heavy material; each mispredict cost the whole
+ * 4-stream interleave ~20 cycles. The branchless form computes the
+ * IDENTICAL bits, values and advance:
+ *
+ *   ax0 = entry x (0..15, pre-linbits);  nzx = -(ax0 != 0)
+ *   lx  = linA & -(ax0 == 15)          -- linbits consumed iff x==15
+ *   shx = sh0 - L - lx                 -- first bit after (codeword + x-linbits)
+ *   ax  = ax0 + ((w >> (shx+1)) & (mask & -(ax0==15)))
+ *                                      -- the linbits payload (0 bits when
+ *                                         not applicable: mask is 0 for
+ *                                         no-linbits tables, and -(ax0==15)
+ *                                         is 0 for x != 15; a 0 mask adds
+ *                                         exactly 0 and consumes 0 bits)
+ *   bx  = nzx & bit(shx)               -- x sign iff x != 0
+ *   shy = shx + nzx                    -- 1 lower iff the x sign was consumed
+ *   (same for y; advance = sh0 - shyy - nzy)
+ *
+ * Equivalence to the branched form, case by case:
+ *   plain x in 1..14 : lx=0, mask term 0, sign at shx, y at shx-1  == old
+ *   x == 0           : no sign, y starts at shx                      == old
+ *   x == 15, linA>0  : linbits at [shx+1, shx+lx), sign at shx       == old
+ *   x == 15, linA==0 : mask==0 -> +0, sign at shx (15 != 0)          == old
+ *   escape entry with x!=15 (flag set by y==15): x handled plain     == old
+ * Shift-range safety: the reload guard keeps off <= 17 at iteration
+ * entry, so sh0 >= 46 and every shift index stays in [0, 63]
+ * (max consumption = 12 + 13 + 2 = 27 bits < 46). */
+#define BRAN_PAIR_BL(w, lut, lin, mask, off, p, xr, idx)                      \
+    do {                                                                      \
+        int sh0_ = 63 - (off);                                                \
+        int peek_ = (int)((w) >> (sh0_ - 11)) & 0xFFF;                        \
+        uint16_t e_ = (lut)[peek_];                                           \
+        int L_ = e_ & 15;                                                     \
+        if (L_ == 0) {                                                        \
+            why |= EXT_;              /* >12-bit codeword: general path */    \
+        } else {                                                              \
+            int ax_ = (e_ >> 4) & 15, ay_ = (e_ >> 8) & 15;                   \
+            int nzx_ = -(ax_ != 0), nzy_ = -(ay_ != 0);                       \
+            int lx_ = (lin) & -(ax_ == 15);                                   \
+            int ly_ = (lin) & -(ay_ == 15);                                   \
+            int shx_ = sh0_ - L_ - lx_;                                       \
+            int shy_ = shx_ + nzx_;                                           \
+            int shyy_ = shy_ - ly_;                                           \
+            ax_ += (int)(((w) >> (shx_ + 1)) & ((mask) & -(ax_ == 15)));      \
+            ay_ += (int)(((w) >> (shyy_ + 1)) & ((mask) & -(ay_ == 15)));     \
+            int bx_ = nzx_ & (int)((w) >> shx_ & 1u);                         \
+            int by_ = nzy_ & (int)((w) >> shyy_ & 1u);                        \
+            ax_ = (ax_ ^ -bx_) + bx_;                                         \
+            ay_ = (ay_ ^ -by_) + by_;                                         \
+            int adv_ = sh0_ - shyy_ - nzy_;                                   \
+            (p) += adv_; (off) += adv_;                                       \
+            (xr)[idx] = ax_; (xr)[(idx) + 1] = ay_; (idx) += 2;               \
+        }                                                                     \
+    } while (0)
+
 static int huff_pairs_bulk4(const uint8_t *data,
                             const huff_tree_t *tA, int linA,
                             const huff_tree_t *tB, int linB,
@@ -1569,6 +1632,7 @@ static int huff_pairs_bulk4(const uint8_t *data,
     int idxC = ioC[0], pC = ioC[1];
     int idxD = ioD[0], pD = ioD[1];
     int why = 0;
+#define EXT_ B4_A_EXT
     while (idxA < regA && pA < bulkA &&
            idxB < regB && pB < bulkB &&
            idxC < regC && pC < bulkC &&
@@ -1577,198 +1641,17 @@ static int huff_pairs_bulk4(const uint8_t *data,
         if (offB > 17) { wB = bs_load64be(data + (pB >> 3)); offB = pB & 7; }
         if (offC > 17) { wC = bs_load64be(data + (pC >> 3)); offC = pC & 7; }
         if (offD > 17) { wD = bs_load64be(data + (pD >> 3)); offD = pD & 7; }
-        /* pair A */
-        {
-            int sh0A = 63 - offA;
-            int peekA = (int)((wA >> (sh0A - 11)) & 0xFFFu);
-            uint16_t eA = lutA[peekA];
-            int LA = eA & 15;
-            if (LA == 0) {
-                why |= B4_A_EXT;   /* >12-bit codeword: general path */
-            } else {
-                int ax = (eA >> 4) & 15, ay = (eA >> 8) & 15;
-                int advA;
-                if (eA & 0x8000u) {
-                    /* linbits escape, fully in-window: the 2-stream core's
-                     * escape block verbatim (the LUT flag bit is exactly
-                     * its linA>0 && (ax==15||ay==15) precondition). */
-                    int sh = sh0A - LA;
-                    if (ax == 15) {
-                        ax += (int)((wA >> (sh - linA + 1)) & maskA);
-                        sh -= linA;
-                        int sx = (int)((wA >> sh) & 1u); sh--;
-                        ax = (ax ^ -sx) + sx;
-                    } else if (ax > 0) {
-                        int sx = (int)((wA >> sh) & 1u); sh--;
-                        ax = (ax ^ -sx) + sx;
-                    }
-                    if (ay == 15) {
-                        ay += (int)((wA >> (sh - linA + 1)) & maskA);
-                        sh -= linA;
-                        int sy = (int)((wA >> sh) & 1u); sh--;
-                        ay = (ay ^ -sy) + sy;
-                    } else if (ay > 0) {
-                        int sy = (int)((wA >> sh) & 1u); sh--;
-                        ay = (ay ^ -sy) + sy;
-                    }
-                    advA = sh0A - sh;
-                } else {
-                    /* branchless sign extraction (see the 2-stream core) */
-                    int sh = sh0A - LA;
-                    int bx = -(ax != 0) & (int)((wA >> sh) & 1u);
-                    int by = -(ay != 0) & (int)((wA >> (sh - (ax != 0))) & 1u);
-                    ax = (ax ^ -bx) + bx;
-                    ay = (ay ^ -by) + by;
-                    advA = LA + (ax != 0) + (ay != 0);
-                }
-                pA += advA; offA += advA;
-                xrA[idxA] = ax; xrA[idxA + 1] = ay; idxA += 2;
-#ifdef BRAN_HUFF_STATS
-                g_hs_pairs++; g_hs_len[LA]++; g_hs_core++;
-#endif
-            }
-        }
-        /* pair B */
-        {
-            int sh0B = 63 - offB;
-            int peekB = (int)((wB >> (sh0B - 11)) & 0xFFFu);
-            uint16_t eB = lutB[peekB];
-            int LB = eB & 15;
-            if (LB == 0) {
-                why |= B4_B_EXT;
-            } else {
-                int bxv = (eB >> 4) & 15, byv = (eB >> 8) & 15;
-                int advB;
-                if (eB & 0x8000u) {
-                    int sh = sh0B - LB;
-                    if (bxv == 15) {
-                        bxv += (int)((wB >> (sh - linB + 1)) & maskB);
-                        sh -= linB;
-                        int sx = (int)((wB >> sh) & 1u); sh--;
-                        bxv = (bxv ^ -sx) + sx;
-                    } else if (bxv > 0) {
-                        int sx = (int)((wB >> sh) & 1u); sh--;
-                        bxv = (bxv ^ -sx) + sx;
-                    }
-                    if (byv == 15) {
-                        byv += (int)((wB >> (sh - linB + 1)) & maskB);
-                        sh -= linB;
-                        int sy = (int)((wB >> sh) & 1u); sh--;
-                        byv = (byv ^ -sy) + sy;
-                    } else if (byv > 0) {
-                        int sy = (int)((wB >> sh) & 1u); sh--;
-                        byv = (byv ^ -sy) + sy;
-                    }
-                    advB = sh0B - sh;
-                } else {
-                    int sh = sh0B - LB;
-                    int bx = -(bxv != 0) & (int)((wB >> sh) & 1u);
-                    int by = -(byv != 0) & (int)((wB >> (sh - (bxv != 0))) & 1u);
-                    bxv = (bxv ^ -bx) + bx;
-                    byv = (byv ^ -by) + by;
-                    advB = LB + (bxv != 0) + (byv != 0);
-                }
-                pB += advB; offB += advB;
-                xrB[idxB] = bxv; xrB[idxB + 1] = byv; idxB += 2;
-#ifdef BRAN_HUFF_STATS
-                g_hs_pairs++; g_hs_len[LB]++;
-#endif
-            }
-        }
-        /* pair C */
-        {
-            int sh0C = 63 - offC;
-            int peekC = (int)((wC >> (sh0C - 11)) & 0xFFFu);
-            uint16_t eC = lutC[peekC];
-            int LC = eC & 15;
-            if (LC == 0) {
-                why |= B4_C_EXT;
-            } else {
-                int cx = (eC >> 4) & 15, cy = (eC >> 8) & 15;
-                int advC;
-                if (eC & 0x8000u) {
-                    int sh = sh0C - LC;
-                    if (cx == 15) {
-                        cx += (int)((wC >> (sh - linC + 1)) & maskC);
-                        sh -= linC;
-                        int sx = (int)((wC >> sh) & 1u); sh--;
-                        cx = (cx ^ -sx) + sx;
-                    } else if (cx > 0) {
-                        int sx = (int)((wC >> sh) & 1u); sh--;
-                        cx = (cx ^ -sx) + sx;
-                    }
-                    if (cy == 15) {
-                        cy += (int)((wC >> (sh - linC + 1)) & maskC);
-                        sh -= linC;
-                        int sy = (int)((wC >> sh) & 1u); sh--;
-                        cy = (cy ^ -sy) + sy;
-                    } else if (cy > 0) {
-                        int sy = (int)((wC >> sh) & 1u); sh--;
-                        cy = (cy ^ -sy) + sy;
-                    }
-                    advC = sh0C - sh;
-                } else {
-                    int sh = sh0C - LC;
-                    int bx = -(cx != 0) & (int)((wC >> sh) & 1u);
-                    int by = -(cy != 0) & (int)((wC >> (sh - (cx != 0))) & 1u);
-                    cx = (cx ^ -bx) + bx;
-                    cy = (cy ^ -by) + by;
-                    advC = LC + (cx != 0) + (cy != 0);
-                }
-                pC += advC; offC += advC;
-                xrC[idxC] = cx; xrC[idxC + 1] = cy; idxC += 2;
-#ifdef BRAN_HUFF_STATS
-                g_hs_pairs++; g_hs_len[LC]++;
-#endif
-            }
-        }
-        /* pair D */
-        {
-            int sh0D = 63 - offD;
-            int peekD = (int)((wD >> (sh0D - 11)) & 0xFFFu);
-            uint16_t eD = lutD[peekD];
-            int LD = eD & 15;
-            if (LD == 0) {
-                why |= B4_D_EXT;
-            } else {
-                int dx = (eD >> 4) & 15, dy = (eD >> 8) & 15;
-                int advD;
-                if (eD & 0x8000u) {
-                    int sh = sh0D - LD;
-                    if (dx == 15) {
-                        dx += (int)((wD >> (sh - linD + 1)) & maskD);
-                        sh -= linD;
-                        int sx = (int)((wD >> sh) & 1u); sh--;
-                        dx = (dx ^ -sx) + sx;
-                    } else if (dx > 0) {
-                        int sx = (int)((wD >> sh) & 1u); sh--;
-                        dx = (dx ^ -sx) + sx;
-                    }
-                    if (dy == 15) {
-                        dy += (int)((wD >> (sh - linD + 1)) & maskD);
-                        sh -= linD;
-                        int sy = (int)((wD >> sh) & 1u); sh--;
-                        dy = (dy ^ -sy) + sy;
-                    } else if (dy > 0) {
-                        int sy = (int)((wD >> sh) & 1u); sh--;
-                        dy = (dy ^ -sy) + sy;
-                    }
-                    advD = sh0D - sh;
-                } else {
-                    int sh = sh0D - LD;
-                    int bx = -(dx != 0) & (int)((wD >> sh) & 1u);
-                    int by = -(dy != 0) & (int)((wD >> (sh - (dx != 0))) & 1u);
-                    dx = (dx ^ -bx) + bx;
-                    dy = (dy ^ -by) + by;
-                    advD = LD + (dx != 0) + (dy != 0);
-                }
-                pD += advD; offD += advD;
-                xrD[idxD] = dx; xrD[idxD + 1] = dy; idxD += 2;
-#ifdef BRAN_HUFF_STATS
-                g_hs_pairs++; g_hs_len[LD]++;
-#endif
-            }
-        }
+        BRAN_PAIR_BL(wA, lutA, linA, maskA, offA, pA, xrA, idxA);
+#undef EXT_
+#define EXT_ B4_B_EXT
+        BRAN_PAIR_BL(wB, lutB, linB, maskB, offB, pB, xrB, idxB);
+#undef EXT_
+#define EXT_ B4_C_EXT
+        BRAN_PAIR_BL(wC, lutC, linC, maskC, offC, pC, xrC, idxC);
+#undef EXT_
+#define EXT_ B4_D_EXT
+        BRAN_PAIR_BL(wD, lutD, linD, maskD, offD, pD, xrD, idxD);
+#undef EXT_
         if (why) break;
     }
     ioA[0] = idxA; ioA[1] = pA;
@@ -3459,18 +3342,27 @@ static void synth_granule_fma512(z_mp3dec_t *dec, const float *xr, int ch,
         }                                                                     \
     }
     for (int tg = 0; tg < 18; tg += 6) {
+        const int tg_base = tg;
+        STT(2);
         if ((K + tg) & 1) { BRAN_MATX6(1, 0, 1, 0, 1, 0) }
         else              { BRAN_MATX6(0, 1, 0, 1, 0, 1) }
-    }
 #undef BRAN_MATX6
         ETT(2);
-    STT(3);
-/* 4. FIR: 12 zmm accumulators (one per (t-of-3, D-row), reassociated
-     *    at the end), 16-lane j tiles (2 tiles), same single-induction
-     *    walk + mirror-ring displacements as the AVX2 kernel. */
-    {
+        /* v1.0.5: the AVX2 twin's FUSED order (matx for THIS 6-t group,
+         * then the FIR for it, before the next group's matrixing). The
+         * old order (all 3 matx groups, then all FIR) let the later
+         * groups' 16KB M-table sweeps evict the earlier groups' freshly
+         * written slots, so the FIR re-supplied them from L2 -- the
+         * exact regression the AVX2 kernel's fusion comment documents.
+         * Per-output math is unchanged: every output's four partials
+         * accumulate the same terms in the same m-ascending order; only
+         * the interleaving of INDEPENDENT outputs' work moves, which is
+         * bit-exact (the AVX2 kernel has shipped this order for two
+         * versions with hash-identical output). */
+        STT(3);
         for (int j0 = 0; j0 < 32; j0 += 16) {
-            for (int tg = 0; tg < 18; tg += 3) {
+            for (int tg3 = 0; tg3 < 6; tg3 += 3) {
+                int tg = tg_base + tg3;
                 __m512 a0e0 = _mm512_setzero_ps(), a0e1 = _mm512_setzero_ps(),
                        a0o0 = _mm512_setzero_ps(), a0o1 = _mm512_setzero_ps(),
                        a1e0 = _mm512_setzero_ps(), a1e1 = _mm512_setzero_ps(),
@@ -3516,8 +3408,8 @@ static void synth_granule_fma512(z_mp3dec_t *dec, const float *xr, int ch,
                                                _mm512_add_ps(a2o0, a2o1)));
             }
         }
-    }
         ETT(3);
+    }
 #ifdef BRAN_SYNTH_TIME
     {
         static uint64_t g_acc[5], g_n, g_smaxsum;
@@ -4286,23 +4178,134 @@ void z_mp3dec_reset(z_mp3dec_t *d) {
     memset(&d->sf_state, 0, sizeof(d->sf_state));
 }
 
-size_t z_mp3dec_seek_to_sample(z_mp3dec_t *d, const uint8_t *data, size_t size,
-                               int target_sample) {
-    if (!d || !data || size < 4) return 0;
-    size_t offset = 0;
-    int samples_so_far = 0;
-    if (offset + 10 <= size && data[offset] == 'I' && data[offset+1] == 'D' && data[offset+2] == '3') {
-        int sz = ((data[offset+6] & 0x7f) << 21) | ((data[offset+7] & 0x7f) << 14) |
-                 ((data[offset+8] & 0x7f) << 7) | (data[offset+9] & 0x7f);
-        offset += 10 + sz;
+/* ---- Windowed span walker (v1.0.5) ---------------------------------------
+ * Shared machinery for the _src header walks: a pinned span [base,
+ * base+len) of the media, refreshed through the caller's pin callback
+ * whenever the cursor's lookahead (header + free-format sync probe,
+ * 2884 bytes) runs past the span end. The contiguous API wraps this
+ * with a whole-buffer pin, so the walk logic exists exactly once. */
+#define BRAN_MP3_WALK_LOOKAHEAD 2888u   /* free-format probe + header */
+
+typedef struct {
+    void *ctx;
+    z_mp3_pin_fn pin;
+    size_t size;               /* whole media size */
+    const uint8_t *p;          /* pinned span (p[0] = media[base]) */
+    size_t base, len;          /* span window in file coordinates */
+    int failed;
+} z_walk_span_t;
+
+static const uint8_t *walk_need(z_walk_span_t *s, size_t off, size_t need) {
+    if (off >= s->size) return NULL;
+    /* s->p != NULL guards the fresh span (base=0, len=0): a first call
+     * at a NONZERO offset (the checkpoint-map walk enters mid-file)
+     * would otherwise underflow `len - (off - base)` to a huge value
+     * and return NULL+off. Historical callers always entered at 0,
+     * where `0 - 0 >= need` fails and forces the pin; the guard makes
+     * the invariant explicit instead of accidental. */
+    if (s->p && off >= s->base && s->len - (off - s->base) >= need)
+        return s->p + (off - s->base);
+    size_t n = need;
+    if (off + n > s->size) n = s->size - off;
+    const uint8_t *p = s->pin(s->ctx, off, n, &s->len);
+    if (!p) { s->failed = 1; return NULL; }
+    s->base = off;
+    s->p = p;
+    /* honor a short pin only at the file tail */
+    if (s->len < n) s->len = n;   /* defensive; pins must not lie */
+    return s->p;
+}
+
+/* trivial whole-buffer pin: the contiguous API's bridge. *out_len is
+ * the honest remaining length (the walk's (int) arithmetic must never
+ * see a sentinel like (size_t)-1). */
+typedef struct { const uint8_t *data; size_t size; } z_whole_pin_t;
+static const uint8_t *z_whole_pin(void *ctx, size_t off, size_t min_len,
+                                  size_t *out_len) {
+    z_whole_pin_t *w = (z_whole_pin_t *)ctx;
+    (void)min_len;
+    *out_len = w->size - off;
+    return w->data + off;
+}
+
+/* ---- the sparse seek map (v1.0.5 round 2) --------------------------------
+ * Checkpoint recording for the scan walks + the checkpoint-driven seek
+ * entry. Design notes live in mp3dec.h; the exactness argument in one
+ * line: the seek walk is a deterministic function of (offset,
+ * samples_so_far) and the bytes at/after offset, and every checkpoint
+ * is a (boundary, cumulative) pair the from-byte-0 walk actually
+ * passed through -- so resuming at a checkpoint IS the tail of the
+ * from-byte-0 walk. */
+#define BRAN_MP3_CK_STRIDE 256    /* frames between checkpoints: a map
+                                    * seek parses <= stride headers
+                                    * worst case (~6.7 s of MPEG-1
+                                    * audio), any file, any target */
+#define BRAN_MP3_CK_MAX    4096   /* entry ceiling; the table thins in
+                                    * place (keep every 2nd) and the
+                                    * recording stride doubles, so the
+                                    * bound holds for any file length */
+
+void z_mp3dec_seekmap_free(z_mp3_seekmap_t *map) {
+    if (!map) return;
+    free(map->ck);
+    map->ck = NULL;
+    map->n = 0;
+}
+
+/* append (off, samples); returns 1 = recorded, 0 = skipped (the table
+ * just thinned -- the caller doubles its stride -- or OOM: the map is
+ * a pure accelerator, a missing entry only costs walk time, never
+ * exactness). */
+static int seekmap_record(z_mp3_seekmap_t *m, size_t off, int64_t samples) {
+    if (m->n >= BRAN_MP3_CK_MAX) {
+        int w = 0;
+        for (int i = 0; i < m->n; i += 2) m->ck[w++] = m->ck[i];
+        m->n = w;
+        return 0;   /* thinned: caller widens its stride */
     }
+    if (m->n == 0 && !m->ck) {
+        m->ck = (z_mp3_ck_t *)malloc(64 * sizeof(*m->ck));
+        if (!m->ck) return 0;   /* OOM: seek falls back to plain walks */
+    } else if (m->n >= 64 && (m->n & (m->n - 1)) == 0) {
+        /* n hit a power of two == the current capacity (the initial 64
+         * and every doubling; a thin can leave spare capacity, and a
+         * same-size realloc there is a harmless no-op): grow, and on
+         * OOM simply skip the entry -- the map is an accelerator, not
+         * a correctness structure */
+        z_mp3_ck_t *g = (z_mp3_ck_t *)realloc(m->ck,
+                                              (size_t)m->n * 2 * sizeof(*g));
+        if (!g) return 0;
+        m->ck = g;
+    }
+    /* the walk's `int` arithmetic domain: stop recording near the int
+     * ceiling (a >13 h MP3 is past every caller's position math
+     * anyway); targets beyond the last entry just walk further */
+    if (samples > (int64_t)INT_MAX - 4096) return 1;   /* counted, no entry */
+    m->ck[m->n].off = off;
+    m->ck[m->n].samples = samples;
+    m->n++;
+    return 1;
+}
+
+/* the seek walk's frame loop, shared by every entry point. VERBATIM
+ * body of the historical walk (same parses, same decisions, same EOF
+ * clamp); only the entry (offset, samples_so_far) differs -- the src
+ * form enters at the post-ID3 file head, the map form at a recorded
+ * checkpoint. */
+static size_t seek_walk_from(z_mp3dec_t *d, z_walk_span_t *s,
+                             size_t offset, int samples_so_far,
+                             int target_sample) {
     size_t last_off = 0;
     int have_last = 0;
-    while (offset + 4 <= size) {
-        if (data[offset] != 0xFF || (data[offset + 1] & 0xE0) != 0xE0) { offset++; continue; }
+    while (offset + 4 <= s->size) {
+        const uint8_t *p = walk_need(s, offset, BRAN_MP3_WALK_LOOKAHEAD);
+        if (!p) { have_last = 0; break; }   /* pin failure: no answer */
+        if (p[0] != 0xFF || (p[1] & 0xE0) != 0xE0) { offset++; continue; }
         frame_hdr_t h;
-        if (parse_header(data + offset, (int)(size - offset), &h) != 0) { offset++; continue; }
-        if (h.layer != 3) { offset += h.frame_size; continue; }
+        int avail = (int)(s->base + s->len - offset);
+        int al = avail < (int)(s->size - offset) ? avail : (int)(s->size - offset);
+        if (parse_header(p, al, &h) != 0) { offset++; continue; }
+        if (h.layer != 3) { offset += (size_t)h.frame_size; continue; }
         if (samples_so_far + h.samples > target_sample) {
             z_mp3dec_reset(d);
             return offset;
@@ -4310,15 +4313,66 @@ size_t z_mp3dec_seek_to_sample(z_mp3dec_t *d, const uint8_t *data, size_t size,
         last_off = offset;
         have_last = 1;
         samples_so_far += h.samples;
-        offset += h.frame_size;
+        offset += (size_t)h.frame_size;
     }
     /* a target at/after EOF clamps to the LAST frame --
      * never wrap to the file start.  The pre-fix fallthrough returned 0,
      * and the streaming-ring re-anchor then replayed the whole file with
      * positions labeled past the end ("drag the seek bar to the end ->
-     * replays the file, adds to the played time"). */
+     * replays the file, adds to the played time").  Starting the walk
+     * at a checkpoint changes nothing here: the last layer-3 frame
+     * between the entry and EOF is the file's last frame, exactly the
+     * one the from-byte-0 walk clamps to. */
     if (have_last) { z_mp3dec_reset(d); return last_off; }
     return 0;
+}
+
+size_t z_mp3dec_seek_to_sample_src(z_mp3dec_t *d, void *ctx, size_t size,
+                                   int target_sample, z_mp3_pin_fn pin) {
+    /* Same walk as the historical contiguous form, span-driven. Note
+     * this walk deliberately does NOT free-format probe (only the
+     * first-frame finder does); replicated verbatim. */
+    if (!d || !pin || size < 4) return 0;
+    z_walk_span_t s = { ctx, pin, size, NULL, 0, 0, 0 };
+    size_t offset = 0;
+    {
+        const uint8_t *p = size >= 10 ? walk_need(&s, 0, 10) : NULL;
+        if (p && p[0] == 'I' && p[1] == 'D' && p[2] == '3') {
+            int sz = ((p[6] & 0x7f) << 21) | ((p[7] & 0x7f) << 14) |
+                     ((p[8] & 0x7f) << 7) | (p[9] & 0x7f);
+            offset += 10 + (size_t)sz;
+        }
+    }
+    return seek_walk_from(d, &s, offset, 0, target_sample);
+}
+
+size_t z_mp3dec_seek_to_sample_map(z_mp3dec_t *d, void *ctx, size_t size,
+                                   int target_sample, z_mp3_pin_fn pin,
+                                   const z_mp3_seekmap_t *map) {
+    if (!map || !map->ck || map->n <= 0)
+        return z_mp3dec_seek_to_sample_src(d, ctx, size, target_sample, pin);
+    if (!d || !pin || size < 4) return 0;
+    /* the last checkpoint at/below the target (a negative target keeps
+     * ck[0] = the first frame -- the from-0 walk's answer for any
+     * target below the first frame's count is that same first frame) */
+    int lo = 0, hi = map->n - 1, idx = 0;
+    int64_t tgt = (int64_t)target_sample;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (map->ck[mid].samples <= tgt) { idx = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    z_walk_span_t s = { ctx, pin, size, NULL, 0, 0, 0 };
+    return seek_walk_from(d, &s, map->ck[idx].off,
+                          (int)map->ck[idx].samples, target_sample);
+}
+
+size_t z_mp3dec_seek_to_sample(z_mp3dec_t *d, const uint8_t *data, size_t size,
+                               int target_sample) {
+    if (!d || !data || size < 4) return 0;
+    z_whole_pin_t w = { data, size };
+    return z_mp3dec_seek_to_sample_src(d, &w, size, target_sample,
+                                       z_whole_pin);
 }
 
 int z_mp3dec_decode_frame(z_mp3dec_t *dec, const uint8_t *data, size_t size,
@@ -4365,20 +4419,72 @@ int z_mp3dec_decode_stream(z_mp3dec_t *dec, const uint8_t *data, size_t size,
     }
 }
 
-int64_t z_mp3dec_scan_info(const uint8_t *data, size_t size,
-                           int *sample_rate, int *channels) {
-    /* Frame-header walk (no decode): exact total sample count. */
-    if (!data || size < 4) return -1;
+int64_t z_mp3dec_scan_info_src_map(void *ctx, size_t size, int *sample_rate,
+                                   int *channels, z_mp3_pin_fn pin,
+                                   z_mp3_seekmap_t *map) {
+    /* Frame-header walk (no decode): exact total sample count. Same
+     * step logic as the historical contiguous walk: byte-scan for
+     * sync, parse, skip non-layer-3 by frame_size, count layer-3.
+     * With map != NULL, layer-3 frame boundaries are checkpointed
+     * every BRAN_MP3_CK_STRIDE counted frames (plus the first) so
+     * seek_to_sample_map can resume the walk mid-file -- the count and
+     * format outputs are bit-identical to the plain walk. */
+    if (!pin || size < 4) return -1;
+    z_walk_span_t s = { ctx, pin, size, NULL, 0, 0, 0 };
     size_t offset = 0;
+    /* first frame (find_next_frame semantics, span-driven) */
     frame_hdr_t h;
-    if (!find_next_frame(data, size, &offset, &h)) return -1;
+    {
+        const uint8_t *p = NULL;
+        while (offset + 4 <= size &&
+               (p = walk_need(&s, offset, BRAN_MP3_WALK_LOOKAHEAD)) != NULL) {
+            size_t rem = s.size - offset;
+            if (rem >= 10 && p[0] == 'I' && p[1] == 'D' && p[2] == '3') {
+                int sz = ((p[6] & 0x7f) << 21) | ((p[7] & 0x7f) << 14) |
+                         ((p[8] & 0x7f) << 7) | (p[9] & 0x7f);
+                offset += 10 + (size_t)sz;
+                continue;
+            }
+            if (p[0] == 0xFF && (p[1] & 0xE0) == 0xE0) {
+                int avail = (int)(s.base + s.len - offset);
+                int al = avail < (int)rem ? avail : (int)rem;
+                if (parse_header(p, al, &h) == 0) break;
+                if (((p[2] >> 4) & 0xF) == 0 &&
+                    parse_free_format(p, al, &h) == 0) break;
+            }
+            offset++;
+            p = NULL;
+        }
+        if (!p) return -1;   /* no first frame (or pin failure) */
+    }
     int sr = h.samplerate, ch = h.stereo;
     int64_t total = 0;
+    /* checkpoint pacing: `since` counts frames since the last recorded
+     * entry; `stride` doubles whenever the table thins at its ceiling */
+    int since_ck = 0;
+    int stride_ck = BRAN_MP3_CK_STRIDE;
     while (offset + 4 <= size) {
-        if (data[offset] != 0xFF || (data[offset + 1] & 0xE0) != 0xE0) { offset++; continue; }
+        const uint8_t *p = walk_need(&s, offset, BRAN_MP3_WALK_LOOKAHEAD);
+        if (!p) break;
+        if (p[0] != 0xFF || (p[1] & 0xE0) != 0xE0) { offset++; continue; }
         frame_hdr_t f;
-        if (parse_header(data + offset, (int)(size - offset), &f) != 0) { offset++; continue; }
+        int avail = (int)(s.base + s.len - offset);
+        int al = avail < (int)(size - offset) ? avail : (int)(size - offset);
+        if (parse_header(p, al, &f) != 0) { offset++; continue; }
         if (f.layer != 3) { offset += (size_t)f.frame_size; continue; }
+        if (map) {
+            if (map->n == 0) {
+                /* the first counted frame is always entry 0: a seek
+                 * below the first checkpoint must land exactly where
+                 * the from-0 walk lands (the file's first frame) */
+                seekmap_record(map, offset, total);
+                since_ck = 0;
+            } else if (++since_ck >= stride_ck) {
+                since_ck = 0;
+                if (!seekmap_record(map, offset, total))
+                    stride_ck <<= 1;   /* thinned: half the density */
+            }
+        }
         if (f.samplerate) { sr = f.samplerate; ch = f.stereo; }
         total += f.samples;
         offset += (size_t)f.frame_size;
@@ -4387,6 +4493,29 @@ int64_t z_mp3dec_scan_info(const uint8_t *data, size_t size,
     if (sample_rate) *sample_rate = sr;
     if (channels) *channels = ch;
     return total;
+}
+
+int64_t z_mp3dec_scan_info_src(void *ctx, size_t size, int *sample_rate,
+                               int *channels, z_mp3_pin_fn pin) {
+    return z_mp3dec_scan_info_src_map(ctx, size, sample_rate, channels,
+                                      pin, NULL);
+}
+
+int64_t z_mp3dec_scan_info_map(const uint8_t *data, size_t size,
+                               int *sample_rate, int *channels,
+                               z_mp3_seekmap_t *map) {
+    if (!data || size < 4) return -1;
+    z_whole_pin_t w = { data, size };
+    return z_mp3dec_scan_info_src_map(&w, size, sample_rate, channels,
+                                      z_whole_pin, map);
+}
+
+int64_t z_mp3dec_scan_info(const uint8_t *data, size_t size,
+                           int *sample_rate, int *channels) {
+    if (!data || size < 4) return -1;
+    z_whole_pin_t w = { data, size };
+    return z_mp3dec_scan_info_src_map(&w, size, sample_rate, channels,
+                                      z_whole_pin, NULL);
 }
 
 

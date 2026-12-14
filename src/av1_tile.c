@@ -440,7 +440,7 @@ static void read_segment_id(av1_tile_t *t) {
          * 6-segment AQ: SEG_LVL_ALT_Q on ids 0..5) every segment_id
          * symbol misread and desynced the whole symbol stream: the
          * entire file decoded to grey mush (dav1d decodes it fine;
-         * x264/SVT/aom files never exercised the path - SVT does AQ
+         * x264/SVT/aom files never exercised the path -- SVT does AQ
          * via delta_q, aom via 8-active or no segments, so every
          * standing gate stayed green). Verified bit-exact vs dav1d
          * on a rav1e speed-10 stream: 1350/1350 frames with the
@@ -2054,10 +2054,14 @@ static int get_tx_set(av1_tile_t *t, int txSz) {
     }
 }
 
-/* S378: called ONLY from coeffs(), inside the TU register frame --
- * receives coeffs' live cursor explicitly so the tx-type symbol reads
- * hit the register frame, NOT the stale SB cursor slot (the second
- * half of the v143.04 S371 divergence). */
+/* S378 note: transform_type is called ONLY from coeffs(), inside the
+ * TU register frame -- it receives coeffs' live cursor explicitly so
+ * its tx-type symbol reads hit the register frame, NOT the SB cursor
+ * slot (which is stale for the TU's duration). This was the second
+ * half of the v143.04 S371 divergence: txb_skip was rerouted but the
+ * tx-type tree read through the slot, desyncing every intra TU with
+ * real coefficients (inter frames signal no tx type, which is why
+ * S371 passed 8 frames and died on the first real keyframe). */
 static inline __attribute__((always_inline))
 void transform_type(av1_tile_t *t, int x4, int y4, int txSz
 #ifdef AV1_MSAC_CURSOR
@@ -2315,25 +2319,30 @@ unsigned long long av1_stat_eobhist[16];
 /* ------------------------------------------------------------------ */
 /* Dual-mode symbol plumbing for coeffs(): cursor mode shares the     */
 /* per-SB register-resident cursor installed by decode_tile (the     */
-/* coeffs-local load/flush of the is gone -- the cursor */
-/* spans the whole superblock now, so coefficients, mode info, MV     */
-/* and palette reads all stay in registers across the SB). The       */
-/* compile twin (-DAV1_MSAC_NO_CURSOR and all debug builds) decodes  */
-/* from t->msac exactly as before. The ctx arithmetic around the     */
-/* calls is IDENTICAL source in both modes.                          */
+/* cursor spans the whole superblock, so coefficients, mode info, MV  */
+/* and palette reads all stay in one cursor object). The compile      */
+/* twin (-DAV1_MSAC_NO_CURSOR and all debug builds) decodes from      */
+/* t->msac exactly as before. The ctx arithmetic around the calls is  */
+/* IDENTICAL source in both modes.                                    */
+/*                                                                    */
+/* S378 (v1.0.2 AV1 round): coeffs() runs the cursor through a        */
+/* TU-SCOPED REGISTER FRAME (the H.264 S362 shape). kreg is a coeffs  */
+/* local; the K-macros below read/write it directly, so after the     */
+/* always_inline symbol readers are inlined no outlined callee ever   */
+/* holds &kreg and GCC SROAs the hot fields (val/range/cnt/buf/pos/   */
+/* syms/maxbits/err) into registers for the whole TU. The frame is    */
+/* copied in from the SB cursor slot at entry and written back at     */
+/* EVERY exit (KEXIT). The v143.04 S371 attempt diverged because      */
+/* txb_skip's SYM2 read at the top of coeffs still updated the SB     */
+/* slot while the copy-back restored the stale local -- here that     */
+/* read is KSYM2 (the local), and the frame covers every symbol       */
+/* coeffs decodes: txb_skip, eob_pt/eob_extra, base, br, dc_sign,     */
+/* golomb literals. Nothing else in coeffs touches the cursor: the    */
+/* K-macro family is coeffs-only, rt_log_tu/coeffs_release run in the */
+/* caller after the write-back, and the SB slot's other readers       */
+/* (decode_partition's mode tree etc.) run outside coeffs.           */
 /* ------------------------------------------------------------------ */
 #ifdef AV1_MSAC_CURSOR
-/* S378 (v1.0.2 AV1 round): the TU-scoped register frame (the H.264
- * S362 shape). kreg is a coeffs local; the K-macros read/write it
- * directly, so after the always_inline symbol readers are inlined no
- * outlined callee ever holds &kreg and GCC SROAs the hot fields into
- * registers for the whole TU. The frame is copied in from the SB
- * cursor slot at entry and written back at EVERY exit (KEXIT). The
- * v143.04 S371 attempt diverged because txb_skip's SYM2 read at the
- * top of coeffs still updated the SB slot while the copy-back
- * restored the stale local -- here that read is KSYM2 (the local),
- * and transform_type receives the cursor explicitly (see its
- * header). */
 #define KSYM(cdf, n)  cur_symbol(&kreg, (cdf), (n))
 #define KSYM2(cdf)    cur_symbol_n2(&kreg, (cdf))
 #define KSYM4(cdf)    cur_symbol_n4(&kreg, (cdf))
@@ -2350,19 +2359,32 @@ unsigned long long av1_stat_eobhist[16];
 #define KERR          t->msac.error
 #define KERRSET()     (t->msac.error = 1)
 #define KFLUSH()      ((void)0)
+#define KEXIT(v)      return (v)
 #endif
 
 /* LOG2: one plain add per TU (telem builds only) -- eob is the
  * count of scan positions the level/sign passes visited, nz the
  * nonzero list length. Non-telem builds compile to nothing.
  * (defined before coeffs(), its only caller) */
+#ifdef BRAN_TELEM
+#define AV1_CEN_TU(t_, eob_, nz_) do {          \
+    (t_)->cen_eob += (uint32_t)(eob_);          \
+    (t_)->cen_nz += (uint32_t)(nz_);            \
+} while (0)
+#else
 #define AV1_CEN_TU(t_, eob_, nz_) ((void)0)
+#endif
 
 static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
     /* the wedge bisection probe -- which decode site the
      * stuck SB sits in (read by av1ff_dbg_state). */
     { extern volatile int g_av1_site; g_av1_site = 30; }
 #ifdef AV1_MSAC_CURSOR
+    /* S378: the TU-scoped register frame (see the macro block above).
+     * ksb is the SB cursor slot decode_tile installed; kreg is the
+     * working copy the K-macros decode through. Every exit runs
+     * KEXIT (the write-back); the copy-in below is the only read of
+     * the slot inside coeffs. */
     av1_cur_t *const ksb = (av1_cur_t *)t->curp;
     av1_cur_t kreg = *ksb;
 #endif
@@ -2409,6 +2431,9 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
      * can touch without a per-coefficient compare. */
     uint32_t nzor = 0;
     t->nz = 0;
+    t->mcrows = 0;   /* round 7: TU-scoped dirty-row bitmaps (see
+                      * av1_tile.h and coeffs_release) */
+    t->qrows = 0;
     const uint16_t *scan = NULL; (void)scan;
     AV1_CENSUS_INC(6, 0);   /* TU entered */
 #ifdef AV1_PROFILE
@@ -2559,8 +2584,9 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
 #endif
         t->PlaneTxType = compute_tx_type(t, plane, txSz, x4, y4);
         scan = get_scan(txSz, t->PlaneTxType);
-        /* per-SB cursor is live here (decode_tile): coefficient reads
-         * share it with the mode-tree reads -- no per-TU load/flush */
+        /* S378: the tx-type reads above run through the TU register
+         * frame (kreg), like every other coefficient symbol; the SB
+         * cursor slot is untouched for the whole TU. */
         int eobMultisize =
             (av1_tx_width_log2[txSz] < 5 ? av1_tx_width_log2[txSz] : 5) +
             (av1_tx_height_log2[txSz] < 5 ? av1_tx_height_log2[txSz] : 5) - 4;
@@ -2614,6 +2640,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
          * order, so every MagCache entry is final before it is read. */
         int adjTxSz = av1_adjusted_tx_size[txSz];
         int bwl = av1_tx_width_log2[adjTxSz];
+        int qwl = av1_tx_width_log2[txSz];   /* full-width rows (Quant) */
         int adjW = 1 << bwl;
         int adjH = av1_tx_height[adjTxSz];
         int cw = adjW + 5;      /* +5 covers the (0,4)/(4,0) sig refs */
@@ -2653,6 +2680,7 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
          * two branches gone. */
         size_t pipe_pMp = 0;
         int pipe_pWrote = 0, pipe_pVal = 0;
+        (void)pipe_pMp; (void)pipe_pWrote; (void)pipe_pVal;
         AV1_PROF_ENTER(AV1_PROF_COEF_LVL);
         /* restructure (bit-exact, gate-proven):
          *  - The EOB coefficient (c == eob-1) is PEELED: the per-
@@ -2759,27 +2787,18 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                     int row = pos >> bwl;
                     int col = pos - (row << bwl);
                     t->Quant[pos] = level;
+                    t->qrows |= 1ull << (pos >> qwl);
                     if (row < adjH) {
                         mc[(size_t)row * cw + col] = level < 3 ? level : 3;
                         qc[(size_t)row * cw + col] =
                             level < brCap ? level : brCap;
+                        t->mcrows |= 1u << row;
                     }
                     nzlist[nz++] = (uint16_t)pos;
                     nzor |= (uint32_t)pos;
                     if (c == 0) firstIsC0 = 1;
                 }
-                /* software pipeline: carry the peel slot's store
-                 * address/written-ness/value for the first primed
-                 * iteration (see the interior-loop comment). Must be
-                 * INSIDE the peel block: pos/level are its locals. */
-                {
-                    int prow = pos >> bwl;
-                    int pcol = pos - (prow << bwl);
-                    pipe_pMp = (size_t)prow * cw + pcol;
-                    pipe_pWrote = (level > 0 && prow < adjH) ? 1 : 0;
-                    pipe_pVal = level < 3 ? level : 3;
-                }
-                c--;
+                c--;            /* advance past the peeled EOB slot */
             }
             /* ---- interior coefficients (reverse scan), software
              * pipelined ----
@@ -2809,23 +2828,28 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
             int Ppos = 0, Prow = 0, Pcol = 0, Pbtterm = 0;
             size_t Pmp = 0;
             int Ppartial = 0, Ppendv = 0;
-            /* prime slot c (= eob-2): all its neighbours are final
-             * except possibly the peel's store at pipe_pMp */
+            /* prime slot c (= eob-2): every neighbour byte is FINAL
+             * here.  The peel's store (if it fired) landed before
+             * this block ran, so the old compare-substitute against
+             * pipe_pMp re-delivered exactly the value a plain load
+             * reads: (pipe_pWrote ? pipe_pVal : 0) == mc[pipe_pMp]
+             * by the store-then-read order and the TU-entry zero
+             * invariant.  round 7: the five loads are plain -- no
+             * compare, no branch, no pending state carried. */
             if (c >= 0) {
                 int posN = scan[c];
                 int rowN = posN >> bwl;
                 int colN = posN - (rowN << bwl);
                 size_t mpN = (size_t)rowN * cw + colN;
-                int partialN = 0, hit = 0;
-                size_t a;
-                a = mpN + o0; if (a == pipe_pMp) hit = 1; else partialN += mc[a];
-                a = mpN + o1; if (a == pipe_pMp) hit = 1; else partialN += mc[a];
-                a = mpN + o2; if (a == pipe_pMp) hit = 1; else partialN += mc[a];
-                a = mpN + o3; if (a == pipe_pMp) hit = 1; else partialN += mc[a];
-                a = mpN + o4; if (a == pipe_pMp) hit = 1; else partialN += mc[a];
+                int partialN = 0;
+                partialN += mc[mpN + o0];
+                partialN += mc[mpN + o1];
+                partialN += mc[mpN + o2];
+                partialN += mc[mpN + o3];
+                partialN += mc[mpN + o4];
                 Ppos = posN; Prow = rowN; Pcol = colN; Pmp = mpN;
                 Ppartial = partialN;
-                Ppendv = (hit && pipe_pWrote) ? pipe_pVal : 0;
+                Ppendv = 0;
                 if (is2d)
                     Pbtterm = btab[rowN < 4 ? rowN : 4][colN < 4 ? colN : 4];
                 else {
@@ -2846,7 +2870,23 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                     KEXIT(0);
                 }
                 /* prefetch slot c-1: loads issue NOW, overlapping
-                 * slot c's serial symbol chain */
+                 * slot c's serial symbol chain.  round 7: the five
+                 * neighbour loads are PLAIN (no compare/branch per
+                 * offset): the byte at mp_c is STILL ZERO at this
+                 * point -- slot c's store has not fired yet (it fires
+                 * at the END of this iteration, after the symbol),
+                 * the TU-entry invariant zeroes the cache, and scan[]
+                 * is a permutation so no other iteration can ever
+                 * touch it -- so loading it unconditionally delivers
+                 * the same 0 the old compare-SKIP excluded, and the
+                 * pending value rides in Ppendv exactly as before.
+                 * The hit DETECTION is one branchless 5-way
+                 * equality test (the offsets are TU-constants):
+                 * setcc/or, no mispredictable branch ladder.
+                 * mag = Ppartial + Ppendv stays bit-identical:
+                 * partial now includes the zero byte where the old
+                 * form skipped its load, and Ppendv still adds
+                 * (hit && wrote) ? min(level,3) : 0. */
                 int posN = 0, rowN = 0, colN = 0, bttermN = 0;
                 size_t mpN = 0;
                 int partialN = 0, hitN = 0;
@@ -2855,12 +2895,20 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                     rowN = posN >> bwl;
                     colN = posN - (rowN << bwl);
                     mpN = (size_t)rowN * cw + colN;
-                    size_t a;
-                    a = mpN + o0; if (a == Pmp) hitN = 1; else partialN += mc[a];
-                    a = mpN + o1; if (a == Pmp) hitN = 1; else partialN += mc[a];
-                    a = mpN + o2; if (a == Pmp) hitN = 1; else partialN += mc[a];
-                    a = mpN + o3; if (a == Pmp) hitN = 1; else partialN += mc[a];
-                    a = mpN + o4; if (a == Pmp) hitN = 1; else partialN += mc[a];
+                    partialN = mc[mpN + o0] + mc[mpN + o1]
+                             + mc[mpN + o2] + mc[mpN + o3]
+                             + mc[mpN + o4];
+                    {
+                        size_t dd = Pmp - mpN;   /* slot c's byte is the
+                                                 * pending one iff its
+                                                 * address is exactly
+                                                 * one of the five
+                                                 * neighbour offsets
+                                                 * above slot c-1's */
+                        hitN = (dd == (size_t)o0) | (dd == (size_t)o1)
+                             | (dd == (size_t)o2) | (dd == (size_t)o3)
+                             | (dd == (size_t)o4);
+                    }
                     if (is2d)
                         bttermN = btab[rowN < 4 ? rowN : 4]
                                         [colN < 4 ? colN : 4];
@@ -2943,10 +2991,12 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                 /* zero-store skip (invariant note above) */
                 if (level) {
                     t->Quant[pos] = level;
+                    t->qrows |= 1ull << (pos >> qwl);
                     if (row < adjH) {
                         mc[(size_t)row * cw + col] = level < 3 ? level : 3;
                         qc[(size_t)row * cw + col] =
                             level < brCap ? level : brCap;
+                        t->mcrows |= 1u << row;
                     }
                     nzlist[nz++] = (uint16_t)pos;
                     nzor |= (uint32_t)pos;
@@ -3161,31 +3211,50 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
  * raster = exactly the slots scan[] addresses). O(eob) instead of
  * the old O(segEob) per-TU clear. Error paths skip this, but an msac
  * error aborts the tile, so the dirty state is never read.
- * the walk visits the coeffs() nonzero list backward
- * (forward scan order) instead of scan[0..eob): every skipped slot
- * held Quant 0 / MagCache 0 / BrCache 0 already (klvl only writes
- * cache cells for nonzero levels, and the inter-TU invariant keeps
- * the rest zero), so the final state is identical while the zero
- * positions (~2/3 on dense screen content) cost no scan+Quant
- * loads. The eob>0 guard stays: it gates the whole call at the
- * sites (an all_zero TU has nz == 0 anyway). */
+ * round 7 (seek speed): the clear is now ROW-BATCHED off the two
+ * dirty-row bitmaps coeffs() accumulated beside nzlist -- one
+ * memset per dirty row instead of three scattered byte stores per
+ * nonzero position.  VALUE-IDENTICAL by the nzlist invariants:
+ * (a) every byte klvl ever stores nonzero (Quant, MagCache,
+ * BrCache) sits at an nzlist position -- the ONLY Quant writers are
+ * the two klvl store blocks plus the ksign pass's in-place
+ * sign/golomb rewrites of the same nzlist positions, and the caches
+ * are written nowhere else (rt_log_tu reads; the recon replay owns
+ * its own template tile and zeroes its own Quant); (b) the cache
+ * stores fire only at row < adjH, which is exactly the old clear's
+ * guard; (c) a row-memset writes 0 over a superset of the row's
+ * bytes, and every byte outside the nzlist positions was already 0
+ * by the same invariant the old clear maintained -- so the
+ * post-state is identical byte for byte.  Dense TUs (hundreds of
+ * nonzeros spread over <= 64 rows) drop from ~3*nz scattered byte
+ * stores to rows*3 short memsets (SSE); sparse TUs pay the same
+ * order of stores they always did.  The eob>0 guard stays (it gates
+ * the whole call at the sites; an all_zero TU has nz == 0 and both
+ * bitmaps 0 anyway). */
 static void coeffs_release(av1_tile_t *t, int txSz, int eob) {
-    if (eob <= 0) return;
+    if (eob <= 0) { t->mcrows = 0; t->qrows = 0; return; }
     int adjTxSz = av1_adjusted_tx_size[txSz];
-    int bwl = av1_tx_width_log2[adjTxSz];
-    int adjW = 1 << bwl;
-    int adjH = av1_tx_height[adjTxSz];
+    int adjW = 1 << av1_tx_width_log2[adjTxSz];
     int cw = adjW + 5;
     uint8_t *mc = t->MagCache;
     uint8_t *qc = t->BrCache;   /* /same cells as MagCache */
-    for (int i = t->nz - 1; i >= 0; i--) {
-        int pos = t->nzlist[i];
-        t->Quant[pos] = 0;
-        int row = pos >> bwl;
-        int col = pos - (row << bwl);
-        if (row < adjH) {
-            mc[(size_t)row * cw + col] = 0;
-            qc[(size_t)row * cw + col] = 0;
+    uint32_t mr = t->mcrows;
+    t->mcrows = 0;
+    while (mr) {
+        int row = __builtin_ctz(mr);
+        mr &= mr - 1;
+        memset(mc + (size_t)row * cw, 0, (size_t)cw);
+        memset(qc + (size_t)row * cw, 0, (size_t)cw);
+    }
+    {
+        int W = av1_tx_width[txSz];   /* full-width raster rows */
+        uint64_t qr = t->qrows;
+        t->qrows = 0;
+        int32_t *Q = t->Quant;
+        while (qr) {
+            int row = __builtin_ctzll(qr);
+            qr &= qr - 1;
+            memset(Q + (size_t)row * W, 0, (size_t)W * sizeof *Q);
         }
     }
 }
@@ -4642,6 +4711,15 @@ static int rt_garbage_hold_v52;
 
 /* board reset for a new tile group (nt tiles expected) */
 static void rt_board_begin(av1dec_t *d, int nt, int allow) {
+    /* sync-lane decoders never arm the board (bit-exactness lane) */
+    if (d->sync_no_board) allow = 0;
+#ifdef Z_DEBUG
+    /* the /11 lottery crash landed EXACTLY here -- a
+     * stale (freed) instance pointer reaching the board reset. The
+     * poison registry turns that into a logged, distinctive exit
+     * instead of a wild write through garbage->rtboard. */
+    if (av1ff_poison_hit(d)) av1ff_dbg_trap("rt_board_begin", d);
+#endif
     if (!d->rtboard) return;
     if (nt > RT_MAX_TILES) nt = RT_MAX_TILES;
     /* this instance's previous group is fully joined here (the
@@ -5019,30 +5097,31 @@ static void rt_task_end(av1_tile_t *t, recon_task_t *rt) {
      *   (1) SINGLE WRITER: nTasks is incremented ONLY here, on this
      *       tile's entropy lane (every call site of rt_task_end is
      *       the producing thread; helpers/rt_run_band/rt_help only
-     *       ever LOAD it). No other thread can interleave an update,
-     *       so old+1 via a relaxed load + release store produces the
-     *       identical monotonic value stream the fetch_add produced.
-     *   (2) ORDERING: the record stores (rt_task_begin's plain field
-     *       fills, this tuCount store) must be visible before the
-     *       counter value that bounds them. A release store orders
-     *       ALL prior stores before itself -- the same edge the old
-     *       fence(RELEASE)+RMW pair provided (on x86-TSO the RMW was
-     *       also a full barrier; the release store is the minimal
-     *       sufficient form, and compiles to a plain mov).
+     *       ever LOAD it -- see 5491, 5631, 8849, 9751). No other
+     *       thread can interleave an update, so old+1 via a relaxed
+     *       load + release store produces the identical monotonic
+     *       value stream the fetch_add produced.
+     *   (2) ORDERING: the record stores (rt_task_begin's plain
+     *       field fills, this tuCount store) must be visible before
+     *       the counter value that bounds them. A release store
+     *       orders ALL prior stores before itself -- the same edge
+     *       the old fence(RELEASE)+RMW pair provided (on x86-TSO the
+     *       RMW was also a full barrier; the release store is the
+     *       minimal sufficient form, and compiles to a plain mov).
      *   (3) READER SIDE unchanged: live-band readers bound their
      *       walks by RELAXED loads of this counter followed by the
-     *       ACQUIRE fence at rt_run_band, which orders their plain
-     *       record reads after the bound load. A reader that
+     *       ACQUIRE fence at rt_run_band (5498), which orders their
+     *       plain record reads after the bound load. A reader that
      *       observes counter == N thereby observes every record
      *       store sequenced before the N-publication.
      *   (4) RACE DETECTORS: both sides remain __atomic accesses, so
-     *       the C11 contract (no data race on the counter itself) is
-     *       untouched; the records' plain accesses stay covered by
-     *       the produced/published synchronizes-with edges and the
-     *       live-band fence pair exactly as before.
+     *       the C11 contract (no data race on the counter itself)
+     *       is untouched; the records' plain accesses stay covered
+     *       by the produced/published synchronizes-with edges and
+     *       the live-band fence pair exactly as before.
      * The locked RMW cost ~20-40 serialized cycles per task on the
-     * producer's critical path; the release store is free. Same
-     * published bytes, same values. */
+     * producer's critical path (1.37% of the i3 sync window); the
+     * release store is free. Same published bytes, same values. */
     __atomic_store_n(&L->nTasks,
                      __atomic_load_n(&L->nTasks, __ATOMIC_RELAXED) + 1,
                      __ATOMIC_RELEASE);
@@ -5136,11 +5215,12 @@ static void rt_log_tu(av1_tile_t *t, int plane, int startX, int startY,
          * lane (the register `nc` already holds the post-count),
          * the record stores above are ordered by the release, and
          * the live-band readers' bound loads + ACQUIRE fence see
-         * them no later than the counter. Replaces the locked RMW. */
+         * them no later than the counter. Replaces the locked RMW
+         * (~20-40 serialized cycles per TU with coefficients). */
         __atomic_store_n(&L->nCoeffs, nc, __ATOMIC_RELEASE);
     }
     /* memory model: the record stores above (coeff pairs
-     * and this struct copy) are PLAIN accesses on this thread, made
+     * and this slot's field fills) are PLAIN accesses on this thread, made
      * before rt_tile_end()'s produced/published RELEASE stores; every
      * replay reader passes the produced/published ACQUIRE loads
      * (rt_run_band / rt_help's claim path) before touching any record
@@ -5151,10 +5231,11 @@ static void rt_log_tu(av1_tile_t *t, int plane, int startX, int startY,
      * store or the 20-byte TU record into SSE copies; the cold
      * payload paths (palette/warp/BlockDecoded) keep rt_xput/rt_xget.
      * Published bytes are identical, field for field. */
-    /* v1.0.4-reship: single-writer release store for nTus (the full
-     * proof is in rt_task_end's comment; same shape as the nCoeffs
-     * publication above). No struct copy: the slot was filled in
-     * place. Frees one locked RMW per TU. */
+    /* v1.0.4-reship: single-writer release store for nTus (the
+     * full proof is in rt_task_end's comment; same shape as the
+     * nCoeffs publication above). No struct copy: the slot was
+     * filled in place by the direct-fill change at the top. Frees
+     * one locked RMW per TU on the producer's critical path. */
     __atomic_store_n(&L->nTus,
                      __atomic_load_n(&L->nTus, __ATOMIC_RELAXED) + 1,
                      __ATOMIC_RELEASE);
@@ -5563,7 +5644,23 @@ static void rt_run_band(av1_tile_t *wt, rt_tile_t *L, int band) {
  * band of every tile of the group is done. `nt` = tiles in the group
  * (the caller passes how many exist so far; sequential callers pass
  * the count that can grow -- the loop exits when all CURRENT tiles'
- * bands are done AND those tiles are published). */
+ * bands are done AND those tiles are published).
+ *
+ * GROUP PHASE FENCE (fence != 0): recon band claims wait until EVERY
+ * tile of the current group has finished phase 1 (nPublished ==
+ * nTiles). The task-split's original overlap -- replaying published
+ * tiles' bands while other tiles of the SAME group are still in
+ * phase 1 -- left a narrow window where a replay's mi-grid reads
+ * (compute_prediction's candidate scan) and arena snapshots could
+ * interleave with a concurrent tile's phase-1 grid fills / task
+ * appends (TSan-proven on the multi-tile corpus; the field read:
+ * nondeterministic seek-landing corruption, "parts of the frame as
+ * white/black static", unreproducible on a quiet box, ~2/6 under
+ * contention). With the fence, no phase-1 write is live while any
+ * replay runs, by construction -- the class dies. Sequential callers
+ * pass fence=0: one thread means phase 1 and replay cannot interleave
+ * anyway, and the tile-by-tile replay locality is kept. */
+static void rt_help(av1_tile_t *wt, int nt, int fence);
 /* ---- good-citizen adaptive backoff policy ----
  * The spin loop absorbs producer jitter at zero syscall cost,
  * but a helper that stays claim-starved for many rounds is dead
@@ -5607,7 +5704,7 @@ static int tp_backoff_yield(int barren) {
 }
 /* ---- backoff policy (EXTRACT-MARK END) ---- */
 
-static void rt_help(av1_tile_t *wt, int nt) {
+static void rt_help(av1_tile_t *wt, int nt, int fence) {
     int barren = 0;   /* rounds since the last successful claim */
     { extern volatile int g_av1_site; g_av1_site = 40; }
     if (!wt->d->rtboard || wt->d->rtboard->nTiles == 0) return;
@@ -5632,8 +5729,18 @@ static void rt_help(av1_tile_t *wt, int nt) {
             }
             barren = 0;
         }
-        int all_done = 1;
+        /* the group phase fence, re-evaluated EVERY round: while any
+         * tile of the current group is still in phase 1, recon claims
+         * are closed and the group cannot read all-done (a helper
+         * that exits early would leave bands unreplayed -- the
+         * deterministic-corruption shape). */
+        int fence_closed =
+            fence &&
+            __atomic_load_n(&wt->d->rtboard->nPublished,
+                            __ATOMIC_ACQUIRE) < wt->d->rtboard->nTiles;
+        int all_done = !fence_closed;
         int progressed = 0;   /* any claim this scan round */
+        if (!fence_closed)
         for (int i = 0; i < nt; i++) {
             rt_tile_t *L = &wt->d->rtboard->tile[i];
             if (__atomic_load_n(&L->error, __ATOMIC_RELAXED)) continue;
@@ -5657,7 +5764,7 @@ static void rt_help(av1_tile_t *wt, int nt) {
                 }
                 if (__sync_bool_compare_and_swap(&L->cursor, b, b + 1)) {
                     rt_run_band(wt, L, (int)b);
-                    progressed = 1;   
+                    progressed = 1;
                     /* re-read produced: the phase-1 worker may have
                      * published more bands while we were busy */
                     prod = __atomic_load_n(&L->produced, __ATOMIC_ACQUIRE);
@@ -6821,6 +6928,17 @@ static void grid_zero_advance(av1_tile_t *t, int r) {
     const size_t cspan = (size_t)(c1 - c0);
     const int poi = av1i_grid_poison_on();
     const uint8_t b8 = poi ? 0xAA : 0x00;
+#ifdef Z_DEBUG
+    if ((uintptr_t)g->mvs < 0x10000 || (uintptr_t)g->isinters < 0x10000 ||
+        (uintptr_t)g->misizes < 0x10000 || (uintptr_t)g->refframes < 0x10000 ||
+        (uintptr_t)g->cdef_idx < 0x10000) {
+        fprintf(stderr, "S125GUARD d=%p mvs=%p isint=%p misz=%p rf=%p cdef=%p "
+                "tile r=[%d,%d) c=[%d,%d)\n",
+                (void *)d, (void *)g->mvs, (void *)g->isinters,
+                (void *)g->misizes, (void *)g->refframes, (void *)g->cdef_idx,
+                r, r1, c0, c1);
+    }
+#endif
     for (int rr = z; rr < top; rr++) {
         size_t base = (size_t)rr * stride + (size_t)c0;
         /* every strip goes through the in-house fill
@@ -6847,6 +6965,15 @@ static void grid_zero_advance(av1_tile_t *t, int r) {
 static void decode_tile(av1_tile_t *t) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
+#ifdef BRAN_TELEM
+    /* LOG2: census zeroed per tile (plain fields, owning lane
+     * writes; decode_tile exit flushes them + the tile P1 wall into
+     * the sample slot -- two atomic adds per tile total). */
+    t->cen_eob = 0;
+    t->cen_nz = 0;
+    t->cen_mv = 0;
+    const int64_t bt_t0 = av1_bt_now_us();
+#endif
     /* env probes cached once (per-SB getenv measured ~1.5% of
      * decode CPU on-box + latency spikes; first-use read, identical
      * behavior for a fixed environment). */
@@ -7026,6 +7153,17 @@ static void decode_tile(av1_tile_t *t) {
                     "maxbits=%d syms=%llu\n", d->frame_counter, d->obu_seq,
                     t->msac.bitpos, t->msac.size * 8, t->msac.sym_max_bits,
                     (unsigned long long)t->msac.symbols);
+    }
+#endif
+#ifdef BRAN_TELEM
+    /* LOG2: flush the tile census + per-tile P1 wall into the
+     * sample slot (d->bt_sample is set by the chain step / sync
+     * entry before any tile runs). smp_us[BT_P1] is NOT touched --
+     * the foundry already times the whole p1 phase; tp1_sum/max is
+     * the per-tile split of that same window (serialization view). */
+    if (d->bt_sample >= 0) {
+        av1_bt_census(d->bt_sample, t->cen_eob, t->cen_nz, t->cen_mv);
+        av1_bt_tilep1(d->bt_sample, av1_bt_now_us() - bt_t0);
     }
 #endif
 }
@@ -7219,7 +7357,7 @@ static void av1_tp_run_tiles(av1_tp_worker_t *w) {
         av1_tile_diet_zero(t);
         av1_tile_canary_init(t);
         t->d = d;
-        rt_help(t, w->ndesc);
+        rt_help(t, w->ndesc, 1);
     }
 }
 
@@ -7276,6 +7414,13 @@ typedef struct {
     av1_tp_worker_t jobs[AV1_TP_MAXW - 1];  /* slot i = worker i+1 */
 } tp_pool_t;
 static tp_pool_t g_tppool;
+/* pool ownership trylock: the fill+dispatch section in
+ * av1_decode_tile_group (static descs + job slots + ticket) is a
+ * single-owner critical section shared across decode THREADS (the
+ * seek-grind thread, UI thumbnails, the video thread's sync
+ * decodes). Holders set 1 for the section; a contender's try-lock
+ * fails and that frame decodes sequentially. */
+static volatile int g_tp_dispatch_busy;
 
 /* ---- background-load immunity (pool side) ----
  * Three scheduling-only mechanisms, all output-neutral by
@@ -8260,6 +8405,21 @@ int av1_rt_split_default(void) {
 #endif
 }
 
+/* ---- warm-pool stack note -----------------------------------------
+ * The tile pool workers are PERSISTENT threads; a decoder
+ * destroy/create cycle (the player's reset-seek) re-dispatches the
+ * SAME warm workers for the NEW decoder. The suspected class here
+ * (a decode-path cell read before it is written, seeded by the
+ * previous decoder's stack locals) was TESTED and ELIMINATED with a
+ * dispatch-time stack scrub pinned to 0xAA: a poisoned warm stack
+ * flaked at exactly the same rate as a zeroed one, which means the
+ * corruption was a genuine cross-thread data race (phase-1 writes
+ * vs phase-2 replay reads -- closed by the group phase fence in
+ * rt_help / av1ff_recon_once), not stale stack bytes. The scrub
+ * itself was removed: it fixed nothing and cost a memset per
+ * dispatch. Fresh-page semantics still hold for any genuinely
+ * un-written cell (a cold pool decoded bit-exact for hundreds of
+ * runs), and the exactness battery gates regressions. */
 static void tp_pool_worker_body(int slot) {
     AV1_PROF_OFF();   /* keep the owning thread's prof stack exact */
 #ifdef _WIN32
@@ -8272,8 +8432,21 @@ static void tp_pool_worker_body(int slot) {
         tp_mm_apply(slot, &mm_last);   /* ladder -> avrt prio */
 #endif
         if (g_tppool.stop) break;
-        if (slot < g_tppool.lanes)
+        if (slot < g_tppool.lanes) {
+            /* entropy-grind dispatch: this worker's decode stamps
+             * must not feed the display pipeline's wedge watchdog
+             * (the grind's liveness is the pass deadline's business,
+             * not the watchdog's -- a healthy grind must never mask a
+             * wedged video thread). The calling thread (the grind
+             * thread) already carries the flag; the POOL workers take
+             * it for this dispatch and restore after. */
+            extern _Thread_local int av1_ent_tls_no_stamp;
+            int prev_stamp = av1_ent_tls_no_stamp;
+            if (g_tppool.jobs[slot].d && g_tppool.jobs[slot].d->entropy_only)
+                av1_ent_tls_no_stamp = 1;
             av1_tp_run_tiles(&g_tppool.jobs[slot]);
+            av1_ent_tls_no_stamp = prev_stamp;
+        }
         TP_SEM_POST(&g_tppool.done);
     }
 }
@@ -8664,7 +8837,8 @@ static int av1_tp_dispatch(av1dec_t *d, const av1_tp_desc_t *descs,
      * when the split is armed, and stays tile-sized when it is not
      * (surplus workers that can neither claim a ticket nor help on
      * the board are pure wake/spin cost). */
-    int rt_allow = nt <= RT_MAX_TILES &&
+    int rt_allow = nt <= RT_MAX_TILES && !d->sync_no_board &&
+                   !d->entropy_only &&
                    (rt_enabled() == 1 ||
                     (rt_enabled() == 2 && nworkers > nt));
     int lanes = nworkers < nt ? nworkers : nt;
@@ -8764,6 +8938,21 @@ static int av1_tp_dispatch(av1dec_t *d, const av1_tp_desc_t *descs,
         if (u >= 0 && u < nt && d->fr.context_update_tile_id <= first_err) {
             d->update_ctx = *(av1_cdf_ctx_t *)d->tp_upd;
             d->have_update_ctx = 1;
+        }
+        /* TPHASH probe (TPHASH=1, diagnostic): the dispatch's
+         * first_err + the applied update context hash -- a pass-vs-
+         * fail diff here pins the divergence at the frame-end CDF
+         * hand-off (the tile workers' adapted context). */
+        if (getenv("TPHASH")) {
+            unsigned long long hh = 1469598103934665603ULL;
+            const unsigned char *pb = (const unsigned char *)&d->update_ctx;
+            for (size_t ii = 0; ii < sizeof d->update_ctx; ii++) {
+                hh ^= pb[ii]; hh *= 1099511628211ULL;
+            }
+            fprintf(stderr, "TPDISP f=%d.%d nt=%d ferr=%d cu=%d "
+                    "have=%d updh=%016llx\n", d->frame_counter,
+                    d->obu_seq, nt, first_err,
+                    d->fr.context_update_tile_id, d->have_update_ctx, hh);
         }
     }
     if (first_err < 0x7fffffff) {
@@ -8880,6 +9069,15 @@ static void *tp_bank_alloc(void **raw, size_t n) {
     void *p = malloc(n + 64);
     if (!p) { *raw = NULL; return NULL; }
     *raw = p;
+    /* TPBANK_POISON (diagnostic): pattern-fill the bank so any
+     * read-before-write in the tile/CDF context becomes visible
+     * (fresh-process malloc gives zeros; a codec-reset decoder
+     * reuses the previous decoder's freed banks -- the flake). */
+    {
+        const char *e = getenv("TPBANK_POISON");
+        if (e && *e)
+            memset(p, (int)strtol(e, NULL, 0), n + 64);
+    }
     uintptr_t a = (uintptr_t)p;
     a = (a + 63) & ~(uintptr_t)63;
     return (void *)a;
@@ -9190,6 +9388,11 @@ int av1ff_p1_tile(av1dec_t *d, int lane, const av1_tp_desc_t *ds,
     if (rt_on) rt_tile_begin(t, board_slot);
     double tt0 = av1_tp_tiletime_on > 0 ? av1_tp_now_ms() : 0.0;
     decode_tile(t);
+#ifdef BRAN_TELEM
+    /* true symbol census (msac counter) -- reported per-sample by
+     * the foundry's p1 last-finisher in BOTH decode classes */
+    __sync_fetch_and_add(&d->bt_syms, (int64_t)t->msac.symbols);
+#endif
     if (av1_tp_tiletime_on > 0 && ds->tile_num < AV1_TP_TMAX)
         av1_tp_tile_ms[ds->tile_num] = av1_tp_now_ms() - tt0;
     /* exit_symbol capture (8.2.4): single-writer candidate slot; the
@@ -9233,6 +9436,11 @@ int av1ff_recon_once(av1dec_t *d, int lane) {
     }
     if (!RB || !RB->allow) return 0;
     if (av1ff_lane_ctx(d, lane) != 0) return 0;
+    /* the group phase fence (see rt_help): the foundry's lanes run
+     * phase 1 concurrently -- a lane's recon claims wait until every
+     * tile of the current group published. */
+    if (__atomic_load_n(&RB->nPublished, __ATOMIC_ACQUIRE) < RB->nTiles)
+        return 0;
     int nt = RB->nTiles;
     av1_tile_t *wt = (av1_tile_t *)d->tp_t[lane];
     int did = 0;
@@ -9258,6 +9466,42 @@ int av1ff_recon_once(av1dec_t *d, int lane) {
                 av1_tile_canary_init(wt);
                 wt->d = d;
                 rt_run_band(wt, L, (int)b);
+                /* RTBHASH (diagnostic only, env-gated): the recon-side
+                 * band hash at completion, before the done store --
+                 * names the first divergent (tile, band) on a failing
+                 * run and splits a decode-side race from an LF-stage
+                 * one. Cached flag (the claim loop runs thousands of
+                 * times per second -- no per-claim getenv). */
+                {
+                    static int rtbhash_on = -1;
+                    if (rtbhash_on < 0)
+                        rtbhash_on = getenv("RTBHASH") ? 1 : 0;
+                    if (rtbhash_on) {
+                    int sbMi2 = d->seq.use_128x128_superblock ? 32 : 16;
+                    int hr0 = (int)b * sbMi2, hr1 = hr0 + sbMi2;
+                    if (hr0 < L->MiRowStart) hr0 = L->MiRowStart;
+                    if (hr1 > L->MiRowEnd) hr1 = L->MiRowEnd;
+                    int y0 = hr0 * AV1_MI_SIZE, y1 = hr1 * AV1_MI_SIZE;
+                    if (y1 > d->fr.frame_height)
+                        y1 = d->fr.frame_height;
+                    int x0 = L->MiColStart * AV1_MI_SIZE;
+                    int x1 = L->MiColEnd * AV1_MI_SIZE;
+                    if (x1 > d->fr.frame_width)
+                        x1 = d->fr.frame_width;
+                    unsigned long long rh = 1469598103934665603ULL;
+                    for (int y = y0; y < y1; y++)
+                        for (const uint8_t *p = d->cur[0] +
+                             (size_t)y * d->y_stride + x0,
+                             *e = p + (x1 - x0); p < e; p++) {
+                            rh ^= *p; rh *= 1099511628211ULL;
+                        }
+                    fprintf(stderr,
+                            "RTBHASH t=%d b=%d f=%d.%d h=%016llx\n",
+                            (int)(L - RB->tile), (int)b,
+                            d->frame_counter, d->obu_seq,
+                            (unsigned long long)rh);
+                    }
+                }
                 did++;
                 prod = __atomic_load_n(&L->produced, __ATOMIC_ACQUIRE);
             }
@@ -9429,12 +9673,21 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
                 fr->tile_cols, fr->tile_rows);
     {
         int nt = tg_end - tg_start + 1;
-        /* entropy-grind frames never take the tile pool: the
-         * static descs buffer + the global worker pool are owned by
-         * one decode thread at a time (the video thread's sync paths)
-         * -- the grind thread must not contend them. The sequential
-         * loop below decodes inline on the calling thread. */
-        if (nt >= 2 && !fr->allow_intrabc && !d->entropy_only) {
+        /* entropy-grind frames CAN take the tile pool now: the grind
+         * decoder (the player's seek pass) runs on its own thread while
+         * the video thread's decode work rides the foundry lanes
+         * (which never touch this pool) -- during a seek pass the pool
+         * is otherwise idle, and an 8-tile frame's entropy stage is
+         * embarrassingly parallel (each tile starts from the frame
+         * CDFs; symbols adapt per-lane banks exactly as a full decode
+         * would). SAFETY: dispatches from two threads must never
+         * overlap (the pool protocol is single-owner), so every
+         * dispatch takes the ownership trylock below -- a busy pool
+         * (a UI thumbnail mid-decode) degrades THIS frame to the
+         * sequential loop, never blocks, never corrupts. The grind's
+         * pool workers carry the no-stamp TLS (the wedge watchdog must
+         * not be fed by grind work -- see av1_ent_tls_no_stamp). */
+        if (nt >= 2 && !fr->allow_intrabc) {
             int nw = av1_tp_worker_count();
             /* pass the FULL worker budget. The old nw=min(nw,nt)
              * pre-cap starved the dispatcher of every lane beyond the
@@ -9443,6 +9696,16 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
              * sizes tile lanes itself and wakes the surplus only when
              * the split is armed. */
             if (nw >= 2) {
+                /* POOL OWNERSHIP TRYLOCK: the pool protocol is
+                 * single-owner -- job slots, the ticket, and the
+                 * static descriptor buffer below are shared globals,
+                 * so the FILL and the DISPATCH must be one atomic
+                 * section. A concurrent pool user (the seek-grind
+                 * thread vs a UI thumbnail decode) must never
+                 * interleave with it. Try-lock: the loser falls to
+                 * the sequential loop for THIS frame -- identical
+                 * output, no blocking either way. */
+                if (!__sync_lock_test_and_set(&g_tp_dispatch_busy, 1)) {
                 /* libc-cut: the tile-group descriptor array was a
                  * per-frame malloc/free pair on the decode thread
                  * (every multi-tile tile group). AV1 caps NumTiles at
@@ -9460,6 +9723,7 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
                 static av1_tp_desc_t tp_descs_static[256];
                 av1_tp_desc_t *descs;
                 int static_ok = nt <= 256;
+                int pool_rc = 2;   /* 2 = fall to sequential */
                 if (static_ok) {
                     descs = tp_descs_static;
                 } else {
@@ -9533,10 +9797,15 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
                         }
                         int rc = av1_tp_dispatch(d, descs, nt, nw);
                         if (!static_ok) free(descs);   /* see above */
-                        if (rc != 2) return rc;  /* 0 ok / -1 tile err */
-                        /* rc == 2: state alloc failed -> sequential */
+                        pool_rc = rc;
                     }
                 }
+                /* SINGLE release point: every path through the locked
+                 * section (corrupt-size bail, malloc failure, dispatch
+                 * done) lands here exactly once */
+                __sync_lock_release(&g_tp_dispatch_busy);
+                if (pool_rc != 2) return pool_rc;  /* 0 ok / -1 err */
+                }   /* the ownership trylock */
             }
         }
     }
@@ -9548,7 +9817,8 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
      * tile, then its bands drain in order before the next tile.
  * entropy-grind frames never arm the board (no recon work
      * exists to log, and no helper ever drains it). */
-    int rt_seq = !d->entropy_only && rt_enabled() &&
+    int rt_seq = !d->entropy_only && !d->sync_no_board &&
+                 rt_enabled() &&
                  (tg_end - tg_start + 1) <= RT_MAX_TILES;
     int rt_slot = 0;
     int rt_seq_board = (tg_end - tg_start + 1) <= RT_MAX_TILES;
@@ -9718,7 +9988,7 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
         decode_tile(t);
         if (rt_seq) {
             rt_tile_end(t, t->error || t->msac.error);
-            rt_help(t, rt_slot + 1);
+            rt_help(t, rt_slot + 1, 0);
             if (getenv("RT_DEBUG"))
                 fprintf(stderr, "RTHELP slot=%d done=%u nBands=%d tasks=%u\n",
                         rt_slot, d->rtboard->tile[rt_slot].done,

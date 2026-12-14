@@ -302,6 +302,9 @@ add_ref_mv_candidate(av1_tile_t *t, size_t idx, int mvRow, int mvCol,
                      int isCompound, int weight) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
+#ifdef BRAN_TELEM
+    t->cen_mv++;   /* LOG2: mvstack call census (plain add) */
+#endif
     /* NOTE: a packed 16B candidate record (one load replacing the
      * isinters -> refframes -> ymodes/misizes -> mvs chain) was built,
      * hash-proven bit-exact, and REVERTED after honest A/B: -O2
@@ -1311,6 +1314,13 @@ static int motion_field_projection(av1dec_t *d, int src, int dstSign,
     for (int k = 0; k < AV1_REFS_PER_FRAME; k++)
         refOffsetTable[k] = get_relative_dist(
             d, orderHints[src - 1], d->saved_order_hints[srcIdx][k]);
+#ifdef BRAN_TELEM
+    /* LOG2: the projection walks the FULL 8x8 cell grid (h8*w8
+     * cells) once per call -- charge it as one flat count here (the
+     * 155k/frame oracle number is the sum of these over the calls a
+     * frame actually runs). Plain add, single writer. */
+    d->cen_mfmv += (uint32_t)h8 * (uint32_t)w8;
+#endif
     /* per-est cell-written bytemap (base = MFMV_BMAP(d), set
      * up by av1_motion_field_estimation before any projection call).
      * Byte ci is set by the FIRST writer and stays set: later calls
@@ -1726,6 +1736,9 @@ static void add_tpl_ref_mv(av1_tile_t *t, int deltaRow, int deltaCol,
                            int isCompound) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
+#ifdef BRAN_TELEM
+    t->cen_mv++;   /* LOG2: mvstack call census (plain add) */
+#endif
     int mvRow = (t->MiRow + deltaRow) | 1;
     int mvCol = (t->MiCol + deltaCol) | 1;
     if (!is_inside(t, mvRow, mvCol)) return;
@@ -3092,13 +3105,18 @@ static void mc_fused_avx2(const uint8_t *src, int srcStride, int w, int h,
             }
             W[0] = W[2]; W[1] = W[3]; W[2] = W[4]; W[3] = W[5];
             W[4] = W[6]; W[5] = W[7]; W[6] = W[8]; W[7] = W[9];
-            /* runway (see the single-row note) */
-            const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
-            _mm_prefetch((const char *)pf, _MM_HINT_T0);
-            _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
-            const uint8_t *pf2 = src + (size_t)(r + 17) * srcStride;
-            _mm_prefetch((const char *)pf2, _MM_HINT_T0);
-            _mm_prefetch((const char *)(pf2 + w + 6), _MM_HINT_T0);
+            /* v1.0.4-reship A/B: the runway prefetches were tried
+             * CUT (store-port uop theory) and the min/p25 A/B could
+             * not separate it from sandbox noise at the 1% level;
+             * per the standing rule the original runway stays. */
+            {
+                const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
+                _mm_prefetch((const char *)pf, _MM_HINT_T0);
+                _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
+                const uint8_t *pf2 = src + (size_t)(r + 17) * srcStride;
+                _mm_prefetch((const char *)pf2, _MM_HINT_T0);
+                _mm_prefetch((const char *)(pf2 + w + 6), _MM_HINT_T0);
+            }
         }
         for (; r < h; r++) {
             __m128i aE, aH;
@@ -3145,15 +3163,14 @@ static void mc_fused_avx2(const uint8_t *src, int srcStride, int w, int h,
                 const uint8_t *p2 = src + (size_t)(r + 8) * srcStride;
                 W[7] = fh ? mc_fh_small(p2, hq, rndq0, r0)
                           : mc_fh0_small(p2 + 3, rnd0_16, r0);
-
-                /* row r+16 lands two window depths out (~8
-                 * V-pass rows, ~160-200 cycles of runway); for blocks
-                 * shorter than the window it stages the vertical
-                 * neighbour's top rows instead -- either way useful,
-                 * and dropped silently if already cached. */
-                const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
-                _mm_prefetch((const char *)pf, _MM_HINT_T0);
-                _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
+                /* row r+16: runway (two window depths out; for short
+                 * blocks it stages the vertical neighbour's top rows
+                 * instead -- useful either way, dropped if cached). */
+                {
+                    const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
+                    _mm_prefetch((const char *)pf, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
+                }
             }
         }
     } else {
@@ -3271,13 +3288,16 @@ static void mc_fused_avx2(const uint8_t *src, int srcStride, int w, int h,
             }
             W[0] = W[2]; W[1] = W[3]; W[2] = W[4]; W[3] = W[5];
             W[4] = W[6]; W[5] = W[7]; W[6] = W[8]; W[7] = W[9];
-            /* runway (see the single-row note) */
-            const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
-            _mm_prefetch((const char *)pf, _MM_HINT_T0);
-            _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
-            const uint8_t *pf2 = src + (size_t)(r + 17) * srcStride;
-            _mm_prefetch((const char *)pf2, _MM_HINT_T0);
-            _mm_prefetch((const char *)(pf2 + w + 6), _MM_HINT_T0);
+            /* v1.0.4-reship A/B: tried cut, kept original (see the
+             * w=4/8 arm's note). */
+            {
+                const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
+                _mm_prefetch((const char *)pf, _MM_HINT_T0);
+                _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
+                const uint8_t *pf2 = src + (size_t)(r + 17) * srcStride;
+                _mm_prefetch((const char *)pf2, _MM_HINT_T0);
+                _mm_prefetch((const char *)(pf2 + w + 6), _MM_HINT_T0);
+            }
         }
         for (; r < h; r++) {
             __m256i aE, aH;
@@ -3322,15 +3342,12 @@ static void mc_fused_avx2(const uint8_t *src, int srcStride, int w, int h,
                 const uint8_t *p2 = src + (size_t)(r + 8) * srcStride;
                 W[7] = fh ? mc_fh_w16(p2, hp, rndq0, r0)
                           : mc_fh0_w16(p2 + 3, rnd0_16, r0);
-
-                /* row r+16 lands two window depths out (~8
-                 * V-pass rows, ~160-200 cycles of runway); for blocks
-                 * shorter than the window it stages the vertical
-                 * neighbour's top rows instead -- either way useful,
-                 * and dropped silently if already cached. */
-                const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
-                _mm_prefetch((const char *)pf, _MM_HINT_T0);
-                _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
+                /* row r+16 runway (see the w=4/8 arm). */
+                {
+                    const uint8_t *pf = src + (size_t)(r + 16) * srcStride;
+                    _mm_prefetch((const char *)pf, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pf + w + 6), _MM_HINT_T0);
+                }
             }
         }
     }
@@ -5395,10 +5412,30 @@ void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
                         t->YMode == 14 /* GLOBAL_GLOBALMV */) &&
                        d->fr.gm_type[refFrame] > 1 /* ROTZOOM/AFFINE */ &&
                        !av1_ref_is_scaled(d, refFrame)) {
-                if (av1_setup_shear(d->fr.gm_params[refFrame],
-                                    &wa, &wb, &wg, &wd)) {
+                /* perf hoist (the gmv_cache idiom): gm_params[refFrame]
+                 * is a FRAME constant and av1_setup_shear is pure, so
+                 * the shear quadruple is cached per (frame, ref) in the
+                 * tile -- the per-block call (1.6M on the seek corpus)
+                 * becomes one derivation per (frame, ref) pair. The
+                 * cached values are the function's exact outputs for
+                 * these inputs: bit-exact by construction. */
+                int gsc = d->frame_counter;
+                if (t->gshear_cache_frame != gsc
+                    || t->gshear_cache_ref != refFrame
+                    || t->gshear_cache_dec != d) {
+                    t->gshear_cache_frame = gsc;
+                    t->gshear_cache_ref = refFrame;
+                    t->gshear_cache_dec = d;
+                    t->gshear_cache_valid = av1_setup_shear(
+                        d->fr.gm_params[refFrame],
+                        &t->gshear_a, &t->gshear_b,
+                        &t->gshear_g, &t->gshear_d);
+                }
+                if (t->gshear_cache_valid) {
                     useWarp = 2;
                     warpParams = d->fr.gm_params[refFrame];
+                    wa = t->gshear_a; wb = t->gshear_b;
+                    wg = t->gshear_g; wd = t->gshear_d;
                 }
             }
         }

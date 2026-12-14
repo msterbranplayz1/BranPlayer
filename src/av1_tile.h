@@ -613,6 +613,19 @@ typedef struct {
     int   gmv_cache_ref[2];
     int   gmv_cache_hp;
     int64_t gmv_c[2][6];
+    /* perf: per-(frame,ref) shear cache for the GLOBALMV warp arm --
+     * av1_setup_shear over gm_params[refFrame] is a pure function of
+     * FRAME constants, but the warp path called it per block (~1.6M
+     * times on the seek corpus). Same key discipline as gmv_cache
+     * (frame_counter + ref + decoder identity; lives in the zeroed
+     * prefix so a fresh tile always starts cold). The cached quadruple
+     * IS the function's output for these exact inputs -- bit-exact by
+     * construction. */
+    int   gshear_cache_frame;
+    void *gshear_cache_dec;
+    int   gshear_cache_ref;
+    int   gshear_cache_valid;
+    int   gshear_a, gshear_b, gshear_g, gshear_d;
     int weight[2];
 
     /* LOCALWARP state (spec 7.11.3.1 steps 2-3; filled by the plane-0
@@ -694,6 +707,9 @@ typedef struct {
      *             add_tpl_ref_mv)
      * reset in clear_above_context (tile start) so every decode_tile
      * pass starts from zero regardless of tile reuse. */
+#ifdef BRAN_TELEM
+    uint32_t cen_eob, cen_nz, cen_mv;
+#endif
 
     /* recon-task logging: when non-NULL, this tile context is in
      * phase 1 (entropy) of the task split -- transform_block logs TUs
@@ -764,6 +780,18 @@ typedef struct {
      * before any read; the list content is only read under nz. */
     uint16_t nzlist[1024];
     int nz;
+    /* round 7 (seek speed, the release row-batch): the dirty-row
+     * bitmaps coeffs() accumulates beside nzlist.  mcrows bit r:
+     * MagCache/BrCache adjusted row r holds at least one stored
+     * byte (the nzlist positions with row < adjH); qrows bit r:
+     * Quant full-width row r holds at least one nonzero.  Written
+     * only at the two klvl store blocks, cleared at every coeffs()
+     * entry, consumed + cleared by coeffs_release() -- the same
+     * TU-scoped lifetime nz/nzlist have (before any nested coeffs
+     * call, after rt_log_tu).  Per-tile scratch, beyond the
+     * AV1_TILE_DIET_OFF boundary, per-thread by construction. */
+    uint32_t mcrows;
+    uint64_t qrows;
 } av1_tile_t;
 
 /* byte offset of the traffic-diet boundary (see the struct

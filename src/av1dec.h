@@ -2,6 +2,9 @@
 #define AV1DEC_H
 #include <stdint.h>
 #include <stddef.h>
+#include "bran_telem.h"   /* empty unless -DBRAN_TELEM (the
+                           * player reads g_av1_bt + the reset/getter
+                           * helpers directly from this header) */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -258,6 +261,11 @@ size_t av1dec_scratch_bytes(void);
  * refuses such streams; the player surfaces the reason at open. */
 int av1dec_seq_unsupported(const av1dec_t *dec);
 
+#ifdef BRAN_TELEM
+/* deep telemetry (bran_telem.h): reset between tracks (video
+ * thread, before the first submit; lanes joined or not spawned). */
+void av1_bt_reset(void);
+#endif
 
 /*: tile-parallel worker lanes the decoder will use
  * (0 = sequential twin mode). Implemented in av1_tile.c. */
@@ -333,6 +341,16 @@ void av1dec_set_obu_hook(av1dec_t *dec, void (*hook)(void *), void *ctx);
 
 void av1dec_destroy(av1dec_t *dec);
 
+/* soft codec reset: the decode state returns to fresh-post-create
+ * (destroy + create + set_config semantics) while every allocation
+ * survives -- the plane pool, the mi grid, the slot arrays, the
+ * tile scratch, and (for a foundry owner) the foundry instance
+ * banks and work pools. The caller re-runs av1dec_set_config after
+ * (idempotent). Designed for the player's reset-seek, whose first
+ * submit is the restart keyframe (self-contained by spec). Returns
+ * 0 ok, -1 bad arg. */
+int av1dec_reset(av1dec_t *dec);
+
 /* ---- header-only seek-planner scanner ----------------
  * The exact-frame seek grind decodes the whole keyframe..target range
  * even though pyramid streams only need the frames the landing window
@@ -360,9 +378,9 @@ typedef struct {
     int has_refs;        /* 1 = inter/switch (refs[] valid) */
     int refs[7];         /* ref_frame_idx[7]; -1 when !has_refs */
     int umv;             /* use_ref_frame_mvs: the frame READS the mfmv
-                          * (TMVP) at decode AND runs the motion-field
-                          * estimation at its end (the same flag gates
-                          * both) -- the closure's mfmv chain seed */
+                         * (TMVP) at decode AND runs the motion-field
+                         * estimation at its end (the same flag gates
+                         * both) -- the closure's mfmv chain seed */
 } av1_scan_hdr_t;
 
 /* Create a scanner seeded from the MP4 av1C box (codec_config).

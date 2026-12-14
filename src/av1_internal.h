@@ -16,6 +16,7 @@
 
 #include "av1dec.h"
 #include "av1_ctx.h"
+#include "bran_telem.h"   /* empty unless -DBRAN_TELEM */
 #include "av1_lfpipe_type.h"   /* per-decoder loop-filter state */
 
 /* ( libc diet): route every getenv() in the codec TUs
@@ -694,6 +695,10 @@ struct ff_node_s {
     long gated_ms;                /* when the fused GATED wait
                                      * began (the strand escape) */
     int ev_pushed, is_last;
+#ifdef BRAN_TELEM
+    double bt_t_gated;              /* timestamp when GATED was
+                                     * published (gate-wait anchor) */
+#endif
     int no_decode, skip_p1, no_commit;   /* chain-step outcomes */
     int seq_fallback;             /* tile-group parse failed: 's
                                    * own decode_one_frame runs on the
@@ -738,6 +743,11 @@ void av1ff_set_owner(av1dec_t *d, int on);
  * the live-canary test (heap-reused fresh objects pass). Undefined
  * (not just stubbed) in ship builds so any accidental use fails the
  * link. */
+#ifdef Z_DEBUG
+void av1ff_poison_note(void *p);
+int  av1ff_poison_hit(const av1dec_t *d);
+void av1ff_dbg_trap(const char *site, const void *p);
+#endif
 int  av1ff_submit(av1dec_t *d, const uint8_t *pkt, size_t size,
                   int sample_tag);
 int  av1ff_collect(av1dec_t *d, uint8_t *rgb_out, int *rgb_valid,
@@ -1072,6 +1082,30 @@ typedef struct av1dec_t {
     lfpipe_t lfpipe;
     uint8_t *cdef_p[3];
     av1_lfpack_t lfpack;             /* packed deblock edge lists */
+#ifdef BRAN_TELEM
+    int bt_sample;                   /* telemetry sample this
+                                     * instance is decoding (foundry
+                                     * chain step / sync entry set it;
+                                     * av1_filter.c stage marks read
+                                     * it to stage per-sample) */
+    uint32_t cen_mfmv;               /* mfmv cell projections
+                                     * executed by the 7.9 estimation
+                                     * on THIS decoder (plain counter,
+                                     * single-writer: coordinator in
+                                     * foundry mode, decode thread in
+                                     * sync mode; flushed once per
+                                     * chain step into the sample's
+                                     * smp_mv). */
+    int64_t bt_syms;                 /* msac symbol census for the
+                                     * frame unit (av1ff_p1_tile adds
+                                     * each tile's t->msac.symbols;
+                                     * reset at the chain step). The
+                                     * [DECODE+] sym= field reports
+                                     * this in BOTH split and fused
+                                     * modes (the split's board census
+                                     * task count stays on the global
+                                     * SYM line). */
+#endif
     av1_seq_t seq;
     int have_seq;
     int seq_unsupported;      /* 4:4:4 / 4:2:2 / 10+bit: refuse
@@ -1106,6 +1140,15 @@ typedef struct av1dec_t {
     int bufpool_n;
     size_t bufpool_idle_bytes;   /* byte cap on the idle list */
     int buf3_on;                    /* 0 = legacy memcpy path (twin) */
+    int sync_no_board;              /* sync-lane decoders never arm the
+                                     * recon task board: the board's
+                                     * phase-1/replay overlap is a
+                                     * foundry-only speed win, and the
+                                     * sync lane (verify/export/bench +
+                                     * the grind's entropy-only decodes)
+                                     * trades it for deterministic
+                                     * bit-exactness (BRAN_SYNC_BOARD=1
+                                     * restores the old arming, A/B) */
     int ref_valid[AV1_NUM_REF_FRAMES];
     int ref_w[AV1_NUM_REF_FRAMES], ref_h[AV1_NUM_REF_FRAMES];
     int ref_upscaled_w[AV1_NUM_REF_FRAMES];
@@ -1265,6 +1308,15 @@ typedef struct av1dec_t {
      * multi-OBU sample; must not touch decoder state. NULL = off. */
     void (*obu_hook)(void *);
     void *obu_hook_ctx;
+#ifdef Z_DEBUG
+    /* live-object canary for the foundry poison registry. Set to
+     * Z_CANARY_LIVE at every creation site; av1dec_destroy fills the
+     * freed struct with 0xE1 before free(), so a STALE pointer reads a
+     * mismatched canary, while a heap-reused fresh object at the same
+     * address carries the live magic and passes. */
+    uint64_t z_canary;
+#define Z_CANARY_LIVE 0x5A11C0DE5A11C0DEULL
+#endif
 } av1dec_t;
 
 /* ------------------------------------------------------------------ */
@@ -1602,7 +1654,14 @@ void av1_buf3_bind_ref(av1dec_t *d, int i, av1_buf3_t *b);
 void av1_buf3_bind_cur(av1dec_t *d);
 
 /* debug logging (provided by player when Z_DEBUG) */
+#ifdef Z_DEBUG
+extern void zlog_write(const char *file, int line, const char *func,
+                       const char *fmt, ...);
+#define AV1LOG(...) zlog_write(__FILE__, __LINE__, __func__, __VA_ARGS__)
+#define AV1LOG_IF(c, ...) do { if (c) zlog_write(__FILE__, __LINE__, __func__, __VA_ARGS__); } while (0)
+#else
 #define AV1LOG(...) do {} while (0)
 #define AV1LOG_IF(c, ...) do {} while (0)
+#endif
 
 #endif /* AV1_INTERNAL_H */

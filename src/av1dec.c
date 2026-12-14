@@ -16,7 +16,29 @@
 #include "av1_tile.h"
 #include "av1_smallxfer.h"   /* sx_fill_n grid-reset border fills */
 
+#ifdef BRAN_TELEM
+/* deep telemetry: single global accumulator instance (see
+ * bran_telem.h). Every full build compiles av1dec.c, so the foundry,
+ * the filter stage marks and the player all link against this one
+ * definition. Reset by the player between tracks (video thread,
+ * before the first submit; lanes are joined/not-yet-spawned there). */
+av1_bt_t g_av1_bt;
+void av1_bt_reset(void) {
+    /* nlanes is STRUCTURAL (set once by ff_spawn), not a
+     * per-track stat. telem_track_start() can run AFTER the decoder
+ * bound the foundry and spawned lanes (the on-box log: the
+     * header printed lanes=4 from av1_tp_pool_workers, but the EOF
+     * PIPE line printed lanes=0 because this memset had wiped it --
+     * every lane-accounting field then read as zero). Keep it. */
+    int keep_nlanes = g_av1_bt.nlanes;
+    memset((void *)&g_av1_bt, 0, sizeof g_av1_bt);
+    g_av1_bt.nlanes = keep_nlanes;
+    __sync_synchronize();
+}
+int av1dec_ff_active(void) { return av1ff_enabled(); }
+#else
 int av1dec_ff_active(void) { return 0; }
+#endif
 #ifdef _WIN32
 /* yield without pulling windows.h into every TU */
 extern void Sleep(unsigned long);
@@ -836,7 +858,7 @@ static int parse_sequence_header(av1dec_t *d, const uint8_t *data, int size) {
         s->subsampling_x != 1 || s->subsampling_y != 1) {
         d->seq_unsupported = 1;
         AV1LOG("  seq: UNSUPPORTED geometry bd=%d ss=%d,%d "
-               "(player is 4:2:0 8-bit) - refusing\n",
+               "(player is 4:2:0 8-bit) -- refusing\n",
                s->bit_depth, s->subsampling_x, s->subsampling_y);
     }
     return 0;
@@ -4171,12 +4193,12 @@ void av1dec_yuv420_to_bgra_cc(const uint8_t *y, const uint8_t *cb,
     if (cc_fuse_ok() && (cc->nearest || cc->csp == 0)) {
         if (yuvrgb_have_avx512() && width >= 64) {
             yuv420_to_bgra_cc_fused_avx512(y, cb, cr, y_stride, c_stride,
-                                          width, height, bgra, cc);
+                                           width, height, bgra, cc);
             return;
         }
         if (yuvrgb_have_avx2() && width >= 32) {
             yuv420_to_bgra_cc_fused_avx2(y, cb, cr, y_stride, c_stride,
-                                        width, height, bgra, cc);
+                                         width, height, bgra, cc);
             return;
         }
     }
@@ -4802,7 +4824,6 @@ static const unsigned char cc_rgb_idx48[64] = {
     42, 11, 27, 43, 12, 28, 44, 13, 29, 45, 14, 30, 46, 15, 31, 47,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
-
 __attribute__((aligned(64)))
 static const unsigned char cc_rgb_idx2[64] = {
     42, 11, 27, 43, 12, 28, 44, 13, 29, 45, 14, 30, 46, 15, 31, 47,
@@ -4828,7 +4849,6 @@ static const unsigned char cc_bgra_idx64[64] = {
     40, 24, 8, 56, 41, 25, 9, 57, 42, 26, 10, 58, 43, 27, 11, 59,
     44, 28, 12, 60, 45, 29, 13, 61, 46, 30, 14, 62, 47, 31, 15, 63
 };
-
 __attribute__((aligned(64)))
 static const unsigned char cc_bgra_idx1[64] = {
     40, 24, 8, 56, 41, 25, 9, 57, 42, 26, 10, 58, 43, 27, 11, 59,
@@ -5431,6 +5451,7 @@ static void yuv420_to_bgra_cc_fused_avx512(const uint8_t *y,
         _mm512_load_si512((const __m512i *)cc_bgra_idx64);
     CC_FUSED_512_BODY(cc_fused_bgra16_512, yuv420_to_bgra_cc_c, bgra, 4);
 }
+
 typedef struct {
     __m256i yoff, ymul, rv, gu, gv, bu, rnd, c2048;
 } cc_k_t;
@@ -5533,6 +5554,17 @@ static void cc_lines_avx2(uint16_t *dst, uint16_t *tbuf,
     _mm256_castsi256_si128(_mm256_packus_epi16(                         \
         _mm256_permute4x64_epi64(_mm256_packs_epi32(v32_, v32_), 0x08), \
         _mm256_setzero_si256()))
+
+/* the k==0 left-edge pshufb mask: b.lo.w7 = T[0] (bytes 0,1),
+ * b.hi.w7 = T[7] (bytes 14,15 of the [Tu.lo|Tu.lo] duplicate);
+ * 0x80 lanes are never read by the alignr. */
+__attribute__((aligned(32)))
+static const unsigned char cc_tl0_mask_256[32] = {
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 14, 15
+};
 
 /* ---- the v1.0.4 fused converters, AVX2 twins ---------------------
  * Same Design-D discipline as the 512 section above: the padded
@@ -5775,6 +5807,7 @@ static void yuv420_to_bgra_cc_fused_avx2(const uint8_t *y, const uint8_t *cb,
     if (!bgra) return;
     CC_FUSED_256_BODY(cc_fused_bgra8_256, yuv420_to_bgra_cc_c, bgra, 4);
 }
+
 __attribute__((target("avx2")))
 static void yuv420_to_rgb_cc_row_avx2(const uint8_t *yrow,
                                       const uint16_t *ul,
@@ -5960,8 +5993,20 @@ av1dec_t *av1dec_create_ex(int width, int height, int no_ff) {
     av1_tables_init();
     av1dec_t *d = (av1dec_t *)calloc(1, sizeof(*d));
     if (!d) return NULL;
+#ifdef Z_DEBUG
+    d->z_canary = Z_CANARY_LIVE;   /* poison-registry canary */
+#endif
     d->width = width > 0 ? width : 1920;
     d->height = height > 0 ? height : 1080;
+    /* sync-lane decoders (no_ff != 0) never arm the recon board --
+     * see the field comment in av1_internal.h. The env override keeps
+     * the A/B twin. */
+    {
+        static int sync_board = -1;
+        if (sync_board < 0)
+            sync_board = getenv("BRAN_SYNC_BOARD") ? 1 : 0;
+        d->sync_no_board = (no_ff != 0) && !sync_board;
+    }
     d->planes = 3;
     d->seq.bit_depth = 8;
     d->seq.subsampling_x = 1;
@@ -6022,6 +6067,89 @@ int av1dec_set_config(av1dec_t *d, const uint8_t *cfg, size_t size) {
         pos += obu_total;
     }
     return nseq;
+}
+
+/* ---- soft codec reset (the seek path's destroy+create, minus the
+ * churn) ------------------------------------------------------------
+ * Returns the decoder to the fresh-post-create DECODE state while
+ * keeping every allocation: the buf3 plane pool, the mi grid, the
+ * saved slot arrays, the per-lane tile scratch, the loop-filter
+ * scratch. A destroy+create+set_config cycle spends nearly its
+ * whole wall re-allocating exactly those (measured ~2x on the
+ * first post-reset keyframe at 1080p, page faults included); this
+ * call spends a lane respawn instead.
+ *
+ * Semantics: every SCALAR a calloc'd decoder holds is restored
+ * (parse state, slot bank, CDF contexts -- zeros; the saved-slot
+ * constant-fill flags -- 1, declaring the arrays hold their fresh
+ * fills without writing nmi*8 cells). The sequence header is KEPT
+ * (re-run av1dec_set_config afterwards anyway -- it is idempotent
+ * and re-seeds the in-band case). If this decoder owns the frame
+ * foundry, its session gets the light reset (av1ff_session_reset):
+ * state and lanes reset, instance banks and work pools survive.
+ *
+ * The player calls this on the reset-seek path, whose first submit
+ * is always the restart KEYFRAME: a keyframe is self-contained by
+ * spec (need_cdf_init re-seeds the frame CDFs, refresh_frame_flags
+ * 255 re-establishes every slot, its wrapup refills the saved
+ * arrays' constant fills), so the zeroed bank can never be read
+ * before it is rewritten. Gates: the exactness battery and the
+ * reference-oracle runs cover this path end to end. */
+int av1dec_reset(av1dec_t *d) {
+    if (!d) return -1;
+    /* the foundry session first (lanes joined; node bindings
+     * released) -- the state clear below must not race lanes */
+    if (d->ff_owner) {
+        extern void av1ff_session_reset(void);
+        av1ff_session_reset();
+    }
+    /* decode-state clear: post-create scalars */
+    memset(&d->fr, 0, sizeof d->fr);
+    d->last_frame_type = 0;
+    d->order_hint = 0;
+    d->seen_frame_header = 0;
+    d->have_update_ctx = 0;
+    d->err = 0;
+    d->frame_counter = 0;
+    d->obu_seq = 0;
+    d->ent_geom_shift = 0;
+    d->ff_bank_w = 0;
+    d->ff_bank_h = 0;
+    d->co_sef_out = 0;
+    memset(d->global_mvs, 0, sizeof d->global_mvs);
+    memset(&d->ctx, 0, sizeof d->ctx);
+    memset(&d->tile_ctx, 0, sizeof d->tile_ctx);
+    memset(&d->update_ctx, 0, sizeof d->update_ctx);
+    memset(d->frame_ctx, 0, sizeof d->frame_ctx);
+    memset(d->ref_valid, 0, sizeof d->ref_valid);
+    memset(d->ref_order_hint, 0, sizeof d->ref_order_hint);
+    memset(d->ref_w, 0, sizeof d->ref_w);
+    memset(d->ref_h, 0, sizeof d->ref_h);
+    memset(d->ref_upscaled_w, 0, sizeof d->ref_upscaled_w);
+    memset(d->ref_render_w, 0, sizeof d->ref_render_w);
+    memset(d->ref_render_h, 0, sizeof d->ref_render_h);
+    memset(d->ref_mi_cols, 0, sizeof d->ref_mi_cols);
+    memset(d->ref_mi_rows, 0, sizeof d->ref_mi_rows);
+    memset(d->ref_type, 0, sizeof d->ref_type);
+    memset(d->refid_saved, 0, sizeof d->refid_saved);
+    memset(d->saved_order_hints, 0, sizeof d->saved_order_hints);
+    memset(d->saved_gm_type, 0, sizeof d->saved_gm_type);
+    memset(d->saved_gm_params, 0, sizeof d->saved_gm_params);
+    memset(d->saved_grain, 0, sizeof d->saved_grain);
+    /* the fresh constant-fill declarations (av1_alloc_mi_grid's
+     * post-calloc state): the arrays physically keep stale bytes,
+     * the flags declare them constant-filled -- readers honor the
+     * flags, which is the same elision a fresh grid performs */
+    for (int i = 0; i < AV1_NUM_REF_FRAMES; i++) {
+        d->saved_seg_zero[i] = 1;
+        d->saved_mvs_zero[i] = 1;
+        d->saved_rf_neg1[i] = 1;
+    }
+    /* display pointers: re-established by the next frame's emit */
+    d->out_y = NULL;
+    d->out_u = NULL;
+    d->out_v = NULL;
+    return 0;
 }
 
 void av1dec_destroy(av1dec_t *d) {
@@ -6131,6 +6259,15 @@ void av1dec_destroy(av1dec_t *d) {
         extern void av1_lf_scratch_free_all(void);
         av1_lf_scratch_free_all();
     }
+#ifdef Z_DEBUG
+    /* register the freed decoder in the foundry poison registry
+     * and fill the dead struct with 0xE1 BEFORE the free (dbg builds
+     * only) -- a stale pointer reaching ff_inst_for / rt_board_begin
+     * then fails the live-canary test and traps with a distinctive
+     * 0xE1 exit + stderr line instead of a wild write. */
+    av1ff_poison_note(d);
+    memset(d, 0xE1, sizeof *d);
+#endif
     free(d);
 }
 
@@ -6589,6 +6726,9 @@ static int av1_film_grain_output_g(av1dec_t *d, const av1_grain_t *g,
 }
 
 static void output_current_frame(av1dec_t *d, uint8_t *rgb_out) {
+#ifdef BRAN_TELEM
+    int64_t bt_t0 = av1_bt_now_us();
+#endif
     int w = d->w, h = d->h;
     if (w > d->width) w = d->width;
     if (h > d->height) h = d->height;
@@ -6622,6 +6762,9 @@ static void output_current_frame(av1dec_t *d, uint8_t *rgb_out) {
     d->out_y = d->cur[0]; d->out_u = d->cur[1]; d->out_v = d->cur[2];
     d->out_ystride = d->y_stride; d->out_cstride = d->c_stride;
     d->out_w = w; d->out_h = h;
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
+#endif
 }
 
 /* plane-copy variant of output_current_frame. Copies the SAME
@@ -6656,6 +6799,9 @@ static void output_current_frame_yuv(av1dec_t *d, uint8_t *dy,
                                       uint8_t *du, uint8_t *dv,
                                       int dys, int dcs, int maxw,
                                       int maxh, int *ow, int *oh) {
+#ifdef BRAN_TELEM
+    int64_t bt_t0 = av1_bt_now_us();
+#endif
     int w = d->w, h = d->h;
     if (w > d->width) w = d->width;
     if (h > d->height) h = d->height;
@@ -6674,6 +6820,9 @@ static void output_current_frame_yuv(av1dec_t *d, uint8_t *dy,
             d->out_w = w; d->out_h = h;
             if (ow) *ow = w;
             if (oh) *oh = h;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
+#endif
             return;
         }
     }
@@ -6685,6 +6834,9 @@ static void output_current_frame_yuv(av1dec_t *d, uint8_t *dy,
     d->out_w = w; d->out_h = h;
     if (ow) *ow = w;
     if (oh) *oh = h;
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
+#endif
 }
 
 /* show_existing_frame (spec 7.4): output a stored frame; if the shown
@@ -6959,7 +7111,8 @@ static unsigned av1_grid_zmask(void) {
         const char *e = getenv("AV1_GRID_ZERO_MASK");
         /* PRODUCTION DEFAULT = GZ_REFFRAMES again
  * (the discipline). 's all-per-tile default was
-         * proven WRONG on Planet Webstar.mp4 (hidden pyramid frames,
+         * proven WRONG on the hidden-pyramid AAC repro file
+         * (clean-room handle: T2; hidden pyramid frames,
          * one OBU per refresh slot): its motion-field walk reads
          * refframes cells whose wavefront zero had not landed in the
          * window between the previous frame's decode and the walk
@@ -7191,7 +7344,14 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
     static int st_on = -1;
     if (st_on < 0) {
         const char *se = getenv("AV1_STAGETIME");
+#ifdef BRAN_TELEM
+        /* telemetry builds always take the marks (they feed the
+         * stage buckets); the stderr STAGE line stays env-gated. */
+        st_on = 1;
+        (void)se;
+#else
         st_on = se ? 1 : 0;
+#endif
     }
     double st_mark[6] = { 0 };
 #if defined(_WIN32)
@@ -7425,7 +7585,18 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
                 d->fr.gm_type[5], d->fr.gm_type[6], d->fr.gm_type[7]);
 #endif
     if (d->fr.use_ref_frame_mvs) {
+#ifdef BRAN_TELEM
+        /* LOG2: est wall + mfmv cell census for the SYNC path
+         * (the foundry chain step wraps its own copy below). */
+        d->cen_mfmv = 0;
+        int64_t bt_e0 = av1_bt_now_us();
         av1_motion_field_estimation(d);
+        av1_bt_add(BT_EST, av1_bt_now_us() - bt_e0, d->bt_sample);
+        if (d->bt_sample >= 0 && d->cen_mfmv)
+            av1_bt_census(d->bt_sample, 0, 0, d->cen_mfmv);
+#else
+        av1_motion_field_estimation(d);
+#endif
     }
 #ifdef AV1_STAGETIME
     ST_MARK(2);
@@ -7663,6 +7834,23 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
     AV1_PROF_LEAVE();
 #ifdef AV1_STAGETIME
     ST_MARK(5);
+#ifdef BRAN_TELEM
+    /* feed the shared stage buckets. Mapping for the SYNC/
+     * coordinator flows (the foundry pipeline times its own phases
+     * at its call sites): alloc+precdf -> CHAIN (serial header work),
+     * tile -> P1 (entropy+recon fused in the sequential flow),
+     * wrap -> WRAP. `post` (loop filters) is measured precisely by
+     * the av1_filter.c DEBLOCK/CDEF/LR sub-marks instead. */
+    if (st_on) {
+        int bt_s = d->bt_sample;
+        av1_bt_add(BT_CHAIN, (int64_t)((st_mark[2] - st_mark[0]) * 1000.0),
+                   bt_s);
+        av1_bt_add(BT_P1, (int64_t)((st_mark[3] - st_mark[2]) * 1000.0),
+                   bt_s);
+        av1_bt_add(BT_WRAP, (int64_t)((st_mark[5] - st_mark[4]) * 1000.0),
+                   bt_s);
+    }
+#endif
     if (st_on) {
         double alloc = st_mark[1] - st_mark[0], precdf = st_mark[2] - st_mark[1],
                tile = st_mark[3] - st_mark[2], post = st_mark[4] - st_mark[3],
@@ -8090,14 +8278,29 @@ static int av1ff_lpt_on(void) {
 /* walk a planned estimation to completion on
  * plan. Ends the borrow window (chain_lock is held by every caller). */
 static void av1ff_est_finish_inline(ff_node_t *n, av1dec_t *inst) {
+#ifdef BRAN_TELEM
+    int64_t bt_e0 = av1_bt_now_us();
+#endif
     av1_est_band(inst, &inst->est_plan, 0, inst->est_plan.h8);
     av1_est_end(inst);
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_EST, av1_bt_now_us() - bt_e0, n->sample_idx);
+    if (n->sample_idx >= 0 && inst->cen_mfmv)
+        av1_bt_census(n->sample_idx, 0, 0, inst->cen_mfmv);
+#endif
     av1ff_saved_scratch_bind(inst);
 }
 
 int av1ff_chain_step(ff_node_t *n, av1dec_t *co, int *slot_writer_seq) {
     av1dec_t *inst = n->inst;
     int hbits = 0;
+#ifdef BRAN_TELEM
+    /* instances + the coordinator carry the node's sample so
+     * the deep stage marks (filter sub-marks, emit, sync fallback)
+     * can stage per-sample without threading the node everywhere. */
+    if (inst) inst->bt_sample = n->sample_idx;
+    co->bt_sample = n->sample_idx;
+#endif
 
     /* ---- header parse on the coordinator (chain-serialized) ---- */
     int rc = parse_frame_header(co, n->hdr, n->hdr_size, &hbits);
@@ -8359,6 +8562,9 @@ int av1ff_chain_step(ff_node_t *n, av1dec_t *co, int *slot_writer_seq) {
      * transition hands it back to the pool (see ff_grid_release) */
     n->grid_live = 1;
     av1ff_saved_scratch_bind(inst);   /* shared temporal-MV set */
+#ifdef BRAN_TELEM
+    inst->bt_syms = 0;   /* per-unit msac census (p1 adds tiles) */
+#endif
     inst->mi.mi_cols = inst->fr.mi_cols;   /* header dims (SuperRes:
                                             * mi grid follows the
                                             * DOWNSCALED frame size,
@@ -8512,6 +8718,12 @@ int av1ff_chain_step(ff_node_t *n, av1dec_t *co, int *slot_writer_seq) {
             inst->saved_segment_ids[s] = co->saved_segment_ids[s];
             inst->saved_ref_frames[s] = co->saved_ref_frames[s];
         }
+#ifdef BRAN_TELEM
+        /* LOG2: est wall (BT_EST) + mfmv cell census charged to
+         * the node's sample. inst->cen_mfmv is plain (the chain step
+         * is its only writer; the census adds happen at plan time). */
+        inst->cen_mfmv = 0;
+#endif
         if (av1ff_est_frontier_on() && !inst->fr.allow_intrabc &&
             tg && tgsz > 0) {
             /* PLAN only. The whole-frame est
@@ -8531,7 +8743,15 @@ int av1ff_chain_step(ff_node_t *n, av1dec_t *co, int *slot_writer_seq) {
             av1_est_begin(inst, &inst->est_plan);
             est_frontier = 1;
         } else {
+#ifdef BRAN_TELEM
+            int64_t bt_e0 = av1_bt_now_us();
             av1_motion_field_estimation(inst);
+            av1_bt_add(BT_EST, av1_bt_now_us() - bt_e0, n->sample_idx);
+            if (n->sample_idx >= 0 && inst->cen_mfmv)
+                av1_bt_census(n->sample_idx, 0, 0, inst->cen_mfmv);
+#else
+            av1_motion_field_estimation(inst);
+#endif
             av1ff_saved_scratch_bind(inst);
         }
     }
@@ -8787,7 +9007,16 @@ void av1ff_node_run_est(ff_node_t *n, av1dec_t *co) {
         inst->saved_segment_ids[s] = co->saved_segment_ids[s];
         inst->saved_ref_frames[s] = co->saved_ref_frames[s];
     }
+#ifdef BRAN_TELEM
+    inst->cen_mfmv = 0;
+    int64_t bt_e0 = av1_bt_now_us();
     av1_motion_field_estimation(inst);
+    av1_bt_add(BT_EST, av1_bt_now_us() - bt_e0, n->sample_idx);
+    if (n->sample_idx >= 0 && inst->cen_mfmv)
+        av1_bt_census(n->sample_idx, 0, 0, inst->cen_mfmv);
+#else
+    av1_motion_field_estimation(inst);
+#endif
     av1ff_saved_scratch_bind(inst);
 }
 
@@ -9198,6 +9427,9 @@ av1dec_t *av1ff_sync_decode(av1dec_t *co, const uint8_t *tg, int tgsz,
         /* fresh semantics decoder seeded from the bank */
         av1dec_t *sd = (av1dec_t *)calloc(1, sizeof(*sd));
         if (!sd) { *rc_out = -1; return NULL; }
+#ifdef Z_DEBUG
+        sd->z_canary = Z_CANARY_LIVE;   
+#endif
         sd->width = co->width;
         sd->height = co->height;
         sd->planes = co->planes;
@@ -9285,6 +9517,10 @@ av1dec_t *av1ff_sync_decode(av1dec_t *co, const uint8_t *tg, int tgsz,
      * `tg`/`tgsz` arrive precomputed only for split units; inline
      * OBU_FRAME windows derive from sd's own header_bits. */
     av1dec_t *sd = g_ff_sync_dec;
+#ifdef BRAN_TELEM
+    sd->bt_sample = co->bt_sample;   /* stage under this node */
+    __sync_fetch_and_add(&g_av1_bt.sync_decodes, 1);
+#endif
     sd->err = 0;
     sd->obu_seq++;
     sd->frames_this_sample++;
@@ -9419,6 +9655,9 @@ int av1ff_sef_snapshot(ff_node_t *n, av1dec_t *co) {
  * (grain params + planes captured on the chain). */
 void av1ff_emit_sef(const ff_event_t *ev, av1dec_t *co,
                     uint8_t *rgb_out) {
+#ifdef BRAN_TELEM
+    int64_t bt_t0 = av1_bt_now_us();
+#endif
     int w = ev->w, h = ev->h;
     if (w <= 0 || h <= 0) { w = co->w; h = co->h; }
     /* the foundry coordinator never allocates frame
@@ -9445,11 +9684,17 @@ void av1ff_emit_sef(const ff_event_t *ev, av1dec_t *co,
             co->out_cstride = co->gout_cstride;
             co->out_w = w;
             co->out_h = h;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
+#endif
             return;
         }
     }
     yuv420_to_rgb_seq(co, ev->y, ev->u, ev->v, ev->ys, ev->cs, w, h,
                       rgb_out);
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
+#endif
     co->out_y = ev->y;
     co->out_u = ev->u;
     co->out_v = ev->v;
@@ -9465,6 +9710,9 @@ void av1ff_emit_sef_yuv(const ff_event_t *ev, av1dec_t *co,
                         uint8_t *dy, uint8_t *du, uint8_t *dv,
                         int dys, int dcs, int maxw, int maxh,
                         int *ow, int *oh) {
+#ifdef BRAN_TELEM
+    int64_t bt_t0 = av1_bt_now_us();
+#endif
     int w = ev->w, h = ev->h;
     if (w <= 0 || h <= 0) { w = co->w; h = co->h; }
     /* the foundry coordinator never allocates frame
@@ -9493,11 +9741,17 @@ void av1ff_emit_sef_yuv(const ff_event_t *ev, av1dec_t *co,
             co->out_h = h;
             if (ow) *ow = w;
             if (oh) *oh = h;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
+#endif
             return;
         }
     }
     copy_yuv420_planes(dy, du, dv, dys, dcs, maxw, maxh,
                        ev->y, ev->u, ev->v, ev->ys, ev->cs, w, h);
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
+#endif
     co->out_y = ev->y;
     co->out_u = ev->u;
     co->out_v = ev->v;
@@ -9533,6 +9787,9 @@ void av1ff_emit_frame_hold(ff_node_t *n, av1dec_t *co,
                            uint8_t *dy, uint8_t *du, uint8_t *dv,
                            int dys, int dcs, int maxw, int maxh,
                            int *ow, int *oh) {
+#ifdef BRAN_TELEM
+    int64_t bt_t0 = av1_bt_now_us();
+#endif
     av1dec_t *inst = n->inst;
     int w = inst->w, h = inst->h;
     if (w > inst->width) w = inst->width;
@@ -9582,6 +9839,9 @@ void av1ff_emit_frame_hold(ff_node_t *n, av1dec_t *co,
         if (pu) *pu = NULL;
         if (pv) *pv = NULL;
         if (phold) *phold = NULL;
+#ifdef BRAN_TELEM
+        av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, inst->frame_counter);
+#endif
         return;
     }
     if (inst->cur_b && inst->cur[0]) {
@@ -9625,6 +9885,9 @@ void av1ff_emit_frame_hold(ff_node_t *n, av1dec_t *co,
     co->out_w = w; co->out_h = h;
     __atomic_store_n(&co->last_frame_type, inst->fr.frame_type,
                      __ATOMIC_RELAXED);
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, inst->frame_counter);
+#endif
 }
 
 int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
@@ -9707,6 +9970,14 @@ int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
      * (yuv420_to_rgb early-outs; all output-plane state still updates) */
     if (!d || !data || size < 1) return -1;
     d->frame_counter++;
+#ifdef BRAN_TELEM
+    /* one decode_frame call = one mp4 sample; open its staging
+     * slot (the sync/coordinator flows stage here; the foundry flow
+     * opens slots at av1ff_submit). */
+    d->bt_sample = d->frame_counter - 1;
+    av1_bt_sample_open(d->bt_sample);
+    __sync_fetch_and_add(&g_av1_bt.samples, 1);
+#endif
     d->obu_seq = 0;
     d->frames_this_sample = 0;   /* see decode_one_frame */
     int do_log = (d->frame_counter <= 5);

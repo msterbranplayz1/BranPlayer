@@ -767,6 +767,14 @@ static void apply_ms(ics_t *cl, ics_t *cr, float sl[8][1024], float sr_[8][1024]
             int cbl = cl->sfb_cb[g][sfb_i], cbr = cr->sfb_cb[g][sfb_i];
             if (cbr == 14 || cbr == 15) continue;       /* intensity */
             if (cbl == 13 || cbr == 13) continue;       /* PNS */
+            /* ms_mask_present 0 = NO M/S ANYWHERE (the encoder sent
+             * true L/R). The old code fell through to the sum/diff
+             * here, "reconstructing" L+R / L-R from true L/R -- every
+             * band ~doubled and cross-mixed (the audio-cuts-in-and-out
+             * class: files whose encoder picks mask 0 on frames where
+             * M/S gives no coding gain; every earlier calibration file
+             * used mask 1, so the path sat latent). */
+            if (ms_mask_present == 0) continue;
             if (ms_mask_present == 1 && !ms_used[g][sfb_i]) continue;
             int lo = sfb[sfb_i], hi = sfb[sfb_i + 1];
             for (int wi = 0; wi < c->group_len[g]; wi++) {

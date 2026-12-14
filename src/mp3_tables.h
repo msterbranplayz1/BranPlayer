@@ -398,7 +398,7 @@ static const float mp3_uniform_window[512] = {
 };
 
 
-/* Normalized blended window - blended shape with uniform L2 block norm. */
+/* Normalized blended window — blended shape with uniform L2 block norm. */
 /* Each 32-sample block has the same energy as the ISO window, preventing */
 /* energy accumulation while preserving the blended window's alias cancellation. */
 static const float mp3_norm_blend_window[512] = {

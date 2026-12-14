@@ -4573,19 +4573,19 @@ static void cdef_copy_run(av1dec_t *d, int r, int c0, int nBlocks) {
                AV1_MI_SIZE * 2;   /* = startX + 8*nBlocks */
     for (int y = startY; y < endY; y++)
         sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                d->cur[0] + (size_t)y * ystride + startX,
-                endX - startX);
+                  d->cur[0] + (size_t)y * ystride + startX,
+                  endX - startX);
     if (d->planes > 1) {
         int sy = s->subsampling_y, sx = s->subsampling_x;
         int cy0 = startY >> sy, cx0 = startX >> sx;
         int ch = (endY >> sy) - cy0, cw = (endX >> sx) - cx0;
         for (int y = 0; y < ch; y++) {
             sx_copy(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
-                    d->cur[1] + (size_t)(cy0 + y) * cstride + cx0,
-                    cw);
+                      d->cur[1] + (size_t)(cy0 + y) * cstride + cx0,
+                      cw);
             sx_copy(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
-                    d->cur[2] + (size_t)(cy0 + y) * cstride + cx0,
-                    cw);
+                      d->cur[2] + (size_t)(cy0 + y) * cstride + cx0,
+                      cw);
         }
     }
 }
@@ -4613,12 +4613,19 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
      * documented early-return) or the block is copy-only (idx<0 / 4-mi
      * skip set). The written bytes are identical in every case. */
     if (idx == -1) {
-        /* S380: sx_copy's exact-width ladder instead of libc memcpy
-         * (runtime widths 8/4 -- one inlined move per row). */
+        /* S380 (v1.0.2 AV1 round): the identity copies run sx_copy's
+         * exact-width ladder instead of libc memcpy -- the widths here
+         * are runtime values (8/4) the compiler cannot constant-fold,
+         * so every row was a real call; sx_copy inlines to one move.
+         * Same bytes, same stores. (v1.0.4-reship: an out-of-line
+         * 32B ymm twin was measured here and REVERTED -- min-wall
+         * A/B said +0.9-1.1% on the 4K window; the per-row call and
+         * ladder cost more than the halved store count at these row
+         * widths. The 16B inline ladder stays.) */
         for (int y = startY; y < endY; y++)
             sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                    d->cur[0] + (size_t)y * ystride + startX,
-                    endX - startX);
+                      d->cur[0] + (size_t)y * ystride + startX,
+                      endX - startX);
         if (d->planes > 1) {
             int sy = s->subsampling_y, sx = s->subsampling_x;
             int cy0 = startY >> sy, cx0 = startX >> sx;
@@ -4640,9 +4647,9 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
                g->skips[(size_t)(r + 1) * g->mi_stride + c + 1];
     if (skip) {
         for (int y = startY; y < endY; y++)
-            memcpy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                   d->cur[0] + (size_t)y * ystride + startX,
-                   (size_t)(endX - startX));
+            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
+                      d->cur[0] + (size_t)y * ystride + startX,
+                      endX - startX);
         if (d->planes > 1) {
             int sy = s->subsampling_y, sx = s->subsampling_x;
             int cy0 = startY >> sy, cx0 = startX >> sx;
@@ -4704,9 +4711,9 @@ static void cdef_block_dv(av1dec_t *d, int r, int c, int idx, int yDir,
     int damping = d->fr.cdef_damping + coeffShift;
     if (priStr == 0 && secStr == 0) {
         /* luma filter is the identity: keep the verbatim copy (S380:
-         * sx_copy, not a libc call per row) */
+         * sx_copy's exact-width ladder, not a libc call per row) */
         for (int y = startY; y < endY; y++)
-            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
+            sx_copy_x(d->cdef_p[0] + (size_t)y * ystride + startX,
                     d->cur[0] + (size_t)y * ystride + startX,
                     endX - startX);
     } else {
@@ -4725,10 +4732,10 @@ static void cdef_block_dv(av1dec_t *d, int r, int c, int idx, int yDir,
         int cy0 = startY >> sy, cx0 = startX >> sx;
         int ch = (endY >> sy) - cy0, cw = (endX >> sx) - cx0;
         for (int y = 0; y < ch; y++) {
-            sx_copy(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
+            sx_copy_x(d->cdef_p[1] + (size_t)(cy0 + y) * cstride + cx0,
                     d->cur[1] + (size_t)(cy0 + y) * cstride + cx0,
                     cw);
-            sx_copy(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
+            sx_copy_x(d->cdef_p[2] + (size_t)(cy0 + y) * cstride + cx0,
                     d->cur[2] + (size_t)(cy0 + y) * cstride + cx0,
                     cw);
         }
@@ -4839,7 +4846,52 @@ static void lr_epoch_check(void) {
     lr_my_epoch = e;
 }
 extern void av1_lf_scratch_free_all(void);
+/* ---- the in-flight LR guard ----------------------------------------
+ * av1dec_destroy frees the GLOBAL registry -- including a decoder
+ * that is NOT the scratch's owner dying while OTHER threads are
+ * mid-filter (the seek-grind thread's per-pass destroy vs the live
+ * foundry's LF thread was exactly that shape: the free landed
+ * INSIDE a rect call holding the scratch pointers -- use-after-free,
+ * the heap-corruption crash class). Every rect call now registers
+ * in-flight (cleanup attribute releases at ANY return); the
+ * free-all drains the count first (bounded: each rect is sub-ms),
+ * then frees + bumps the epoch -- surviving threads re-grow at
+ * their next rect entry, the designed teardown semantics, just
+ * never under a live user. */
+static volatile int g_lr_inflight;
+static void lr_enter(void) {
+    __sync_fetch_and_add(&g_lr_inflight, 1);
+    lr_epoch_check();
+}
+static void lr_exit(int *unused) {
+    (void)unused;
+    __sync_fetch_and_sub(&g_lr_inflight, 1);
+}
+/* enter (increment + epoch check) via the initializer, release at ANY
+ * scope exit via the cleanup attribute -- balanced by construction */
+#define LR_GUARD() \
+    int lr_guard_v_ __attribute__((cleanup(lr_exit))) = (lr_enter(), 1)
+
 void av1_lf_scratch_free_all(void) {
+    /* drain the in-flight users first (bounded: each rect is sub-ms).
+     * The drain is itself bounded: a leaked in-flight count (a thread
+     * that died inside a rect, a cleanup that never ran) must NEVER
+     * wedge a destroy -- after the bound the free proceeds anyway
+     * (the epoch invalidation is what protects survivors, and the
+     * registry's freed entries are dead TLS pointers by definition).
+     * The diagnostic names the leak if it ever fires. */
+    long spins = 0;
+    while (__sync_add_and_fetch(&g_lr_inflight, 0) != 0) {
+        if (++spins > 400000000L) {   /* ~tens of seconds: a leak */
+            fprintf(stderr, "AV1WRN: LR in-flight count stuck at %d "
+                    "(leaked guard?); freeing anyway\n",
+                    __sync_add_and_fetch(&g_lr_inflight, 0));
+            break;
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
     while (__sync_lock_test_and_set(&g_lr_reg_lock, 1)) { /* spin */ }
     for (int i = 0; i < g_lr_reg_n; i++) free(g_lr_reg[i]);
     g_lr_reg_n = 0;
@@ -4897,7 +4949,7 @@ static inline int lr_source(const lr_src_t *S, int x, int y) {
 static void lr_wiener_rect(const lr_src_t *S, int x, int y, int w, int h,
                            const int8_t wtaps[2][3], uint8_t *dst,
                            int dstride) {
-    lr_epoch_check();   /* TLS scratch may have been freed at teardown */
+    LR_GUARD();
     int vfilter[7], hfilter[7];
     for (int pass = 0; pass < 2; pass++) {
         int *f = pass ? hfilter : vfilter;
@@ -4970,7 +5022,7 @@ __attribute__((target("avx2")))
 static void lr_wiener_rect_avx2(const lr_src_t *S, int x, int y, int w, int h,
                                 const int8_t wtaps[2][3], uint8_t *dst,
                                 int dstride) {
-    lr_epoch_check();   /* TLS scratch may have been freed at teardown */
+    LR_GUARD();
     int vfilter[7], hfilter[7];
     for (int pass = 0; pass < 2; pass++) {
         int *f = pass ? hfilter : vfilter;
@@ -5336,6 +5388,49 @@ static void lr_ab_rows_avx2(int h, int w, int r, int pass, int s, int n,
 }
 #endif
 
+/* /staged-window P/Q row build (v1.0.5 seek-speed round): the scalar
+ * sliding recurrence P[j+1] = P[j] + cin - cout is serial in j; the
+ * staged form computes each output directly -- P[p] = the (2r+1)-wide
+ * window sum at row[p] -- so 8 outputs at once gather their windows
+ * with unaligned loads and integer adds. Integer addition is
+ * associative/commutative, so the sums are bit-identical to the
+ * recurrence's running totals regardless of accumulation order.
+ * row is staged so output p maps to scalar j = p-1 (the caller passes
+ * &rrow[x-1-r]); outs == w+2. BRAN_NO_AVX2SGR keeps the scalar loop
+ * below as the twin (the gate is shared with the A/B and F rows). */
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2")))
+static void lr_pq_row_avx2(const uint8_t *row, int outs, int r,
+                           int32_t *P, int32_t *Q) {
+    int p = 0;
+    for (; p + 8 <= outs; p += 8) {
+        /* the first window load is at &row[p] (P[p] reads
+         * row[p .. p+2r]); each d shifts one sample right */
+        __m256i accP = _mm256_setzero_si256();
+        __m256i accQ = _mm256_setzero_si256();
+        for (int d = 0; d <= 2 * r; d++) {
+            __m256i v = _mm256_cvtepu8_epi32(
+                _mm_loadl_epi64((const __m128i *)&row[p + d]));
+            accP = _mm256_add_epi32(accP, v);
+            accQ = _mm256_add_epi32(accQ, _mm256_mullo_epi32(v, v));
+        }
+        _mm256_storeu_si256((__m256i *)&P[p], accP);
+        _mm256_storeu_si256((__m256i *)&Q[p], accQ);
+    }
+    /* scalar tail (outs % 8): the same staged window, no recurrence */
+    for (; p < outs; p++) {
+        int ps = 0, qs = 0;
+        for (int d = 0; d <= 2 * r; d++) {
+            int c = row[p + d];
+            ps += c;
+            qs += c * c;
+        }
+        P[p] = ps;
+        Q[p] = qs;
+    }
+}
+#endif
+
 /* Box filter for one rectangle and one pass (spec 7.17.3).
  * Writes F (w*h) = Round2(a*src + b, SGR_BITS + shift - RST_BITS).
  * BitDepth 8: the Round2(a, 0)/Round2(b, 0) steps are identities. */
@@ -5384,20 +5479,30 @@ static void lr_box_rect(const lr_src_t *S, int x, int y, int w, int h,
         const uint8_t *rrow = rowbase + (size_t)ry * S->stride;
         int xLo = x - 1 - r, xHi = x + w + r;
         if (xLo >= 0 && xHi <= S->planeW - 1) {
-            for (int dx = -r; dx <= r; dx++) {
-                int c = rrow[x - 1 + dx];
-                ps += c;
-                qs += c * c;
-            }
-            P[0] = ps;   /* j = -1 */
-            Q[0] = qs;
-            for (int j = 0; j <= w; j++) {
-                int cin = rrow[x + j + r];
-                int cout = rrow[x + j - 1 - r];
-                ps += cin - cout;
-                qs += cin * cin - cout * cout;
-                P[j + 1] = ps;
-                Q[j + 1] = qs;
+            /* /the staged-window AVX2 build (bit-identical sums, no
+             * serial recurrence); the scalar loop stays as the
+             * BRAN_NO_AVX2SGR twin and for narrow rects. */
+#if defined(__x86_64__) || defined(__i386__)
+            if (lr_sgr_avx2_ok() && w + 2 >= 8) {
+                lr_pq_row_avx2(&rrow[x - 1 - r], w + 2, r, P, Q);
+            } else
+#endif
+            {
+                for (int dx = -r; dx <= r; dx++) {
+                    int c = rrow[x - 1 + dx];
+                    ps += c;
+                    qs += c * c;
+                }
+                P[0] = ps;   /* j = -1 */
+                Q[0] = qs;
+                for (int j = 0; j <= w; j++) {
+                    int cin = rrow[x + j + r];
+                    int cout = rrow[x + j - 1 - r];
+                    ps += cin - cout;
+                    qs += cin * cin - cout * cout;
+                    P[j + 1] = ps;
+                    Q[j + 1] = qs;
+                }
             }
         } else {
             for (int dx = -r; dx <= r; dx++) {
@@ -5577,7 +5682,7 @@ static void lr_sgr_proj_avx2(const lr_src_t *S, int x, int y, int w, int h,
 static void lr_sgr_rect(const lr_src_t *S, int x, int y, int w, int h,
                         int set, const int16_t xqd[2], uint8_t *dst,
                         int dstride) {
-    lr_epoch_check();   /* TLS scratch may have been freed at teardown */
+    LR_GUARD();
     const int r0 = lr_sgr_params[set][0], e0 = lr_sgr_params[set][1];
     const int r1 = lr_sgr_params[set][2], e1 = lr_sgr_params[set][3];
     if (lr_grow_i32(&lr_flt[0], &lr_flt_cap[0], (size_t)w * h) ||
@@ -9436,24 +9541,65 @@ static void lflog(int kind, int band, int dep) {
     }
 }
 
+/* LFHASH probe (LFHASH=1, diagnostic only): after each pipelined
+ * band completes, hash that band's luma rows of the frame so a
+ * failing run's first-divergent (stage, band) can be named against
+ * a passing run. Runs on the claiming worker thread right after the
+ * band's release-store -- the hash reflects the band's committed
+ * pixels. */
+static int lfhash_on = -1;
+static long g_lfhash_seq;
+static void lfhash_band(av1dec_t *d, int kind, int band, int r0, int r1) {
+    if (lfhash_on < 0) lfhash_on = getenv("LFHASH") ? 1 : 0;
+    if (!lfhash_on) return;
+    if (r1 > d->mi.mi_rows) r1 = d->mi.mi_rows;
+    if (r0 >= r1) return;
+    int y0 = r0 * AV1_MI_SIZE, y1 = r1 * AV1_MI_SIZE;
+    if (y1 > d->fr.frame_height) y1 = d->fr.frame_height;
+    unsigned long long h = 1469598103934665603ULL;
+    for (int y = y0; y < y1; y++)
+        for (const uint8_t *p = d->cur[0] + (size_t)y * d->y_stride,
+             *e = p + d->fr.frame_width; p < e; p++) {
+            h ^= *p; h *= 1099511628211ULL;
+        }
+    long seq = __sync_fetch_and_add(&g_lfhash_seq, 1);
+    fprintf(stderr, "LFHASH %ld kind=%d band=%d f=%d.%d r=[%d,%d) "
+            "h=%016llx\n", seq, kind, band, d->frame_counter, d->obu_seq,
+            r0, r1, h);
+}
+
 /* hook installed for rt_help (av1_tile.c); armed only while a group
  * with the task split is in flight */
 static void av1_lfpipe_help_impl(av1dec_t *d, int nt);
 void (*av1_rt_lfhook)(av1dec_t *d, int nt) = NULL;
 
 static int lfpipe_env(void) {
-    /* SHIP STATE: ON by default. The LOVELYCAVITY
- * divergence is root-caused and fixed ( the task-split
-     * replay's BlockDecoded skip-fill -- inline skip TUs DO set their
-     * BD bits; the replay left them clear, so later same-block TUs
-     * read wrong haveAboveRight/haveBelowLeft gates). The pipeline
-     * is bit-exact on the full gate battery with the fix (7/7 files,
-     * still only engages when the task split armed the board. */
+    /* v1.0.5 ROUND 5 -- SHIP STATE: OFF by default. The pipeline was
+     * ON since v1.0.4 (bit-exact on the gate battery after the
+     * LOVELYCAVITY BlockDecoded fix), but a RESIDUAL band race
+     * remained in the foundry lane: under a 2.4x-slowed instrumented
+     * build the seekbench verify windows corrupted nondeterministically
+     * (whole 6-frame windows, ~50-70% of runs; zero failures with the
+     * pipeline off, 3/3 clean; the pristine v1.0.4/r4 sources flake
+     * identically -- pre-existing, not a regression of this round).
+     * The first divergent stage is a PASS0 band whose filtered output
+     * differs with bit-identical recon input (the LFHASH/RTBHASH band
+     * probes): a pipelined band's filter input (the band's rows and
+     * the mi-grid-derived edge parameters of its full-width row walk)
+     * raced concurrent decode state. With the stage twins
+     * (LFPIPE_SER_CDEF / LFPIPE_NOSTAGE_DB) still flaking, the race
+     * is in the shared band-claim machinery itself, so the class is
+     * closed the only proven way: the pipeline stays off until each
+     * claim gate is re-proven race-free. Cost on the seek benchmark:
+     * ZERO (801.5 vs 808.1 ms/seek walk mean, 2-core -- the overlap
+     * needs cores this class of box does not spare); the classic
+     * frame-end LF stage is the battery-proven twin (BRAN_LFPIPE=0
+     * shape). BRAN_LFPIPE=1 re-enables the pipeline for A/B. */
     static int cached = -1;
     if (cached < 0) {
-        cached = 1;
+        cached = 0;
         const char *e = getenv("BRAN_LFPIPE");
-        if (e && *e && !strcmp(e, "0")) cached = 0;
+        if (e && *e && !strcmp(e, "1")) cached = 1;
     }
     return cached;
 }
@@ -9473,6 +9619,8 @@ static void lfpipe_pass0_band(av1dec_t *d, int r0, int r1) {
     for (int p = 1; p < d->planes && p < 3; p++)
         if (fr->loop_filter_level[1 + p] && !lfpipe_no_cp0)
             lf_chroma_pass0(d, p, r0, r1);
+    lfhash_band(d, 0, r0 / (d->seq.use_128x128_superblock ? 32 : 16),
+                r0, r1);
 }
 
 /* one pass1 band: horizontal edges over mi rows [r0, r1), full width,
@@ -9485,6 +9633,8 @@ static void lfpipe_pass1_band(av1dec_t *d, int r0, int r1) {
     for (int p = 1; p < d->planes && p < 3; p++)
         if (fr->loop_filter_level[1 + p] && !lfpipe_no_cp1)
             lf_chroma_pass1(d, p, 0, d->mi.mi_cols, r0, r1);
+    lfhash_band(d, 1, r0 / (d->seq.use_128x128_superblock ? 32 : 16),
+                r0, r1);
 }
 
 /* one cdef band: cdef_row over even r in [r0, r1) */
@@ -9492,6 +9642,8 @@ static void lfpipe_cdef_band(av1dec_t *d, int r0, int r1) {
     if (r1 > d->mi.mi_rows) r1 = d->mi.mi_rows;
     for (int r = r0; r < r1; r += 2)
         cdef_row(d, r);
+    lfhash_band(d, 2, r0 / (d->seq.use_128x128_superblock ? 32 : 16),
+                r0, r1);
 }
 
 /* rows [r0,r1) recon-done: every row either completed by an earlier
@@ -9710,8 +9862,20 @@ static void av1_lfpipe_help_impl(av1dec_t *d, int nt) {
                 int b = __atomic_load_n(&P->cdnext, __ATOMIC_ACQUIRE);
                 if (b < P->nBands) {
                     int need = b + 2 < P->nBands ? b + 2 : P->nBands;
+                    int r0g = b * P->sbMi, r1g = r0g + P->sbMi;
+                    if (r1g > d->mi.mi_rows) r1g = d->mi.mi_rows;
+                    /* NO-DEBLOCK GATE: with the deblock stages off
+                     * (all loop-filter levels zero), p1done is
+                     * completed trivially and carries no recon
+                     * ordering -- gate on the recon rows directly
+                     * (lag 2, the same b..b+2 dependency the p1done
+                     * chain implies when deblock runs), or CDEF
+                     * filters rows recon has not written (the
+                     * deterministic no-deblock corruption). */
                     if (__atomic_load_n(&P->p1done,
-                                        __ATOMIC_ACQUIRE) >= need) {
+                                        __ATOMIC_ACQUIRE) >= need &&
+                        (P->deblockOn ||
+                         lfpipe_rows_ready(d, r0g, r1g, nt, 2))) {
                         __sync_fetch_and_add(&P->inflight, 1); 
                         if (__sync_bool_compare_and_swap(&P->cdnext,
                                                          b, b + 1)) {
@@ -9733,8 +9897,12 @@ static void av1_lfpipe_help_impl(av1dec_t *d, int nt) {
                 if (__atomic_load_n(&P->cdst[b],
                                     __ATOMIC_RELAXED) != 0) continue;
                 int need = b + 2 < P->nBands ? b + 2 : P->nBands;
+                int r0g = b * P->sbMi, r1g = r0g + P->sbMi;
+                if (r1g > d->mi.mi_rows) r1g = d->mi.mi_rows;
                 if (__atomic_load_n(&P->p1done,
-                                    __ATOMIC_ACQUIRE) < need) continue;
+                                    __ATOMIC_ACQUIRE) < need ||
+                    (!P->deblockOn &&
+                     !lfpipe_rows_ready(d, r0g, r1g, nt, 2))) continue;
                 __sync_fetch_and_add(&P->inflight, 1);   
                 if (__sync_bool_compare_and_swap(&P->cdst[b], 0, 1)) {
                     lflog(2, b, __atomic_load_n(&P->p1done,
@@ -10257,6 +10425,11 @@ void av1_loop_filter_frame(av1dec_t *d) {
     av1_frame_t *fr = &d->fr;
     av1_seq_t *s = &d->seq;
     av1_mi_grid_t *g = &d->mi;
+#ifdef BRAN_TELEM
+    /* DEBLOCK / CDEF / LR wall split (us). Staged per-sample
+     * via d->bt_sample (foundry chain step / sync entry set it). */
+    int64_t bt_db0 = 0, bt_cd0 = 0, bt_lr0 = 0;
+#endif
 
     /* debug kill switches: BRAN_NO_FILTERS skips deblock+CDEF entirely;
      * BRAN_NO_DEBLOCK / BRAN_NO_CDEF disable one stage */
@@ -10270,6 +10443,9 @@ void av1_loop_filter_frame(av1dec_t *d) {
 
     /* Deblocking (7.14) */
     AV1_PROF_ENTER(AV1_PROF_DEBLOCK);
+#ifdef BRAN_TELEM
+    bt_db0 = av1_bt_now_us();
+#endif
     if (!no_deblock && !fr->coded_lossless && !fr->allow_intrabc) {
         lf_build_luts(d);
         /* when the LF pipeline ran bands during the tile stage,
@@ -10277,6 +10453,10 @@ void av1_loop_filter_frame(av1dec_t *d) {
          * drivers (re-running pass0 on filtered rows would corrupt) */
         if (d->lfpipe.armed && d->lfpipe.deblockOn) {
             lfpipe_finish_deblock(d);
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_DEBLOCK, av1_bt_now_us() - bt_db0,
+                       d->bt_sample);
+#endif
             AV1_PROF_LEAVE();
             goto lfpipe_cdef;
         }
@@ -10347,6 +10527,9 @@ void av1_loop_filter_frame(av1dec_t *d) {
             }
         }
     }
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_DEBLOCK, av1_bt_now_us() - bt_db0, d->bt_sample);
+#endif
     AV1_PROF_LEAVE();
 
     /* pipeline-armed frames jump here after lfpipe_finish_deblock;
@@ -10373,6 +10556,9 @@ lfpipe_cdef: ;
 
     /* CDEF (7.15) */
     AV1_PROF_ENTER(AV1_PROF_CDEF);
+#ifdef BRAN_TELEM
+    bt_cd0 = av1_bt_now_us();
+#endif
     int cdef_ran = 0;
     if (!no_cdef && s->enable_cdef && !fr->coded_lossless &&
         !fr->allow_intrabc) {
@@ -10484,7 +10670,13 @@ lfpipe_cdef: ;
      * + UpscaledCdefFrame (g_cdef, or d->cur when CDEF did not run, in
      * which case CdefFrame == CurrFrame per spec 7.15) and writes LrFrame
      * back into d->cur. */
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_CDEF, av1_bt_now_us() - bt_cd0, d->bt_sample);
+#endif
     AV1_PROF_LEAVE();   /* end CDEF stage */
+#ifdef BRAN_TELEM
+    bt_lr0 = av1_bt_now_us();
+#endif
     AV1_PROF_ENTER(AV1_PROF_LR);
     if (lrActive) {
         const uint8_t *cdefP[3], *currP[3];
@@ -10502,5 +10694,8 @@ lfpipe_cdef: ;
         currP[2] = d->cur[2];
         lr_filter_frame(d, cdefP, currP);
     }
+#ifdef BRAN_TELEM
+    av1_bt_add(BT_LR, av1_bt_now_us() - bt_lr0, d->bt_sample);
+#endif
     AV1_PROF_LEAVE();
 }

@@ -194,6 +194,8 @@ static void bp_vfs_retire_active(void) {
         g_vfs_active = NULL;
         m->next = g_vfs_dead;
         g_vfs_dead = m;
+        stat_emit("VFS RETIRE '%s' (session ended: mount queued for "
+                  "the StopPlayback reap)", m->container);
     }
 }
 
@@ -239,6 +241,10 @@ static bp_vfs_mount_t *bp_vfs_mount(const char *path, int *rc) {
     m->ents = (bp_vfs_ent_t *)calloc(m->bpf.count, sizeof *m->ents);
     if (!m->ents) { *rc = BRANPL_E_MEM; bp_vfs_mount_free(m); return NULL; }
     InitializeCriticalSection(&m->lock);
+    stat_emit("VFS MOUNT '%s' entries=%u img=%zuKB mode=%s seal=%s", path,
+              m->bpf.count, n / 1024,
+              m->bpf.mode == BRANPL_MODE_FILES ? "FILES" : "LOCATION",
+              m->bpf.sealed ? "v2" : "v1-legacy");
     return m;
 }
 
@@ -297,9 +303,12 @@ static uint8_t *bp_vfs_view_m(bp_vfs_mount_t *m, const char *path,
             return NULL;
         if (!ve->verified) {
             if (brpl_crc32(e->payload, e->payload_size) != e->crc32) {
+                stat_emit("branpl: entry %u CRC FAILED -- refused", idx);
                 return NULL;
             }
             ve->verified = 1;
+            stat_emit("VFS VIEW idx=%u raw size=%u crc=OK "
+                      "(span-in-mapping, zero-copy)", idx, e->orig_size);
         }
         if (out_size) *out_size = e->orig_size;
         return (uint8_t *)e->payload;
@@ -349,9 +358,16 @@ static uint8_t *bp_vfs_view_m(bp_vfs_mount_t *m, const char *path,
                         ve->section = sec;
                         ve->sec_view = sv;
                         ve->verified = 1;
+                        stat_emit("VFS VIEW idx=%u %s size=%u crc=OK "
+                                  "(pagefile section, decode-once)",
+                                  idx,
+                                  m->bpf.sealed ? "sealed" : "lz",
+                                  e->orig_size);
                     } else {
                         UnmapViewOfFile(sv);
                         CloseHandle(sec);
+                        stat_emit("branpl: entry %u LZ/CRC FAILED "
+                                  "(rc=%d) -- refused", idx, rc);
                     }
                 } else {
                     CloseHandle(sec);
@@ -453,6 +469,7 @@ static int bp_branpl_open(const char *path) {
                  "BranPlayer cannot open this playlist file "
                  "(.branpl error %d). The file may be corrupted or was "
                  "created by a newer BranPlayer.", rc);
+        stat_emit("OPENREFUSAL rc=%d", rc);
         bp_error_dialog2(g_app.hwnd_main, msg, 0, 0);
         return 1;
     }
@@ -470,6 +487,7 @@ static int bp_branpl_open(const char *path) {
         for (uint32_t i = 0; i < m->bpf.count; i++) {
             char vp[1200];
             if (!bp_vfs_vpath(vp, sizeof vp, m, i)) {
+                stat_emit("branpl: entry %u path too long -- skipped", i);
                 nskipped++;
                 continue;
             }
@@ -488,6 +506,7 @@ static int bp_branpl_open(const char *path) {
                          "(error %d). The file may be corrupted.",
                          BRANPL_E_CRC);
                 bp_error_dialog2(g_app.hwnd_main, msg, 0, 0);
+                stat_emit("OPENREFUSAL first-entry CRC/LZ");
                 for (int i = 0; i < npaths; i++) free(paths[i]);
                 free(paths);
                 bp_vfs_mount_free(m);
@@ -503,6 +522,7 @@ static int bp_branpl_open(const char *path) {
                         ? e->name_len : sizeof pbuf - 1;
             memcpy(pbuf, e->name, nl); pbuf[nl] = 0;
             if (!bp_file_exists(pbuf)) {
+                stat_emit("branpl: location entry missing, skipped");
                 nskipped++;
                 continue;
             }
@@ -525,6 +545,9 @@ static int bp_branpl_open(const char *path) {
     }
 
     /* ---- the normal session: first file opens, all files the playlist */
+    stat_emit("branpl: session: %d file(s), %d skipped (mode=%s)",
+              npaths, nskipped,
+              m->bpf.mode == BRANPL_MODE_FILES ? "FILES" : "LOCATION");
     {
         /* build the playlist MANUALLY: the session is exactly the
          * Files mode: the virtual paths resolve through the live
@@ -1095,6 +1118,7 @@ static HWND bpw_notify_create(int kind) {
     ShowWindow(h, SW_SHOW);
     SetFocus(h);
     InvalidateRect(g_bpw_hwnd, NULL, FALSE);
+    stat_emit("notify-overlay up (kind=%d 0x%p)", kind, (void *)h);
     {
         RECT cr, wr3;
         GetClientRect(h, &cr);
@@ -1106,6 +1130,12 @@ static HWND bpw_notify_create(int kind) {
         int inside_h = (wr3.top >= wz.top && wr3.bottom <= wz.bottom);
         int x_c = (wr3.left + wr3.right) / 2
                   - (wz.left + wz.right) / 2;
+        stat_emit("geom: overlay win=(%d,%d)-(%d,%d) client %dx%d"
+                  "wizard win=(%d,%d)-(%d,%d) inside_y=%d x_center_off=%d",
+                  wr3.left, wr3.top, wr3.right, wr3.bottom,
+                  cr.right - cr.left, cr.bottom - cr.top,
+                  wz.left, wz.top, wz.right, wz.bottom,
+                  inside_h, x_c);
     }
     return h;
 }
@@ -1276,6 +1306,8 @@ static int bpw_caret_x(HDC dc, RECT ed) {
  * maps to the end. */
 /* the rig-visible caret trace ( lane 4): one line per move */
 static void bpw_caret_trace(const char *why) {
+    stat_emit("caret %s pos=%d len=%d", why, g_bpw_caret,
+              (int)wcslen(g_bpw_dest_edit));
 }
 
 static void bpw_caret_from_click(int x, RECT ed) {
@@ -2866,8 +2898,11 @@ static LRESULT CALLBACK bpw_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                      g_bpw.files[dst], ins);
                     memcpy(g_bpw.files[dst], tmp, sizeof tmp);
                     g_bpw_chip_sel = dst;
+                    stat_emit("bpw: reorder %d -> %d", src, dst);
                 }
             } else {
+                stat_emit("bpw: drop ignored src=%d dst=%d (out of "
+                          "range)", src, dst);
             }
             g_bpw_drag_chip = -1;
             g_bpw_drag_gap = -1;
@@ -3188,6 +3223,8 @@ static LRESULT CALLBACK bpw_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                g_bpw.files[g_bpw_chip_sel], sizeof tmp);
                         memcpy(g_bpw.files[g_bpw_chip_sel], tmp,
                                sizeof tmp);
+                        stat_emit("bpw: reorder %d -> %d",
+                                  g_bpw_chip_sel, g_bpw_chip_sel - 1);
                         g_bpw_chip_sel--;
                     } else {
                         g_bpw_chip_sel--;
@@ -3202,6 +3239,8 @@ static LRESULT CALLBACK bpw_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                g_bpw.files[g_bpw_chip_sel], sizeof tmp);
                         memcpy(g_bpw.files[g_bpw_chip_sel], tmp,
                                sizeof tmp);
+                        stat_emit("bpw: reorder %d -> %d",
+                                  g_bpw_chip_sel, g_bpw_chip_sel + 1);
                         g_bpw_chip_sel++;
                     } else {
                         g_bpw_chip_sel++;
@@ -3296,6 +3335,228 @@ static LRESULT CALLBACK bpw_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
  *                               shots, so the wizard needs its own.
  * every hook logs, the rig greps branplayer_debug.log.  Rig build only
  * by usage (the env vars are never set in the field). */
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+/* the wizard's OWN shot hook -- the modal pump blocks the outer
+ * autotest timer, so BRAN_AT_BPWKEYS' "t:s" op captures the whole
+ * screen (the wizard + every attached child window) as
+ * <autotest prefix>_NNN.bmp.  Same top-down 24bpp BMP the outer
+ * at_capture writes, screen-sized (BRAN_AT_SCREENSHOT semantics). */
+static void bpw_rig_shot(void) {
+    const char *prefix = getenv("BRAN_AUTOTEST");
+    if (!prefix || !*prefix) return;
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0 || h <= 0) return;
+    HDC wnd = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(wnd);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP bm = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits,
+                                  NULL, 0);
+    if (!bm) { DeleteDC(mem); ReleaseDC(NULL, wnd); return; }
+    HBITMAP obm = (HBITMAP)SelectObject(mem, bm);
+    BitBlt(mem, 0, 0, w, h, wnd, 0, 0, SRCCOPY);
+    char path[600];
+    static int s_n = 0;
+    snprintf(path, sizeof path, "%s_wiz_%03d.bmp", prefix, ++s_n);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        int rs = (w * 3 + 3) & ~3;
+        int data_sz = rs * h;
+        fputc('B', f); fputc('M', f);
+        fwrite(&(int){14 + 40 + data_sz}, 4, 1, f);
+        fwrite(&(int){0}, 4, 1, f);
+        fwrite(&(int){14 + 40}, 4, 1, f);
+        fwrite(&(int){40}, 4, 1, f);
+        fwrite(&w, 4, 1, f);
+        fwrite(&h, 4, 1, f);
+        fwrite(&(short){1}, 2, 1, f);
+        fwrite(&(short){24}, 2, 1, f);
+        fwrite(&(int){0}, 4, 1, f);
+        fwrite(&data_sz, 4, 1, f);
+        fwrite(&(int){2835}, 4, 1, f);
+        fwrite(&(int){2835}, 4, 1, f);
+        fwrite(&(int){0}, 4, 1, f);
+        fwrite(&(int){0}, 4, 1, f);
+        const uint8_t *px = (const uint8_t *)bits;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                const uint8_t *p = px + (size_t)y * w * 4
+                                 + (size_t)x * 4;
+                fputc(p[0], f);
+                fputc(p[1], f);
+                fputc(p[2], f);
+            }
+            for (int x = w * 3; x < rs; x++) fputc(0, f);
+        }
+        fclose(f);
+    }
+    SelectObject(mem, obm);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    ReleaseDC(NULL, wnd);
+}
+
+static DWORD WINAPI bpw_rig_keys_thread(void *p) {
+    (void)p;
+    /* parse + fire the list, one key per delay */
+    static const char *ks;
+    ks = getenv("BRAN_AT_BPWKEYS");
+    if (!ks || !*ks || !g_bpw_hwnd) {
+        /* a mouse-only script still needs this thread */
+        ks = "";
+    }
+    /* the mouse script (dn/mm/up at client coords) -- merged
+     * into the same timeline so keys and mouse interleave in order */
+    static const char *ms;
+    ms = getenv("BRAN_AT_BPWMOUSE");
+    if (!ms) ms = "";
+    if (!*ks && !*ms) return 0;
+    if (!g_bpw_hwnd) return 0;
+    const char *q = ks;
+    const char *mq = ms;
+    DWORD start = GetTickCount();
+    for (;;) {
+        /* the next key entry (or none) */
+        DWORD kt = 0xFFFFFFFF; DWORD vk = 0;
+        if (*q) {
+            const char *scan = q;
+            DWORD t1 = 0;
+            while (*scan >= '0' && *scan <= '9')
+                t1 = t1 * 10 + (DWORD)(*scan++ - '0');
+            if (*scan == ':') kt = t1;
+            else { q = scan; }
+        }
+        /* the next mouse entry (or none) */
+        DWORD mt = 0xFFFFFFFF; char mop = 0; int mx = 0, my = 0;
+        if (*mq) {
+            const char *scan = mq;
+            DWORD t2 = 0;
+            while (*scan >= '0' && *scan <= '9')
+                t2 = t2 * 10 + (DWORD)(*scan++ - '0');
+            if (*scan == ':') {
+                scan++;
+                if ((scan[0] == 'd' && scan[1] == 'n')
+                    || (scan[0] == 'm' && scan[1] == 'm')
+                    || (scan[0] == 'u' && scan[1] == 'p')) {
+                    mop = scan[0] == 'd' ? 'd' : scan[0] == 'u' ? 'u' : 'M';
+                    if (scan[0] == 'm' && scan[1] == 'm') mop = 'm';
+                    scan += 2;
+                    while (*scan == ' ') scan++;
+                    int v1 = 0, v2 = 0, got1 = 0;
+                    while (*scan >= '0' && *scan <= '9')
+                        v1 = v1 * 10 + (*scan++ - '0'), got1 = 1;
+                    if (*scan == ',') scan++;
+                    while (*scan == ' ') scan++;
+                    while (*scan >= '0' && *scan <= '9')
+                        v2 = v2 * 10 + (*scan++ - '0');
+                    if (got1) { mt = t2; mx = v1; my = v2; }
+                    else mop = 0;
+                } else { mop = 0; }
+            }
+            if (!mop) mq = "";
+        }
+        if (kt == 0xFFFFFFFF && mt == 0xFFFFFFFF) break;
+        DWORD use_t = kt < mt ? kt : mt;
+        DWORD now = GetTickCount() - start;
+        if (use_t > now) Sleep(use_t - now);
+        if (!g_bpw_hwnd || !IsWindow(g_bpw_hwnd)) break;
+        if (mt <= kt && mop) {
+            /* fire the mouse entry, advance mq past the ';' */
+            UINT msg = mop == 'd' ? WM_LBUTTONDOWN
+                     : mop == 'u' ? WM_LBUTTONUP : WM_MOUSEMOVE;
+            stat_emit("S334rig: wizard mouse %c %d,%d", mop, mx, my);
+            PostMessageW(g_bpw_hwnd, msg, 0, MAKELPARAM(mx, my));
+            while (*mq && *mq != ';') mq++;
+            if (*mq == ';') mq++;
+        } else {
+            /* fire the key entry (the original parser); "t:s" is the
+ * SHOT op -- capture the whole screen (the wizard +
+             * any attached child) instead of posting a key */
+            DWORD t = 0;
+            while (*q >= '0' && *q <= '9')
+                t = t * 10 + (DWORD)(*q++ - '0');
+            if (*q != ':') break;
+            q++;
+            if (*q == 's' && (q[1] == ',' || !q[1])) {
+                q++;
+                if (*q == ',') q++;
+                stat_emit("S336rig: wizard shot");
+                bpw_rig_shot();
+                continue;
+            }
+            vk = 0;
+            for (;;) {
+                if (*q >= '0' && *q <= '9')
+                    vk = vk * 16 + (DWORD)(*q++ - '0');
+                else if (*q >= 'a' && *q <= 'f')
+                    vk = vk * 16 + (DWORD)(*q++ - 'a' + 10);
+                else if (*q >= 'A' && *q <= 'F')
+                    vk = vk * 16 + (DWORD)(*q++ - 'A' + 10);
+                else break;
+            }
+            while (*q == ' ') q++;
+            if (*q == ',') q++;
+            stat_emit("S332rig: wizard key vk=%lu", (unsigned long)vk);
+            HWND dst = g_bpw_hwnd;
+            if (g_bpw_confirm_hwnd && IsWindow(g_bpw_confirm_hwnd))
+                dst = g_bpw_confirm_hwnd;
+            else if (g_bpw_notice_hwnd && IsWindow(g_bpw_notice_hwnd))
+                dst = g_bpw_notice_hwnd;   /* the notice window
+                                            * takes the keys too */
+            PostMessageW(dst, WM_KEYDOWN, (WPARAM)vk, 0);
+            PostMessageW(dst, WM_KEYUP, (WPARAM)vk, 0);
+        }
+    }
+    return 0;
+}
+static void bpw_rig_inject(HWND dlg) {
+    const char *fs = getenv("BRAN_AT_BPWFILES");
+    if (fs && *fs) {
+        char buf[8192];
+        snprintf(buf, sizeof buf, "%s", fs);
+        char *q = buf;
+        int added = 0, bad = 0;
+        while (*q) {
+            char *semi = strchr(q, ';');
+            if (semi) *semi = 0;
+            bp_unquote(q);
+            if (q[0]) {
+                if (bpw_add_file(q)) added++;
+                else bad++;
+            }
+            if (!semi) break;
+            q = semi + 1;
+        }
+        stat_emit("S332rig: injected %d file(s), %d rejected", added, bad);
+    }
+    const char *ds = getenv("BRAN_AT_BPWDEST");
+    if (ds && *ds) {
+        char norm[1400];
+        bpw_dest_normalize(ds, norm, sizeof norm);
+        u8_to_w16(norm, g_bpw_dest_edit, 1024);
+        g_bpw_view_start = 0;      /* head first */
+        g_bpw_edited = 1;
+        stat_emit("S332rig: dest set '%s'", norm);
+    }
+    const char *ks = getenv("BRAN_AT_BPWKEYS");
+    const char *ms2 = getenv("BRAN_AT_BPWMOUSE");
+    if ((ks && *ks) || (ms2 && *ms2)) {
+        HANDLE t = CreateThread(NULL, 0, bpw_rig_keys_thread, NULL, 0,
+                                NULL);
+        if (t) CloseHandle(t);
+        stat_emit("S332rig: key pump armed (keys=%d mouse=%d)",
+                  ks && *ks ? 1 : 0, ms2 && *ms2 ? 1 : 0);
+    }
+}
+#endif /* Z_DEBUG || BRAN_RIG */
 
 /* ---- the page transitions + the entry point ------------------------------ */
 
@@ -3501,6 +3762,9 @@ static void bp_branpl_wizard(HWND main) {
     }
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    bpw_rig_inject(dlg);       /* rig: prefill + the key pump */
+#endif
 
     /* the dark caption (the sequence, verbatim) */
     {
@@ -3548,6 +3812,7 @@ static void bp_branpl_wizard(HWND main) {
     if (g_bpw_notice_hwnd && IsWindow(g_bpw_notice_hwnd))
         DestroyWindow(g_bpw_notice_hwnd);
     g_bpw_notice_hwnd = NULL;
+    stat_emit("wizard down (overlays closed)");
     /* teardown */
     if (g_bpw.thread) {
         g_bpw.cancel_req = 1;

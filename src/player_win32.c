@@ -3,7 +3,7 @@
 #define COBJMACROS
 /* The one version string every log banner prints -- never hand-write
  * a copy anywhere else. */
-#define BRAN_PLAYER_VERSION "v1.0.4"
+#define BRAN_PLAYER_VERSION "v1.0.5"
 /* the UI animation tick. A WM_TIMER period rounds UP to the
  * next system clock interrupt (15.6 ms unless a process raised the
  * resolution), so the old 16 ms fired every 31 ms on a quiet box; 15 ms
@@ -73,6 +73,99 @@ static const unsigned char bran_player_bloat2[131072];
 #include <stdarg.h>
 #include <math.h>
 
+#ifdef Z_DEBUG
+/* ---- BIG-ALLOC call-site tracker -----------------------
+ * Interposes malloc/calloc/realloc/free for the WHOLE exe (the linker
+ * resolves these strong definitions before the CRT's lib members, so
+ * every decoder/player allocation flows through). Tracks live blocks
+ * >= 1MB with their allocation return address; the [MEMCENSUS]
+ * telem aggregates live bytes by call site so RAM sinks are
+ * identifiable by code, not guessed. Z_DEBUG builds only. */
+#include <malloc.h>
+#define BAT_MAX 2048
+typedef struct { void *p; size_t sz; void *ra; } bat_ent_t;
+static bat_ent_t g_bat[BAT_MAX];
+static int g_bat_n;
+static volatile int g_bat_lock;
+static void bat_add(void *p, size_t sz, void *ra) {
+    if (!p || sz < (1u << 20)) return;
+    while (__sync_lock_test_and_set(&g_bat_lock, 1)) { }
+    if (g_bat_n < BAT_MAX) {
+        g_bat[g_bat_n].p = p; g_bat[g_bat_n].sz = sz; g_bat[g_bat_n].ra = ra;
+        g_bat_n++;
+    }
+    __sync_lock_release(&g_bat_lock);
+}
+static void bat_del(void *p) {
+    if (!p) return;
+    while (__sync_lock_test_and_set(&g_bat_lock, 1)) { }
+    for (int i = 0; i < g_bat_n; i++) {
+        if (g_bat[i].p == p) {
+            g_bat[i] = g_bat[--g_bat_n];
+            break;
+        }
+    }
+    __sync_lock_release(&g_bat_lock);
+}
+/* linked with -Wl,--wrap=malloc/calloc/realloc/free: every call from
+ * our objects routes here; ucrtbase.dll-internal allocs (strdup etc.)
+ * stay on the unwrapped DLL heap and are freed by __real_free --
+ * consistent both directions. */
+void *__wrap_malloc(size_t sz) {
+    extern void *__real_malloc(size_t);
+    void *p = __real_malloc(sz);
+    bat_add(p, sz, __builtin_return_address(0));
+    return p;
+}
+void *__wrap_calloc(size_t n, size_t sz) {
+    extern void *__real_calloc(size_t, size_t);
+    void *p = __real_calloc(n, sz);
+    bat_add(p, n * sz, __builtin_return_address(0));
+    return p;
+}
+void *__wrap_realloc(void *old, size_t sz) {
+    extern void *__real_realloc(void *, size_t);
+    void *p = __real_realloc(old, sz);
+    bat_del(old);
+    bat_add(p, sz, __builtin_return_address(0));
+    return p;
+}
+void __wrap_free(void *p) {
+    extern void __real_free(void *);
+    bat_del(p);
+    __real_free(p);
+}
+/* report: top call sites by live bytes (called from the [MEM] census) */
+static void bat_report(void);
+static void stat_emit(const char *fmt, ...);
+static void bat_report(void) {
+    typedef struct { void *ra; size_t bytes; long n; } agg_t;
+    agg_t agg[32];
+    int nagg = 0;
+    while (__sync_lock_test_and_set(&g_bat_lock, 1)) { }
+    for (int i = 0; i < g_bat_n; i++) {
+        int f = -1;
+        for (int k = 0; k < nagg; k++)
+            if (agg[k].ra == g_bat[i].ra) { f = k; break; }
+        if (f < 0 && nagg < 32) {
+            f = nagg++;
+            agg[f].ra = g_bat[i].ra; agg[f].bytes = 0; agg[f].n = 0;
+        }
+        if (f >= 0) { agg[f].bytes += g_bat[i].sz; agg[f].n++; }
+    }
+    __sync_lock_release(&g_bat_lock);
+    /* insertion sort by bytes desc */
+    for (int i = 1; i < nagg; i++) {
+        agg_t t = agg[i];
+        int j = i - 1;
+        while (j >= 0 && agg[j].bytes < t.bytes) { agg[j+1] = agg[j]; j--; }
+        agg[j+1] = t;
+    }
+    for (int i = 0; i < nagg && i < 12; i++)
+        stat_emit("[MEMSITE] ra=%p live=%.1fMB n=%ld",
+                  agg[i].ra, agg[i].bytes / 1048576.0, agg[i].n);
+}
+#endif /* Z_DEBUG */
 #include <time.h>
 #include <io.h>
 #include "mp3dec.h"
@@ -813,6 +906,350 @@ static void bp_deliberate_crash(const char *why) {
     (void)sink;   /* unreachable; silences -Wunused-result */
 }
 
+#ifdef Z_DEBUG
+#define ZLOG(...) zlog_write(__FILE__, __LINE__, __func__, __VA_ARGS__)
+#define ZLOG_IF(cond, ...) do { if(cond) zlog_write(__FILE__, __LINE__, __func__, __VA_ARGS__); } while(0)
+#else
+#define ZLOG(...) do {} while(0)
+#define ZLOG_IF(cond, ...) do {} while(0)
+#endif
+
+#ifdef Z_DEBUG
+static FILE *g_logfile = NULL;
+static CRITICAL_SECTION g_log_lock;
+static int g_log_init = 0;
+/* raw OS handle of the log file for the crash path. The SEH
+ * filter must never touch the CRT heap: a fault raised INSIDE heap
+ * code (RtlAllocateHeap/RtlFreeHeap) runs on a thread that already
+ * HOLDS the heap lock -- any fprintf/malloc in the filter is an
+ * instant self-deadlock, which is exactly how the v1-era "UI freezes
+ * in the last ~2s" bug presented (crash handler deadlocked, every
+ * other thread blocked on their next malloc, window frozen with the
+ * last painted frame). WriteFile on this handle is allocation-free
+ * and lock-free. */
+static HANDLE g_crash_hfile = INVALID_HANDLE_VALUE;
+
+static void zlog_init(void) {
+    if (g_log_init) return;
+    g_log_init = 1;
+    InitializeCriticalSection(&g_log_lock);
+    /* Open log file next to the exe (Unicode-aware: exe path may contain
+     * non-ASCII directory names) */
+    char path[1024] = {0};
+    wchar_t wpath[1024] = {0};
+    GetModuleFileNameW(NULL, wpath, 1024);
+    w16_to_u8(wpath, path, sizeof(path));
+    /* Strip exe name */
+    char *p = strrchr(path, '\\');
+    if (p) *(p+1) = 0; else path[0] = 0;
+    strcat_s(path, sizeof(path), "branplayer_debug.log");
+    g_logfile = fopen_utf8(path, "wb");
+    if (g_logfile) {
+        fprintf(g_logfile, "=== BranPlayer Debug Log ===\n");
+        fprintf(g_logfile, "Built: %s %s\n", __DATE__, __TIME__);
+        fprintf(g_logfile, "Log path: %s\n", path);
+        fflush(g_logfile);
+        /* dup the underlying OS handle for the crash path.
+         * INVALID_HANDLE_VALUE simply disables raw crash reporting
+         * (the filter then falls back to CONTINUE_SEARCH). */
+        g_crash_hfile = (HANDLE)_get_osfhandle(_fileno(g_logfile));
+    }
+}
+
+/* Forward declarations */
+static void zlog_stack_walk(EXCEPTION_POINTERS *ep);
+static DWORD vq_tid;      /* decl order -- defined later */
+static DWORD g_ui_tid;
+
+/* Forward decl so decoders can call it */
+void zlog_write(const char *file, int line, const char *func,
+                 const char *fmt, ...);
+
+void zlog_write(const char *file, int line, const char *func,
+                 const char *fmt, ...) {
+    if (!g_logfile) return;
+    char body[2048];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(body, sizeof(body), fmt, args);
+    va_end(args);
+
+    /* Strip directory from file */
+    const char *base = strrchr(file, '\\');
+    if (!base) base = strrchr(file, '/');
+    if (base) base++; else base = file;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+
+    static int log_line_count = 0;
+    EnterCriticalSection(&g_log_lock);
+    fprintf(g_logfile, "%02d:%02d:%02d.%03d [%s:%d %s] %s\n",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            base, line, func, body);
+    /* Only flush every 100 lines (or on crash) to avoid I/O bottleneck.
+     * fflush per line was causing 100+ second slowdowns. */
+    log_line_count++;
+#ifdef Z_DEBUG
+    /* diagnostic builds: flush per line so the log survives a hard kill */
+    fflush(g_logfile);
+#else
+    if (log_line_count % 100 == 0) fflush(g_logfile);
+#endif
+    LeaveCriticalSection(&g_log_lock);
+}
+
+/* crash-path raw writers. Zero CRT allocation (no printf, no
+ * FILE buffers), zero blocking locks: literal lines and label+hex64
+ * lines formatted into stack buffers and pushed to g_crash_hfile via
+ * WriteFile. strlen is fine (read-only). Used ONLY from the SEH
+ * filter -- see its header comment for why. */
+static void cw(const char *s) {
+    if (g_crash_hfile == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(g_crash_hfile, s, (DWORD)strlen(s), &wr, NULL);
+}
+static void cwh(const char *label, unsigned long long v) {
+    if (g_crash_hfile == INVALID_HANDLE_VALUE) return;
+    char buf[128];
+    int n = 0;
+    while (*label && n < 96) buf[n++] = *label++;
+    buf[n++] = '0'; buf[n++] = 'x';
+    char hx[24]; int m = 0;
+    if (!v) hx[m++] = '0';
+    while (v && m < 24) {
+        int d = (int)(v & 0xF);
+        hx[m++] = d < 10 ? '0' + d : 'A' + d - 10;
+        v >>= 4;
+    }
+    while (m) buf[n++] = hx[--m];
+    buf[n++] = '\r'; buf[n++] = '\n';
+    DWORD wr = 0;
+    WriteFile(g_crash_hfile, buf, (DWORD)n, &wr, NULL);
+}
+
+/* Windows Structured Exception Handler - logs crashes.
+ *
+ * REWRITE -- deadlock-proof crash reporting. The old filter used
+ * fprintf (CRT heap), dbghelp (SymInitialize/StackWalk64 allocate and
+ * take loader/dbghelp locks) and a MessageBox. When the fault fires
+ * inside heap code the thread already HOLDS the heap lock: the first
+ * fprintf self-deadlocks, every other thread blocks on its next
+ * malloc, and the window freezes mid-paint -- the exact "UI sort of
+ * freezes in the last 2 seconds" presentation (observed live under
+ * wine: threads 0128/0130 blocked on "main process heap section",
+ * holder 012c stuck in the old filter's dbghelp call).
+ *
+ * The new path is allocation-free and lock-free:
+ *  - cw()/cwh() write literal/hex lines straight to g_crash_hfile
+ *    (WriteFile; stack buffers; hand-rolled hex, no printf).
+ *  - g_log_lock is TryEnter'd only to flush the buffered log for
+ *    ordering; on contention (a dead thread holds it) we write raw
+ *    anyway -- a crash log beats a perfect log.
+ *  - dbghelp stack walk ONLY when the fault is inside OUR module
+ *    (player bugs we need stacks for); system-module faults (heap,
+ *    GDI, drivers -- the wine-side AV class) get the raw report, no
+ *    dbghelp, no symbol machinery, no deadlock.
+ *  - No MessageBox: a modal box on a possibly-heap-locked thread
+ *    extends the freeze instead of reporting it. */
+static LONG WINAPI zlog_seh_filter(EXCEPTION_POINTERS *ep) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_crash_hfile == INVALID_HANDLE_VALUE)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const char *ename = "UNKNOWN";
+    switch (ep->ExceptionRecord->ExceptionCode) {
+        case EXCEPTION_ACCESS_VIOLATION: ename = "ACCESS_VIOLATION"; break;
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: ename = "ARRAY_BOUNDS_EXCEEDED"; break;
+        case EXCEPTION_DATATYPE_MISALIGNMENT: ename = "DATATYPE_MISALIGNMENT"; break;
+        case EXCEPTION_FLT_DENORMAL_OPERAND: ename = "FLT_DENORMAL_OPERAND"; break;
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO: ename = "FLT_DIVIDE_BY_ZERO"; break;
+        case EXCEPTION_FLT_INEXACT_RESULT: ename = "FLT_INEXACT_RESULT"; break;
+        case EXCEPTION_FLT_INVALID_OPERATION: ename = "FLT_INVALID_OPERATION"; break;
+        case EXCEPTION_FLT_OVERFLOW: ename = "FLT_OVERFLOW"; break;
+        case EXCEPTION_FLT_STACK_CHECK: ename = "FLT_STACK_CHECK"; break;
+        case EXCEPTION_FLT_UNDERFLOW: ename = "FLT_UNDERFLOW"; break;
+        case EXCEPTION_ILLEGAL_INSTRUCTION: ename = "ILLEGAL_INSTRUCTION"; break;
+        case EXCEPTION_IN_PAGE_ERROR: ename = "IN_PAGE_ERROR"; break;
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: ename = "INT_DIVIDE_BY_ZERO"; break;
+        case EXCEPTION_INT_OVERFLOW: ename = "INT_OVERFLOW"; break;
+        case EXCEPTION_INVALID_DISPOSITION: ename = "INVALID_DISPOSITION"; break;
+        case EXCEPTION_NONCONTINUABLE_EXCEPTION: ename = "NONCONTINUABLE_EXCEPTION"; break;
+        case EXCEPTION_PRIV_INSTRUCTION: ename = "PRIV_INSTRUCTION"; break;
+        case EXCEPTION_SINGLE_STEP: ename = "SINGLE_STEP"; break;
+        case EXCEPTION_STACK_OVERFLOW: ename = "STACK_OVERFLOW"; break;
+    }
+    /* best-effort ordered flush of buffered ZLOGs (TryEnter: never
+     * wait on a lock a dead thread may hold) */
+    if (TryEnterCriticalSection(&g_log_lock)) {
+        if (g_logfile) fflush(g_logfile);
+        LeaveCriticalSection(&g_log_lock);
+    }
+    cw("\r\n!!! CRASH !!!\r\n");
+    /*     * block too (same triage-first rule as the release filter). */
+    if (g_crash_user_initiated)
+        cw("USER-INITIATED (Ctrl+Shift+X -- deliberate fault, "
+           "not a bug)\r\n");
+    cw("Exception: ");
+    cw(ename);
+    cwh("  code=0x", (unsigned long long)ep->ExceptionRecord->ExceptionCode);
+    cwh("Address: 0x", (unsigned long long)(uintptr_t)ep->ExceptionRecord->ExceptionAddress);
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        cw("Access type: ");
+        cw(ep->ExceptionRecord->ExceptionInformation[0] == 0 ? "READ" :
+           ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "WRITE" : "EXEC");
+        cwh(" at address 0x",
+            (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+    if (ep->ContextRecord) {
+        cwh("  RIP=0x", (unsigned long long)ep->ContextRecord->Rip);
+        cwh("  RSP=0x", (unsigned long long)ep->ContextRecord->Rsp);
+        cwh("  RBP=0x", (unsigned long long)ep->ContextRecord->Rbp);
+        cwh("  RAX=0x", (unsigned long long)ep->ContextRecord->Rax);
+        cwh("  RBX=0x", (unsigned long long)ep->ContextRecord->Rbx);
+        cwh("  RCX=0x", (unsigned long long)ep->ContextRecord->Rcx);
+        cwh("  RDX=0x", (unsigned long long)ep->ContextRecord->Rdx);
+        cwh("  RSI=0x", (unsigned long long)ep->ContextRecord->Rsi);
+        cwh("  RDI=0x", (unsigned long long)ep->ContextRecord->Rdi);
+        cwh("  R8 =0x", (unsigned long long)ep->ContextRecord->R8);
+        cwh("  R9 =0x", (unsigned long long)ep->ContextRecord->R9);
+        cwh("  R10=0x", (unsigned long long)ep->ContextRecord->R10);
+        cwh("  R11=0x", (unsigned long long)ep->ContextRecord->R11);
+        cwh("  R12=0x", (unsigned long long)ep->ContextRecord->R12);
+        cwh("  R13=0x", (unsigned long long)ep->ContextRecord->R13);
+        cwh("  R14=0x", (unsigned long long)ep->ContextRecord->R14);
+        cwh("  R15=0x", (unsigned long long)ep->ContextRecord->R15);
+    }
+    cw("!!! END CRASH !!!\r\n\r\n");
+    /* Is the fault in OUR module? Only then risk dbghelp (allocation
+     * + locks). System-module faults get the raw report above. */
+    int ours = 0;
+    HMODULE m = NULL;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)(uintptr_t)ep->ExceptionRecord->ExceptionAddress,
+                           &m) && m) {
+        HMODULE me = GetModuleHandleW(NULL);
+        ours = (m == me);
+    }
+    if (ours) {
+        cw("(fault in player module - attempting dbghelp stack walk)\r\n");
+        zlog_stack_walk(ep);
+    } else {
+        cw("(fault in a system/wine module - stack walk skipped: "
+           "dbghelp on a heap/GDI-locked thread deadlocks)\r\n\r\n");
+        /* forensics: RAW STACK SCAN -- print every stack slot that
+         * holds an address inside OUR module (return addresses), plus
+         * the faulting thread id. No dbghelp, no allocation: pure
+         * IsBadReadPtr-guarded reads + WriteFile via cw/cwh. */
+        {
+            DWORD tid = GetCurrentThreadId();
+            cwh("  [scan] tid=", (unsigned long long)tid);
+            cwh(" (ui_tid=", (unsigned long long)g_ui_tid);
+            cwh(" vq_tid=", (unsigned long long)vq_tid);
+            cw(")");
+            HMODULE me2 = GetModuleHandleW(NULL);
+            if (me2 && ep->ContextRecord) {
+                /* IMAGE section span of our exe (PE headers are mapped
+                 * read-only at base): SizeOfImage at base+0x3c path is
+                 * overkill; just scan the first 64MB of the module --
+                 * LLVM links one big image. */
+                uintptr_t lo = (uintptr_t)me2;
+                uintptr_t hi = lo + 0x4000000;
+                uintptr_t sp = ep->ContextRecord->Rsp;
+                for (int i = 0; i < 512; i++) {
+                    uintptr_t *slot = (uintptr_t *)(sp + (uintptr_t)i * 8);
+                    if (IsBadReadPtr(slot, 8)) break;
+                    uintptr_t v = *slot;
+                    if (v >= lo && v < hi) {
+                        cwh("  [ret] sp+0x", (unsigned long long)(i * 8));
+                        cwh(" = 0x", (unsigned long long)v);
+                        cwh(" (-exe 0x", (unsigned long long)(v - lo));
+                        cw(")");
+                    }
+                }
+                cwh("  [scan] exe base=0x", (unsigned long long)lo);
+                cw("\r\n");
+            }
+        }
+    }
+    /* the debug build gets the SAME crash window as
+     * the release build (the field order is about the app, not the
+     * build).  This filter's log is branplayer_debug.log; quote that
+     * path when it exists (zlog_init captured it).  The stack walk
+     * above already flushed via its own fprintf path. */
+    {
+        char path[1024] = {0};
+        wchar_t wpath[1024] = {0};
+        GetModuleFileNameW(NULL, wpath, 1024);
+        w16_to_u8(wpath, path, sizeof path);
+        char *p = strrchr(path, '\\');
+        if (p) *(p + 1) = 0; else path[0] = 0;
+        strcat_s(path, sizeof path, "branplayer_debug.log");
+        if (g_logfile) fflush(g_logfile);
+        char *m = g_bp_crash_msg;
+        if (g_logfile)
+            _snprintf(m, sizeof g_bp_crash_msg,
+                      "An unexpected error has occurred in the "
+                      "application and must be terminated. Crash log "
+                      "saved to:\r\n\"%s\"", path);
+        else
+            _snprintf(m, sizeof g_bp_crash_msg,
+                      "An unexpected error has occurred in the "
+                      "application and must be terminated. (The crash "
+                      "log could not be written.)");
+        m[sizeof g_bp_crash_msg - 1] = 0;
+    }
+    bp_crash_dialog_and_die();
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+/* Stack walk - dump call stack after a crash (best effort).
+ * only called for faults inside the player module (see the
+ * filter); kept exactly as before otherwise. */
+static void zlog_stack_walk(EXCEPTION_POINTERS *ep) {
+    if (!g_logfile || !ep || !ep->ContextRecord) return;
+    /* SymInitialize can fail silently - we just lose symbol names */
+    SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    CONTEXT ctx = *ep->ContextRecord;
+    STACKFRAME64 sf = {0};
+    sf.AddrPC.Offset = ctx.Rip;
+    sf.AddrPC.Mode = AddrModeFlat;
+    sf.AddrStack.Offset = ctx.Rsp;
+    sf.AddrStack.Mode = AddrModeFlat;
+    sf.AddrFrame.Offset = ctx.Rbp;
+    sf.AddrFrame.Mode = AddrModeFlat;
+    EnterCriticalSection(&g_log_lock);
+    fprintf(g_logfile, "Stack trace:\n");
+    for (int i = 0; i < 32; i++) {
+        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, GetCurrentProcess(),
+                          GetCurrentThread(), &sf, &ctx, NULL,
+                          SymFunctionTableAccess64, SymGetModuleBase64, NULL))
+            break;
+        DWORD64 addr = sf.AddrPC.Offset;
+        DWORD64 modbase = SymGetModuleBase64(GetCurrentProcess(), addr);
+        char modname[MAX_PATH] = "?";
+        if (modbase && GetModuleFileNameA((HMODULE)modbase, modname, MAX_PATH)) {
+            char *p = strrchr(modname, '\\');
+            if (p) memmove(modname, p+1, strlen(p+1)+1);
+        }
+        char symname[256] = "?";
+        DWORD64 disp = 0;
+        SYMBOL_INFO_PACKAGE sp = {0};
+        sp.si.SizeOfStruct = sizeof(SYMBOL_INFO);
+        sp.si.MaxNameLen = sizeof(sp.name);
+        if (SymFromAddr(GetCurrentProcess(), addr, &disp, &sp.si))
+            strcpy_s(symname, sizeof(symname), sp.si.Name);
+        fprintf(g_logfile, "  [%d] 0x%llX  %s!%s+0x%llX\n", i,
+                (unsigned long long)addr, modname, symname,
+                (unsigned long long)disp);
+    }
+    fprintf(g_logfile, "\n");
+    fflush(g_logfile);
+    LeaveCriticalSection(&g_log_lock);
+}
+
+#else /* !Z_DEBUG */
+static void zlog_init(void) {}
 
 /* ---- ALWAYS-ON release crash logger ------------------------------ */
 /* Ship builds compile out the whole Z_DEBUG log, so a hard crash on a
@@ -882,12 +1319,12 @@ static LONG WINAPI rel_seh_filter(EXCEPTION_POINTERS *ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     relc_open();
     if (g_relc_h == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
-    relc_str("=== BranPlayer " BRAN_PLAYER_VERSION " crash log (release build) ===\r\nBuilt: ");
+    relc_str("=== BranPlayer crash log (release build) ===\r\nBuilt: ");
     relc_str(__DATE__); relc_str(" "); relc_str(__TIME__); relc_str("\r\n");
     /*     * line, so a triager reads the self-inflicted verdict before the
      * register dump sends them hunting a bug that does not exist. */
     if (g_crash_user_initiated)
-        relc_str("USER-INITIATED (Ctrl+Shift+X - deliberate fault, "
+        relc_str("USER-INITIATED (Ctrl+Shift+X -- deliberate fault, "
                  "not a bug)\r\n");
     const char *ename = "OTHER";
     switch (ep->ExceptionRecord->ExceptionCode) {
@@ -1007,13 +1444,14 @@ static LONG WINAPI rel_seh_filter(EXCEPTION_POINTERS *ep) {
     bp_crash_dialog_and_die();
     return EXCEPTION_EXECUTE_HANDLER;
 }
+#endif
 
 /* ==========================================================================
  * ---- rig infrastructure: FakeWave + Autotest ----------------------
  * --------------------------------------------------------------------------
  * NEVER compiled into plain ship builds (Z_DEBUG-gated). 
  * also compiled when BRAN_RIG is defined -- the SHIP-TIMING test binary
- * (full optimization, no logging I/O, no malloc wraps, but scriptable +
+ * (full optimization, no ZLOG I/O, no malloc wraps, but scriptable +
  * scenarios at production thread timing.
  *
  * FAKEWAVE (BRAN_FAKEWAVE=1): a QPC-paced VIRTUAL waveOut device for
@@ -1030,6 +1468,31 @@ static LONG WINAPI rel_seh_filter(EXCEPTION_POINTERS *ep) {
  * The name remaps must sit ABOVE every player call site; the
  * implementation lives near MainWndProc with the autotest module.
  * ========================================================================== */
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+static int fw_active(void);
+static MMRESULT fw_waveOutOpen(LPHWAVEOUT ph, UINT dev,
+                               LPCWAVEFORMATEX pwfx, DWORD_PTR cb,
+                               DWORD_PTR inst, DWORD fdw);
+static MMRESULT fw_waveOutClose(HWAVEOUT h);
+static MMRESULT fw_waveOutPrepareHeader(HWAVEOUT h, LPWAVEHDR p, UINT s);
+static MMRESULT fw_waveOutUnprepareHeader(HWAVEOUT h, LPWAVEHDR p, UINT s);
+static MMRESULT fw_waveOutWrite(HWAVEOUT h, LPWAVEHDR p, UINT s);
+static MMRESULT fw_waveOutReset(HWAVEOUT h);
+static MMRESULT fw_waveOutPause(HWAVEOUT h);
+static MMRESULT fw_waveOutRestart(HWAVEOUT h);
+static MMRESULT fw_waveOutGetPosition(HWAVEOUT h, LPMMTIME pm, UINT s);
+static MMRESULT fw_waveOutSetVolume(HWAVEOUT h, DWORD v);
+#define waveOutOpen        fw_waveOutOpen
+#define waveOutClose       fw_waveOutClose
+#define waveOutPrepareHeader fw_waveOutPrepareHeader
+#define waveOutUnprepareHeader fw_waveOutUnprepareHeader
+#define waveOutWrite       fw_waveOutWrite
+#define waveOutReset       fw_waveOutReset
+#define waveOutPause       fw_waveOutPause
+#define waveOutRestart     fw_waveOutRestart
+#define waveOutGetPosition fw_waveOutGetPosition
+#define waveOutSetVolume   fw_waveOutSetVolume
+#endif /* Z_DEBUG || BRAN_RIG */
 
 
 #define WM_UPDATE_TIME   (WM_APP+1)
@@ -1138,11 +1601,17 @@ typedef struct {
     int64_t audio_ring_read;     /* absolute sample the reader last used */
     int mp3_streaming;           /* 1 = MP3 decode-on-demand from the file */
     z_mp3dec_t *mp3_strm;        /* streaming MP3 decoder state */
-    uint8_t *mp3_strm_data;      /* whole MP3 file bytes (owned by g_app;
- * or a borrowed branpl VFS view --
-                                  * mp3_strm_borrowed, the mount owns it) */
+    /* v1.0.5: the streaming source. Ring-mode (large) MP3s no longer
+     * slurp the whole file into a heap image -- mp3_src_t is either a
+     * borrowed branpl VFS view (the mount owns those bytes, unchanged)
+     * or a read-only file mapping driven through a small SLIDING
+     * WINDOW, so a 100 MB track costs ~2 MB of addressable file bytes
+     * instead of 100 MB of private heap. The fill, the seek re-anchor
+     * and the eager scan all read through this abstraction; ExportWav
+     * maps its own transient full view (it runs on the UI thread while
+     * the audio thread may slide the session window). */
+    struct mp3_src_s *mp3_src;   /* the streaming source (NULL = none) */
     size_t mp3_strm_size;
-    int mp3_strm_borrowed;       /* 1 = mount-owned, never freed */
     size_t mp3_strm_off;         /* MP3 frame cursor for decode-on-demand */
     int mp3_strm_eof;
     /* ---- Retained full-file audio ----
@@ -1702,6 +2171,8 @@ static void CreateTaskbarButtons(HWND hwnd) {
      * taskbar buttons shouldn't appear until media is playing". */
     int show = (g_app.type != MEDIA_NONE && g_app.is_playing) ? 1 : 0;
     DWORD vis = show ? THBF_ENABLED : THBF_HIDDEN;
+    ZLOG("thumbbar add-buttons vis=%s (type=%d playing=%d)",
+         show ? "SHOW" : "HIDDEN", (int)g_app.type, g_app.is_playing);
 
     THUMBBUTTON buttons[4];
     memset(buttons, 0, sizeof(buttons));
@@ -1745,6 +2216,9 @@ static void UpdateTaskbarButtons(HWND hwnd) {
      * buttons vanish. */
     int show = (g_app.type != MEDIA_NONE && g_app.is_playing) ? 1 : 0;
     DWORD vis = show ? THBF_ENABLED : THBF_HIDDEN;
+    ZLOG("thumbbar update vis=%s (type=%d playing=%d paused=%d)",
+         show ? "SHOW" : "HIDDEN", (int)g_app.type, g_app.is_playing,
+         g_app.is_paused);
 
     THUMBBUTTON buttons[4];
     memset(buttons, 0, sizeof(buttons));
@@ -1863,7 +2337,8 @@ static int MsgU8(HWND hwnd, const char *text, const char *caption, UINT type) {
 }
 
 static uint8_t *read_file(const char *path, size_t *out_size) {
-    FILE *f=fopen_utf8(path,"rb"); if(!f) { return NULL; }
+    ZLOG("read_file('%s')", path);
+    FILE *f=fopen_utf8(path,"rb"); if(!f) { ZLOG("  fopen failed"); return NULL; }
     /* 64-bit size walk. The old `long sz=ftell`
      * OVERFLOWED past 2 GB (MS `long` = 32 bits) -- the malloc+malloc
      * guard then read a wrapped/garbage byte count, which is the
@@ -1873,10 +2348,12 @@ static uint8_t *read_file(const char *path, size_t *out_size) {
     _fseeki64(f, 0, SEEK_END);
     long long sz = _ftelli64(f);
     _fseeki64(f, 0, SEEK_SET);
+    ZLOG("  file size = %lld bytes", sz);
     if (sz < 0) { fclose(f); return NULL; }
     uint8_t *buf=malloc((size_t)sz+1);
-    if(!buf){; fclose(f);return NULL;}
+    if(!buf){ZLOG("  malloc failed"); fclose(f);return NULL;}
     size_t rd=fread(buf,1,(size_t)sz,f); buf[rd]=0; fclose(f); *out_size=rd;
+    ZLOG("  read %zu bytes", rd);
     return buf;
 }
 /* capped head read for the OpenMediaFile sniff -- the type
@@ -1886,6 +2363,7 @@ static uint8_t *read_file(const char *path, size_t *out_size) {
  * files from a pointless full-file heap slurp at load time. */
 static uint8_t *read_file_head(const char *path, size_t *out_size,
                                size_t cap) {
+    ZLOG("read_file_head('%s', cap=%zu)", path, cap);
     /*     * out of the entry view (bounded by cap, malloc'd: the callers
      * free it exactly like a real head read; the mount owns the view
      * and nothing here outlives it). */
@@ -1893,22 +2371,24 @@ static uint8_t *read_file_head(const char *path, size_t *out_size,
         size_t vsz = 0;
         int borrowed = 0;
         uint8_t *v = bp_vfs_view(path, &vsz, &borrowed);
-        if (!v) { return NULL; }
+        if (!v) { ZLOG("  VFS view refused"); return NULL; }
         size_t take = vsz < cap ? vsz : cap;
         uint8_t *buf = (uint8_t *)malloc(take + 1);
         if (!buf) return NULL;
         if (take) memcpy(buf, v, take);
         buf[take] = 0;
         *out_size = take;
+        ZLOG("  VFS head read %zu bytes (view %zu)", take, vsz);
         return buf;
     }
-    FILE *f=fopen_utf8(path,"rb"); if(!f) { return NULL; }
+    FILE *f=fopen_utf8(path,"rb"); if(!f) { ZLOG("  fopen failed"); return NULL; }
     uint8_t *buf = malloc(cap + 1);
-    if(!buf){; fclose(f); return NULL;}
+    if(!buf){ZLOG("  malloc failed"); fclose(f); return NULL;}
     size_t rd = fread(buf, 1, cap, f);
     buf[rd] = 0;
     fclose(f);
     *out_size = rd;
+    ZLOG("  head read %zu bytes", rd);
     return buf;
 }
 static void fmt_time(double s, char *buf, int sz) {
@@ -1925,20 +2405,21 @@ static uint8_t *map_file_ro(const char *path, size_t *out_size) {
     u8_to_w16(path, wpath, 1024);
     HANDLE hf = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) { return NULL; }
+    if (hf == INVALID_HANDLE_VALUE) { ZLOG("map_file: CreateFile failed"); return NULL; }
     LARGE_INTEGER li; li.QuadPart = 0;
     GetFileSizeEx(hf, &li);
     if (li.QuadPart <= 0) { CloseHandle(hf); return NULL; }
     HANDLE hm = CreateFileMappingW(hf, NULL, PAGE_READONLY, li.HighPart,
                                    li.LowPart, NULL);
-    if (!hm) { CloseHandle(hf); return NULL; }
+    if (!hm) { ZLOG("map_file: CreateFileMapping failed (%lu)", GetLastError()); CloseHandle(hf); return NULL; }
     uint8_t *view = (uint8_t *)MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
-    if (!view) { CloseHandle(hm); CloseHandle(hf); return NULL; }
+    if (!view) { ZLOG("map_file: MapViewOfFile failed (%lu)", GetLastError()); CloseHandle(hm); CloseHandle(hf); return NULL; }
     g_app.mp4_hfile = hf;
     g_app.mp4_hmap = hm;
     g_app.mp4_mapped = 1;
     g_app.mp4_map_size = (size_t)li.QuadPart;
     *out_size = (size_t)li.QuadPart;
+    ZLOG("map_file: mapped %zu bytes at %p (file-backed)", *out_size, (void*)view);
     return view;
 }
 static void unmap_file(uint8_t *view) {
@@ -1998,6 +2479,10 @@ static void bp_gate_unmap(uint8_t *view, HANDLE hm, HANDLE hf) {
     if (hm) CloseHandle(hm);
     if (hf) CloseHandle(hf);
 }
+/* v1.0.5 open-speed: the gate->load parse handoff (definitions live
+ * with the codec gate below; the loader adopts the gate's parse) */
+static int gate_handoff_take(const char *path, mp4_t **m, uint8_t **view,
+                             HANDLE *hm, HANDLE *hf, size_t *size);
 
 /* =============================================================================
  * THE AUDIO FILE LOCK (the Explorer "file in use" parity)
@@ -2030,6 +2515,7 @@ static char   g_lock_path[1024];     /* what it holds (diagnostics) */
 
 static void file_lock_release(void) {
     if (g_lock_hfile) {
+        ZLOG("file_lock: releasing '%s'", g_lock_path);
         CloseHandle(g_lock_hfile);
         g_lock_hfile = NULL;
     }
@@ -2046,11 +2532,13 @@ static void file_lock_acquire(const char *path) {
     HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
+        ZLOG("file_lock: open FAILED (%lu) '%s'", GetLastError(), path);
         return;   /* play on unlocked rather than failing the track */
     }
     g_lock_hfile = h;
     strncpy(g_lock_path, path, sizeof(g_lock_path) - 1);
     g_lock_path[sizeof(g_lock_path) - 1] = 0;
+    ZLOG("file_lock: holding '%s' (Explorer delete/rename blocked)", path);
 }
 
 static void SetStatus(const char *fmt, ...) {
@@ -2373,6 +2861,13 @@ static double g_decode_ms = -1.0;         /* cumulative decode time (ms) */
 static double g_decode_realtime = -1.0;   /* audio-seconds per decode-second */
 static double g_strm_decode_ms = 0.0;     /* accumulated streaming decode time */
 static volatile int g_exp_msg_alpha = 0;
+/* (v1.0.5 round 2) the decode-toast latch is GONE with the toast
+ * itself: the field asked for the "Decoded in Xms" card to be removed
+ * completely ("exactly like you have it for the github release" --
+ * the public tree never had the poster sites, so its exe never showed
+ * it; the rig carried five posters + a direct call).  The honest
+ * decode stats below stay: they feed the diagnostics logs, never a
+ * UI card. */
 
 /* Whole-file PCM above this stays on the bounded ring (the old RAM fix:
  * an hour-long mix was ~600MB). At or below it the file is decoded fully
@@ -2390,6 +2885,203 @@ static void decode_stats_reset(void) {
     g_strm_decode_ms = 0.0;
     g_decode_ms = -1.0;
     g_decode_realtime = -1.0;
+}
+
+/* ================================================================== *
+ * ---- mp3_src: the v1.0.5 streaming MP3 source --------------------- *
+ * A ring-mode (large) MP3 used to keep its ENTIRE byte image in a    *
+ * heap buffer for the whole session (g_app.mp3_strm_data) -- a       *
+ * 100 MB track meant 100 MB of private committed RAM just to hold    *
+ * the compressed bytes, on top of the 8 MB decode ring. The source   *
+ * is now one of two shapes:                                          *
+ *   VFS mode  -- a borrowed branpl mount view (the mount owns the    *
+ *                bytes; zero copies, unchanged behavior), or         *
+ *   file mode -- a read-only mapping of the real file, driven        *
+ *                through a single SLIDING WINDOW (MapViewOfFile of   *
+ *                a [win_base, win_base+win_len) span; base is        *
+ *                64 KB-aligned per the allocation granularity).      *
+ * decode_stream consumes regions strictly FORWARD (the bit reservoir *
+ * lives inside the decoder, never in the file bytes), so a window    *
+ * that starts AT the cursor with ~2 MB of runway is always           *
+ * sufficient; the window slides (unmap + remap, ~microseconds)       *
+ * every ~2 MB of consumed audio -- once per ~50 s at 320 kbps.       *
+ * While playing a 100 MB MP3 the session's attributable RAM is the   *
+ * 8 MB ring + the 2 MB window + decoder state ~= 11 MB.              *
+ * ------------------------------------------------------------------ */
+typedef struct mp3_src_s {
+    const uint8_t *vfs;    /* VFS mode: the whole-file view */
+    uint8_t *heap;         /* VFS mode, non-borrowed view: the owned
+                            * heap copy (freed at close); NULL when the
+                            * mount owns the view */
+    HANDLE hf, hmap;       /* file mode: the open file + mapping */
+    uint8_t *win;          /* file mode: the current window view */
+    size_t win_base;       /* file mode: file offset of win[0] (64K-aligned) */
+    size_t win_len;        /* file mode: mapped span length from win_base */
+    size_t size;           /* whole file size */
+    size_t win_want;       /* preferred window span (bytes) */
+} mp3_src_t;
+
+static int mp3_src_win_mb(void) {
+    /* BRAN_MP3_WIN_MB=N (1..64): the sliding window size. Default 2 MB
+     * -- comfortably above the engine walk's 2888-byte lookahead and
+     * any legal frame + free-format probe, small enough that the
+     * window + 8 MB ring keep a huge track's session RAM under the
+     * v1.0.5 budget. */
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 2;
+        const char *ov = getenv("BRAN_MP3_WIN_MB");
+        if (ov && *ov) {
+            int k = atoi(ov);
+            if (k >= 1 && k <= 64) v = k;
+        }
+        cached = v;
+    }
+    return cached;
+}
+
+/* open a real file for windowed streaming (own handle + mapping; does
+ * NOT touch g_app's mp4_* mapping slots). Returns 0 on success. */
+static int mp3_src_open_file(mp3_src_t *s, const char *path) {
+    wchar_t wpath[1024];
+    u8_to_w16(path, wpath, 1024);
+    HANDLE hf = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) { ZLOG("mp3_src: CreateFile failed"); return -1; }
+    LARGE_INTEGER li; li.QuadPart = 0;
+    GetFileSizeEx(hf, &li);
+    if (li.QuadPart <= 0) { CloseHandle(hf); return -1; }
+    HANDLE hm = CreateFileMappingW(hf, NULL, PAGE_READONLY, li.HighPart,
+                                   li.LowPart, NULL);
+    if (!hm) { ZLOG("mp3_src: CreateFileMapping failed (%lu)", GetLastError()); CloseHandle(hf); return -1; }
+    memset(s, 0, sizeof(*s));
+    s->hf = hf; s->hmap = hm;
+    s->size = (size_t)li.QuadPart;
+    s->win_want = (size_t)mp3_src_win_mb() << 20;
+    return 0;
+}
+
+/* wrap a borrowed VFS view (the mount owns the bytes; never freed) */
+static void mp3_src_wrap_vfs(mp3_src_t *s, const uint8_t *base, size_t size) {
+    memset(s, 0, sizeof(*s));
+    s->vfs = base;
+    s->size = size;
+}
+
+static void mp3_src_close(mp3_src_t *s) {
+    if (!s) return;
+    if (s->win) { UnmapViewOfFile(s->win); s->win = NULL; }
+    if (s->hmap) { CloseHandle(s->hmap); s->hmap = NULL; }
+    if (s->hf) { CloseHandle(s->hf); s->hf = NULL; }
+    free(s->heap);          /* owned VFS heap copy (non-borrowed views) */
+    s->heap = NULL;
+    s->vfs = NULL;
+    s->win_base = s->win_len = 0;
+}
+
+/* ensure a pinned region [off, off+*len) -- ptr[0] = file[off], and
+ * *len >= min(min_len, size-off). File mode remaps the window when the
+ * request falls outside the current span; VFS mode is a pure pointer. */
+static const uint8_t *mp3_src_pin(mp3_src_t *s, size_t off, size_t min_len,
+                                  size_t *out_len) {
+    if (off >= s->size) return NULL;
+    if (min_len > s->size - off) min_len = s->size - off;
+    if (s->vfs) {
+        *out_len = s->size - off;
+        return s->vfs + off;
+    }
+    /* inside the current window? */
+    if (s->win && off >= s->win_base &&
+        off - s->win_base + min_len <= s->win_len) {
+        *out_len = s->win_len - (off - s->win_base);
+        return s->win + (off - s->win_base);
+    }
+    /* slide: map [off & ~65535, off + win_want) (clamped to EOF) */
+    size_t base = off & ~(size_t)0xFFFF;
+    size_t span = s->win_want;
+    if (span < min_len + (off - base)) span = min_len + (off - base);
+    if (base + span > s->size) span = s->size - base;
+    if (s->win) UnmapViewOfFile(s->win);
+    s->win = (uint8_t *)MapViewOfFile(s->hmap, FILE_MAP_READ,
+                                      (DWORD)(base >> 32), (DWORD)base,
+                                      span);
+    if (!s->win) {
+        /* fall back to the exact request (pathological mappings) */
+        s->win = (uint8_t *)MapViewOfFile(s->hmap, FILE_MAP_READ,
+                                          (DWORD)(base >> 32), (DWORD)base,
+                                          (off - base) + min_len);
+        if (!s->win) { ZLOG("mp3_src: MapViewOfFile failed (%lu)", GetLastError()); return NULL; }
+        s->win_base = base;
+        s->win_len = (off - base) + min_len;
+    } else {
+        s->win_base = base;
+        s->win_len = span;
+    }
+    *out_len = s->win_len - (off - s->win_base);
+    return s->win + (off - s->win_base);
+}
+
+/* the z_mp3_pin_fn adapter (ctx = mp3_src_t*) */
+static const uint8_t *mp3_src_pin_fn(void *ctx, size_t off, size_t min_len,
+                                     size_t *out_len) {
+    return mp3_src_pin((mp3_src_t *)ctx, off, min_len, out_len);
+}
+
+/* ---- the windowed decode driver ------------------------------------
+ * decode_stream over sliding regions: the absolute cursor `off` is
+ * translated into each region; a 0-return whose region did NOT reach
+ * the file end slides the window and retries (mid-file junk longer
+ * than a window behaves exactly like the whole-buffer path), while a
+ * 0-return at the true tail is EOF. */
+typedef struct {
+    mp3_src_t *src;
+    z_mp3dec_t *dec;
+    size_t off;         /* ABSOLUTE byte cursor */
+    int eof;            /* 1 = the true file EOF was reached */
+    int err;            /* 1 = a hard decode error was hit */
+} mp3_wstream_t;
+
+static void mp3_wstream_init(mp3_wstream_t *ws, mp3_src_t *src,
+                             z_mp3dec_t *dec, size_t off) {
+    ws->src = src; ws->dec = dec; ws->off = off;
+    ws->eof = 0; ws->err = 0;
+}
+
+/* next frame; returns the interleaved sample count (>0), 0 = true EOF,
+ * <0 = decode error. *frame_start (optional) receives the frame's
+ * absolute byte offset (the scan's ownership rule needs it). */
+static int mp3_wstream_next(mp3_wstream_t *ws, int16_t *pcm, int pcm_cap,
+                            int *channels, int *sample_rate,
+                            size_t *frame_start) {
+    /* Runway: every pinned region must give the cursor at least 64 KB
+     * (or the file tail) of forward visibility -- far above any legal
+     * frame + free-format probe -- so a frame is never seen truncated.
+     * The pin slides the window (restarting it AT the cursor) whenever
+     * the current window cannot satisfy the runway, i.e. about once per
+     * window span of consumed audio. */
+    const size_t RUNWAY = 65536;
+    while (!ws->eof) {
+        if (ws->off >= ws->src->size) { ws->eof = 1; break; }
+        size_t rlen = 0;
+        const uint8_t *reg = mp3_src_pin(ws->src, ws->off, RUNWAY, &rlen);
+        if (!reg) { ws->err = 1; return -1; }
+        size_t rel = 0;
+        if (frame_start) *frame_start = ws->off;
+        int got = z_mp3dec_decode_stream(ws->dec, reg, rlen, &rel,
+                                         pcm, pcm_cap, channels, sample_rate);
+        ws->off += rel;
+        if (got > 0) return got;
+        if (got < 0) { ws->err = 1; return got; }
+        /* got == 0: no frame started in the pinned region. If the
+         * region reached the file tail this is the true EOF; otherwise
+         * slide past it and retry (junk runs longer than the window
+         * behave like the whole-buffer scan: skipped entirely). */
+        if (ws->off >= ws->src->size) { ws->eof = 1; break; }
+        /* guard: decode_stream always advances to near the region end;
+         * force at least one byte so a pathological loop terminates */
+        if (rel == 0) ws->off++;
+    }
+    return 0;
 }
 
 /* ================================================================== *
@@ -2434,9 +3126,11 @@ static void decode_stats_reset(void) {
  *     count invariant).  A worker spawn failure runs its shard       *
  *     inline (the count stays exact).                                *
  * Lifecycle ( discipline, unchanged): the scan borrows *
- * g_app.mp3_strm_data; the coordinator joins its workers BEFORE     *
- * returning, so StopPlayback's mp3_scan_stop (quit + join) still     *
- * joins everything BEFORE that image is freed.  Workers poll the    *
+ * OWN per-shard sources (v1.0.5: the path for real files, the      *
+ * mount view for VFS tracks -- never the session's sliding window). *
+ * The coordinator still joins its workers BEFORE returning, so      *
+ * StopPlayback's mp3_scan_stop (quit + join) joins everything       *
+ * before the session teardown.  Workers poll the                    *
  * shared quit flag between frames (an in-flight frame completes).    *
  * A preloaded ring track had the one-shot latch pre-eaten in         *
  * ApplyLoadResult, so its scan publishes stats only -- the same      *
@@ -2450,11 +3144,20 @@ static void decode_stats_reset(void) {
                                             /* at every bitrate >= 8kb */
 
 typedef struct mp3_scan_shard_s {
-    const uint8_t *data;    /* borrowed: the live track's image */
+    /* v1.0.5: each shard owns its SOURCE -- real files open the path
+     * independently (own handle + mapping + window), VFS tracks wrap
+     * the mount's borrowed view. No shard borrows the session's
+     * sliding window (that would race the audio thread's fills). */
+    char path[1024];        /* the track's path (file mode) */
+    const uint8_t *vfs;     /* the mount view (VFS mode; else NULL) */
     size_t size;
     size_t own_off;         /* first byte of this shard's ownership */
     size_t end_off;         /* one past ownership; (size_t)-1 = EOF */
     int warm_sample;        /* sample target the warmup seeks to */
+    const z_mp3_seekmap_t *map;  /* v1.0.5r2: the shard's read-only view
+                                  * of the coordinator's checkpoint map
+                                  * (the warm seek resumes mid-file
+                                  * instead of walking from byte 0) */
     volatile LONG *quit;    /* the coordinator's quit flag */
     int64_t samples;        /* counted output (owned frames only) */
     int hz, ch;
@@ -2463,47 +3166,161 @@ typedef struct mp3_scan_shard_s {
 
 typedef struct mp3_scan_s {
     HANDLE thread;           /* NULL = no scan running */
+    int last_k;              /* diagnostics: the worker count used */
     volatile LONG quit;      /* stop: abort silently, post nothing */
-    const uint8_t *data;     /* borrowed: g_app.mp3_strm_data (freed
-                              * only after mp3_scan_stop joins) */
+    char path[1024];         /* the track (file mode: shards open it) */
+    const uint8_t *vfs;      /* the mount view (VFS mode; else NULL) */
     size_t size;
     double decode_ms;        /* completion stats (diagnostics) */
     int64_t samples;
     int hz, ch;
+    /* v1.0.5 round 2: the scan's own copy of the seek map + the
+     * loader's exact total. The map is COPIED (not borrowed) so the
+     * scan never races a session-map replacement: the coordinator and
+     * every shard read this immutable copy; mp3_scan_stop frees it
+     * after the joins. total > 0 lets the coordinator skip its own
+     * whole-file header walk (the loader already walked the file to
+     * decide ring-vs-retain, and the walk is deterministic). */
+    z_mp3_seekmap_t map;
+    int64_t total;
 } mp3_scan_t;
 static mp3_scan_t g_mp3_scan;
 
+/* v1.0.5 round 2 -- THE SESSION SEEK MAP (the backward-seek fix).
+ *
+ * The field report: "seeking backward in mp3 cuts audio, and increases
+ * CPU usage by a lot compared to seeking forward (holding right and
+ * left arrow key to seek)".  Root cause: the ring path's re-anchor
+ * (mp3_stream_sync) ran z_mp3dec_seek_to_sample_src, a walk from BYTE
+ * ZERO through every frame header -- O(whole file) parse work on the
+ * TIME_CRITICAL audio thread.  Forward arrow-holds never hit it (the
+ * ring already holds the audio ahead of the cursor: sync returns
+ * inside-the-window and the fill decodes a few frames); backward
+ * holds fall out of the ring floor within ~47 s and then EVERY key
+ * repeat paid the full-file walk -- a pegged core and a starved
+ * device (the audio cut).
+ *
+ * The fix: the loader's exact-duration walk (which already parses
+ * every header at open) now records a sparse CHECKPOINT map (a frame
+ * boundary + its exact cumulative sample count every 256 frames,
+ * ~10 KB for a 100 MB track).  The re-anchor seeks through the map:
+ * the walk starts at the last checkpoint at/below the target, so a
+ * seek parses <= 256 headers wherever the target is.  Backward seeks
+ * now cost exactly what short forward seeks cost, and the scan's own
+ * plan + shard warmup walks ride the same map (the open gets cheaper
+ * too: the coordinator's per-shard boundary seeks and the shards'
+ * warmup seeks stop walking from byte 0 as well).
+ *
+ * Lifecycle (the mp3_src discipline, verbatim): the LOADER builds it
+ * into the load result; ApplyLoadResult moves it into g_mp3_seekmap
+ * BEFORE the audio thread starts; the audio thread reads it (immut-
+ * able) in mp3_stream_sync; StopPlayback frees it AFTER the audio
+ * thread is joined and the scan is stopped.  No map: plain walk (the
+ * pre-round behavior -- exact, just slower). */
+static z_mp3_seekmap_t g_mp3_seekmap;
+
+/* v1.0.5 pacing: the scan is a courtesy decode, not a benchmark. The
+ * v1.0.4 scan spawned min(cores,8) workers all decoding flat out --
+ * on the user's 4-thread i3 box that pegged Task Manager at 100% for
+ * the whole burst (the v1.0.5 field report). Two levers now:
+ *   WORKERS: half the logical cores (rounded up), capped at 4 -- a
+ *     4-thread box runs 2, an 8-thread box runs 4, a 2-core box 1.
+ *   DUTY: accumulate ~8ms of decode work, then ONE granularity-safe
+ *     Sleep of the same length (~50% duty per worker; never per-frame
+ *     Sleep(1) -- the 15.6ms timer slice multiplies those into
+ *     minutes on big files).
+ * Net effect on the 4-thread box: ~2 workers x ~50% = ~25% total CPU
+ * during the burst; a 100 MB track's card fires a few seconds after
+ * the open instead of ~1s at full tilt. The DECODE itself is
+ * unchanged (same kernels, same counts); only the schedule moves.
+ * BRAN_MP3_SCAN_PACE=0 disables the duty sleep (gates; the count
+ * invariants must hold paced and unpaced). BRAN_MP3_SCAN_K=K still
+ * forces the worker count. */
+static int mp3_scan_pace_on(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *ov = getenv("BRAN_MP3_SCAN_PACE");
+        cached = (ov && !strcmp(ov, "0")) ? 0 : 1;
+    }
+    return cached;
+}
+
 static DWORD WINAPI mp3_scan_shard_thread(LPVOID arg) {
     mp3_scan_shard_t *s = (mp3_scan_shard_t *)arg;
-    /* rule: NORMAL -- a scan may never preempt playback
-     * (TIME_CRITICAL) or the UI. */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    /* rule: BELOW_NORMAL (v1.0.5) -- a scan may never preempt playback
+     * (TIME_CRITICAL), the UI, or anything else the user is running. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    /* the shard's own source */
+    mp3_src_t src;
+    if (s->vfs) {
+        mp3_src_wrap_vfs(&src, s->vfs, s->size);
+    } else if (mp3_src_open_file(&src, s->path) != 0) {
+        if (!*s->quit) s->failed = 1;
+        return 0;
+    }
     z_mp3dec_t *dec = z_mp3dec_create();
-    if (!dec) { if (!*s->quit) s->failed = 1; return 0; }
+    if (!dec) { mp3_src_close(&src); if (!*s->quit) s->failed = 1; return 0; }
     /* warm start: the frame containing warm_sample (the seek resets
      * the fresh decoder).  From there the boundary frame sees a real
      * -- or tag-anchored-empty -- bit reservoir, so every granule it
      * decodes runs its honest full pipeline: no concealment
-     * shortcuts in the number this scan reports. */
-    size_t off = z_mp3dec_seek_to_sample(dec, s->data, s->size,
-                                         s->warm_sample);
+     * shortcuts in the number this scan reports. v1.0.5: the windowed
+     * seek walk (identical engine walk, pin-driven).  v1.0.5 round 2:
+     * through the CHECKPOINT MAP when the loader provided one (the
+     * warm seek parses a bounded handful of headers instead of
+     * walking the whole file from byte 0 -- same returned offset by
+     * the engine's map-exactness contract). */
+    size_t off = z_mp3dec_seek_to_sample_map(dec, &src, s->size,
+                                             s->warm_sample,
+                                             mp3_src_pin_fn, s->map);
+    mp3_wstream_t ws;
+    mp3_wstream_init(&ws, &src, dec, off);
     int64_t samples = 0;
     int hz = 0, ch = 0;
-    while (!*s->quit && off < s->end_off) {
+    int to_eof = (s->end_off == (size_t)-1);
+    /* duty pacing (see the block comment): time-proportional, NOT
+     * per-frame Sleep(1) -- the Windows default timer slice is 15.6ms
+     * (wine's similar), and ~3k one-ms sleeps stretched a 100 MB scan
+     * to ~a minute. Instead: accumulate ~PACE_BATCH ms of decode work,
+     * then one granularity-safe Sleep of the same length (~50% duty).
+     * Batches shorter than the slice roll over, so tiny files and fast
+     * tails still finish without a single sleep. */
+    LARGE_INTEGER pfq;
+    QueryPerformanceFrequency(&pfq);
+    int64_t pace_acc = 0;        /* 100ns units of work since last sleep */
+    int pace_n = 0;
+    const int64_t PACE_BATCH = 8 * 10000;   /* 8ms of decode work */
+    while (!*s->quit && !ws.eof && (to_eof || ws.off < s->end_off)) {
         int16_t tmp[2304];
         int gc = 0, gs = 0;
-        size_t frame_start = off;   /* private cursor: never the fill's */
-        int got = z_mp3dec_decode_stream(dec, s->data, s->size, &off,
-                                         tmp, 2304, &gc, &gs);
+        size_t frame_start = 0;   /* private cursor: never the fill's */
+        LARGE_INTEGER pt0, pt1;
+        if (mp3_scan_pace_on()) QueryPerformanceCounter(&pt0);
+        int got = mp3_wstream_next(&ws, tmp, 2304, &gc, &gs, &frame_start);
+        if (mp3_scan_pace_on()) {
+            QueryPerformanceCounter(&pt1);
+            pace_acc += (pt1.QuadPart - pt0.QuadPart) * 10000000 / pfq.QuadPart;
+        }
         if (got < 0) { if (!*s->quit) s->failed = 1; break; }
         if (got == 0) break;   /* EOF: this shard's run is done */
         int nch = gc ? gc : (ch ? ch : 2);
         if (gc) ch = gc;
         if (gs) hz = gs;
-        if (frame_start >= s->own_off)   /* owned frame: count it */
+        if (frame_start >= s->own_off) {   /* owned frame: count it */
             samples += got / nch;
+            if (mp3_scan_pace_on() && ++pace_n >= 32 &&
+                pace_acc >= PACE_BATCH) {
+                DWORD snooze = (DWORD)(pace_acc / 10000);  /* ~50% duty */
+                if (snooze < 1) snooze = 1;
+                if (snooze > 50) snooze = 50;   /* keep latencies sane */
+                Sleep(snooze);
+                pace_acc = 0;
+                pace_n = 0;
+            }
+        }
     }
     z_mp3dec_destroy(dec);
+    mp3_src_close(&src);
     if (!*s->quit) {
         s->samples = samples;
         s->hz = hz;
@@ -2514,37 +3331,66 @@ static DWORD WINAPI mp3_scan_shard_thread(LPVOID arg) {
 
 static DWORD WINAPI mp3_scan_thread(LPVOID unused) {
     (void)unused;
-    /* rule: NORMAL -- cannot preempt playback (TIME_CRITICAL)
-     * or the UI, and the whole run is over in a fraction of a second. */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    /* rule: BELOW_NORMAL (v1.0.5) -- cannot preempt playback
+     * (TIME_CRITICAL), the UI, or anything else, and the whole run is
+     * a paced courtesy burst (see the pacing block comment). */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     LARGE_INTEGER fq, t0, t1;
     QueryPerformanceFrequency(&fq);
     QueryPerformanceCounter(&t0);
 
-    int hz = 0, ch = 0;
-    int64_t total = z_mp3dec_scan_info(g_mp3_scan.data,
-                                       g_mp3_scan.size, &hz, &ch);
+    /* the coordinator's own source (same discipline as the shards:
+     * never the session's sliding window) */
+    mp3_src_t csrc;
+    int have_csrc = 0;
+    if (g_mp3_scan.vfs) {
+        mp3_src_wrap_vfs(&csrc, g_mp3_scan.vfs, g_mp3_scan.size);
+        have_csrc = 1;
+    } else if (mp3_src_open_file(&csrc, g_mp3_scan.path) == 0) {
+        have_csrc = 1;
+    }
 
-    /* shard count: the machine's cores, capped at 8; tiny files and
-     * 1-CPU machines run the single-thread path (in-thread, no
-     * spawn).  BRAN_MP3_SCAN_K=K forces it (gate override). */
+    int hz = 0, ch = 0;
+    /* v1.0.5 round 2: the loader already walked every header to decide
+     * ring-vs-retain and recorded the checkpoints; its exact total is
+     * authoritative (the header walk is deterministic), so the
+     * coordinator re-walks the whole file ONLY when the total was not
+     * provided (defensive fallback).  Shards report hz/ch from real
+     * decoded frames regardless. */
+    int64_t total = g_mp3_scan.total > 0 ? g_mp3_scan.total : -1;
+    if (total <= 0 && have_csrc)
+        total = z_mp3dec_scan_info_src(&csrc, g_mp3_scan.size, &hz, &ch,
+                                       mp3_src_pin_fn);
+
+    /* shard count (v1.0.5 pacing): HALF the logical cores (rounded
+     * up), capped at 4 -- the burst stays well under the machine;
+     * BRAN_MP3_SCAN_K=K still forces it (gate override, cap 8). Tiny
+     * files and 1-CPU machines run the single-thread path (in-thread,
+     * no spawn). */
     int nshard = 1;
     if (total > 0) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         int nc = si.dwNumberOfProcessors ? (int)si.dwNumberOfProcessors : 1;
         const char *ov = getenv("BRAN_MP3_SCAN_K");
+        int forced = 0;
         if (ov && *ov) {
             int v = atoi(ov);
-            if (v > 0 && v <= 64) nc = v;
+            if (v > 0 && v <= 64) { nc = v; forced = 1; }
         }
-        if (nc > 8) nc = 8;
+        if (!forced) {
+            nc = (nc + 1) / 2;          /* half the threads, rounded up */
+            if (nc > 4) nc = 4;
+        } else if (nc > 8) {
+            nc = 8;
+        }
         int maxshard = (int)(total / 1152 + 1);
         if (nc > maxshard) nc = maxshard;
         if (total < (int64_t)MP3_SCAN_WARM_SAMPLES * 4) nc = 1;
         if (nc < 1) nc = 1;
         nshard = nc;
     }
+    g_mp3_scan.last_k = nshard;
 
     int failed = (total <= 0);
     int64_t samples = 0;
@@ -2573,10 +3419,16 @@ static DWORD WINAPI mp3_scan_thread(LPVOID unused) {
                 for (int k = 1; k < nshard; k++) {
                     int64_t sk = (int64_t)k * total / nshard;
                     if (sk > 2000000000) sk = 2000000000;
-                    off[k] = z_mp3dec_seek_to_sample(plan_dec,
-                                                     g_mp3_scan.data,
-                                                     g_mp3_scan.size,
-                                                     (int)sk);
+                    /* v1.0.5 round 2: each boundary seek rides the
+                     * checkpoint map (a bounded walk from the nearest
+                     * checkpoint instead of a full-file walk from byte
+                     * 0 -- nshard-1 of these ran at open before). */
+                    off[k] = z_mp3dec_seek_to_sample_map(plan_dec,
+                                                         &csrc,
+                                                         g_mp3_scan.size,
+                                                         (int)sk,
+                                                         mp3_src_pin_fn,
+                                                         &g_mp3_scan.map);
                 }
                 off[nshard] = (size_t)-1;   /* last shard: to EOF */
                 z_mp3dec_destroy(plan_dec);
@@ -2585,19 +3437,24 @@ static DWORD WINAPI mp3_scan_thread(LPVOID unused) {
     }
     if (!failed) {
         for (int k = 0; k < nshard; k++) {
-            sh[k].data = g_mp3_scan.data;
+            strncpy(sh[k].path, g_mp3_scan.path, sizeof(sh[k].path) - 1);
+            sh[k].vfs = g_mp3_scan.vfs;
             sh[k].size = g_mp3_scan.size;
             sh[k].own_off = off[k];
             sh[k].end_off = off[k + 1];
             int64_t start_sample = (int64_t)k * total / nshard;
             int64_t warm = start_sample - MP3_SCAN_WARM_SAMPLES;
             sh[k].warm_sample = warm > 0 ? (int)warm : 0;
+            sh[k].map = &g_mp3_scan.map;   /* immutable for the run */
             sh[k].quit = &g_mp3_scan.quit;
             sh[k].samples = 0;
             sh[k].hz = 0;
             sh[k].ch = 0;
             sh[k].failed = 0;
         }
+        ZLOG("mp3_scan: %d-way shard plan (%.2f MB, %lld samples)",
+             nshard, (double)g_mp3_scan.size / 1048576.0,
+             (long long)total);
         if (nshard == 1) {
             mp3_scan_shard_thread(&sh[0]);   /* in-thread: no spawn */
         } else {
@@ -2624,6 +3481,7 @@ static DWORD WINAPI mp3_scan_thread(LPVOID unused) {
         }
     }
     free(sh); free(off); free(th);
+    if (have_csrc) mp3_src_close(&csrc);
 
     QueryPerformanceCounter(&t1);
     ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 /
@@ -2634,42 +3492,95 @@ static DWORD WINAPI mp3_scan_thread(LPVOID unused) {
     g_mp3_scan.hz = hz;
     g_mp3_scan.ch = ch;
     if (failed || samples <= 0) {
+        ZLOG("mp3_scan: no card (%s, %lld samples, %.1fms)",
+             failed ? "decode failed" : "empty", (long long)samples, ms);
         return 0;
     }
     /* the whole file just finished decoding: publish the honest
-     * whole-file numbers and fire the one-shot completion card */
+     * whole-file numbers.  (v1.0.5 round 2: the completion CARD is
+     * gone -- "completely remove the decoding toast, exactly like
+     * you have it for the github release"; the numbers stay for the
+     * diagnostics.) */
     double dur_s = (double)samples / (double)(hz > 0 ? hz : 44100);
+    ZLOG("mp3_scan: decoded %lld samples in %.1fms (%.0fx real-time, "
+         "%d-way%s)",
+         (long long)samples, ms,
+         ms > 1e-9 ? dur_s * 1000.0 / ms : 0.0,
+         (int)g_mp3_scan.last_k, mp3_scan_pace_on() ? ", paced" : "");
     g_decode_ms = ms;
     g_decode_realtime = ms > 1e-9 ? dur_s * 1000.0 / ms : 0.0;
     return 0;
 }
 
 static void mp3_scan_stop(void) {
-    if (!g_mp3_scan.thread) return;
-    InterlockedExchange(&g_mp3_scan.quit, 1);
-    /* join BEFORE the borrower frees mp3_strm_data (StopPlayback) or a
-     * new track re-borrows a different image (mp3_scan_start) */
-    WaitForSingleObject(g_mp3_scan.thread, INFINITE);
-    CloseHandle(g_mp3_scan.thread);
-    g_mp3_scan.thread = NULL;
-    g_mp3_scan.data = NULL;
+    if (g_mp3_scan.thread) {
+        InterlockedExchange(&g_mp3_scan.quit, 1);
+        /* join BEFORE the teardown (StopPlayback) or a new track starts
+         * a different scan (mp3_scan_start). v1.0.5: the scan owns its
+         * sources, so this is pure lifecycle discipline -- nothing of
+         * the session's is borrowed anymore. */
+        WaitForSingleObject(g_mp3_scan.thread, INFINITE);
+        CloseHandle(g_mp3_scan.thread);
+        g_mp3_scan.thread = NULL;
+    }
+    g_mp3_scan.vfs = NULL;
+    g_mp3_scan.path[0] = 0;
+    /* the scan's map copy dies AFTER the join (the coordinator + every
+     * shard read it through the run; also freed when a start failed to
+     * spawn but had already copied it) */
+    z_mp3dec_seekmap_free(&g_mp3_scan.map);
+    g_mp3_scan.total = 0;
 }
 
-static void mp3_scan_start(const uint8_t *data, size_t size) {
+static void mp3_scan_start(const char *path, const mp3_src_t *session_src,
+                           size_t size, const z_mp3_seekmap_t *sess_map,
+                           int64_t total) {
     mp3_scan_stop();   /* defensive: a previous track's scan, if any */
-    if (!data || !size) return;
+    if (!path || !*path || !session_src || !size) return;
     g_mp3_scan.quit = 0;
-    g_mp3_scan.data = data;
+    strncpy(g_mp3_scan.path, path, sizeof(g_mp3_scan.path) - 1);
+    g_mp3_scan.path[sizeof(g_mp3_scan.path) - 1] = 0;
+    /* VFS ring tracks read the mount's borrowed view directly; real
+     * files are opened independently by the coordinator + every shard
+     * (the session's sliding window is never borrowed -- the audio
+     * thread slides it). */
+    g_mp3_scan.vfs = session_src->vfs;
     g_mp3_scan.size = size;
     g_mp3_scan.decode_ms = 0.0;
     g_mp3_scan.samples = 0;
     g_mp3_scan.hz = 0;
     g_mp3_scan.ch = 0;
+    /* v1.0.5 round 2: the scan's PRIVATE copy of the checkpoint map +
+     * the loader's exact total (the coordinator skips its own
+     * whole-file walk, the shard plan + warmup seeks resume from
+     * checkpoints).  A fresh malloc+memcpy, never a borrowed pointer:
+     * the session map may be replaced (next track's apply) while an
+     * old scan is still being joined, and this copy makes that race
+     * impossible. */
+    g_mp3_scan.total = total > 0 ? total : 0;
+    if (sess_map && sess_map->n > 0 && sess_map->ck) {
+        g_mp3_scan.map.ck = (z_mp3_ck_t *)malloc((size_t)sess_map->n *
+                                                 sizeof(z_mp3_ck_t));
+        if (g_mp3_scan.map.ck) {
+            memcpy(g_mp3_scan.map.ck, sess_map->ck,
+                   (size_t)sess_map->n * sizeof(z_mp3_ck_t));
+            g_mp3_scan.map.n = sess_map->n;
+        } else {
+            g_mp3_scan.map.n = 0;   /* OOM: plain walks, still exact */
+        }
+    } else {
+        g_mp3_scan.map.ck = NULL;
+        g_mp3_scan.map.n = 0;
+    }
     g_mp3_scan.thread = CreateThread(NULL, 0, mp3_scan_thread, NULL, 0, NULL);
     if (!g_mp3_scan.thread) {
-        g_mp3_scan.data = NULL;   /* never started: nothing borrowed */
+        g_mp3_scan.vfs = NULL;   /* never started: nothing borrowed */
         return;
     }
+    ZLOG("mp3_scan: eager whole-file scan (%.2f MB, %s, %d ckpts)",
+         (double)size / 1048576.0,
+         g_mp3_scan.vfs ? "VFS view" : "windowed file",
+         g_mp3_scan.map.n);
 }
 
 /* ================================================================== *
@@ -2743,6 +3654,17 @@ typedef struct mp3_bg_s {
     volatile LONG live;          /* 0 = detached (a drain-time
                                  * preload): NEVER touches g_app; the
                                  * consume flips it at the END swap */
+    int no_toast;                /* 1 = every publish from here
+                                 * on is STATE-ONLY (no toast card).  Set
+                                 * by the first re-anchor (a seek-driven
+                                 * run): the completion toast is a
+                                 * LOAD-pace card, fired when the file
+                                 * finishes decoding as the track starts
+                                 * -- a re-decode finishing at the seek
+                                 * position mid-track (or in its last
+                                 * seconds) is not that moment, and the
+                                 * ("the mp3 toast appears near the end
+                                 * of the file playback", round 3). */
     int64_t final_end;           /* actual EOF end (samples), -1 until known */
     int total_fixed;             /* 1 = g_app.total_samples corrected at EOF */
     double decode_ms;            /* cumulative wall-clock decode time */
@@ -2810,7 +3732,7 @@ static int64_t mp3_bg_frontier(mp3_bg_t *bg) {
 /* EOF reached (or the one-shot fallback finished): publish the exact
  * end, fire the decode-complete toast once ( LOAD-pace runs
  * only -- a re-anchor run arrives with bg->no_toast set and publishes
- * state only; an auto-advance preload track had the decode-toast latch (removed)
+ * state only; an auto-advance preload track had g_decode_toast_shown
  * pre-eaten at its swap-in), let the reader end playback. */
 static void mp3_bg_eof_publish(mp3_bg_t *bg, int64_t end_s) {
     if (bg->final_end < 0) bg->final_end = end_s;
@@ -2834,19 +3756,13 @@ static void mp3_bg_eof_publish(mp3_bg_t *bg, int64_t end_s) {
         double dur_s = (double)end_s / (double)(bg->hz > 0 ? bg->hz : 44100);
         g_decode_ms = bg->decode_ms;
         g_decode_realtime = bg->decode_ms > 1e-9 ? dur_s * 1000.0 / bg->decode_ms : 0.0;
-        /* the post is doubly gated now.
-         * (a) bg->no_toast: a re-anchor run (a seek during the initial
-         *     decode, or a too-slow decode retarget) publishes EOF state
-         *     ONLY -- its "finished decoding" moment sits at the seek
-         *     position mid-track, not at load pace (round-3 class: the
-         *     toast card is a load-time card).
-         * (b) the decode-toast latch (removed): the one-shot per track -- ALSO pre-
-         *     eaten by ApplyLoadResult when this track arrives as an
- * auto-advance PRELOAD (the drain-time stash): its
-         *     deferred swap-in publish fires at the PREVIOUS track's
-         *     last moment, which read as "the toast appears near the
- * end of the file playback" ( 's miss -- it removed
-         *     the ring-path stream-EOF poster but left this one). */
+        /* (v1.0.5 round 2) the completion CARD is removed with every
+         * other decode toast (the field ask: "completely remove the
+         * decoding toast, exactly like you have it for the github
+         * release" -- the public build never carried the posters).
+         * The EOF STATE publish above is the whole contract now:
+         * exact end, decode_done, honest stats.  A re-anchor run
+         * (bg->no_toast) always was publish-only; now every run is. */
     }
 }
 
@@ -2859,6 +3775,8 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
      * (audio thread is TIME_CRITICAL) or the UI, and the bg run parks
      * as soon as the frontier is done (seconds at 1000x+ realtime). */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    ZLOG("mp3_bg: thread start (%.2f MB file, %.1f MB PCM cap)",
+         (double)bg->size / 1048576.0, (double)bg->cap_i16 / 524288.0);
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     int first = 1;
     /*     * MP3 decode toast is the completion one ("Decoded in Xms.
@@ -2903,6 +3821,44 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
              * parallel decode. */
             z_mp3dec_reset(bg->dec);
             off = z_mp3dec_seek_to_sample(bg->dec, bg->data, bg->size, (int)base);
+            /* v1.0.5 ROUND 3: warm the re-anchored run (the ring path's
+             * residual-cut fix, same recipe): a reset-at-target decoder
+             * zero-pads the anchor frame's bit-reservoir prefix
+             * (main_data_begin bytes that live in the PREVIOUS frames),
+             * so the run's first frame decoded concealed/garbled -- a
+             * frame of wrong audio after every re-anchored backward
+             * seek (the "still cuts audio for a few milliseconds"
+             * report).  Decode the 24 frames before the anchor with
+             * the PCM discarded -- through the public API, exactly like
+             * the scan shards and mp3_stream_sync -- so the run's
+             * first frame is bit-identical to continuous playback.
+             * The decode below then continues from the warmed state
+             * (decode_bg never resets; the pipe's p1 picks the
+             * reservoir up as-is).  warm_off == off (the anchor IS the
+             * file's first frame) needs no warmup: a reset there is
+             * already the continuous-from-file-start state. */
+            {
+                int64_t warm = base - (int64_t)MP3_SCAN_WARM_SAMPLES;
+                if (warm < 0) warm = 0;
+                size_t warm_off = z_mp3dec_seek_to_sample(
+                    bg->dec, bg->data, bg->size, (int)warm);
+                if (warm_off < off) {
+                    int16_t wscratch[2304];
+                    size_t wo = warm_off;
+                    int warm_n = 0;
+                    int guard = 128;   /* 24 MPEG-1 / 48 MPEG-2 frames */
+                    while (wo < off && guard-- > 0) {
+                        int wgc = 0, wgs = 0;
+                        if (z_mp3dec_decode_stream(bg->dec, bg->data,
+                                                   bg->size, &wo, wscratch,
+                                                   2304, &wgc, &wgs) < 0)
+                            break;
+                        warm_n++;
+                    }
+                    ZLOG("mp3_bg: warm re-anchor %zu -> %zu "
+                         "(%d warm frames)", warm_off, off, warm_n);
+                }
+            }
             InterlockedExchange(&bg->done, 0);
             /* this and every later publish is STATE-ONLY. The
              * completion toast is the LOAD-pace card (the file finishing
@@ -2911,6 +3867,7 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
              * track's last seconds when the seek lands near the end --
              * is not that moment.  Round-3 toast-class fix: no MP3
              * decode toast may appear during playback, at any position. */
+            bg->no_toast = 1;
             /* only a LIVE bg may re-anchor the player's
              * decode state (a detached preload never receives sync
              * requests -- belt and braces) */
@@ -2918,6 +3875,8 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
                 InterlockedExchange(&g_app.decode_done, 0);
                 g_app.audio_retain_pure = 0;
             }
+            ZLOG("mp3_bg: re-anchor at sample %lld (byte %llu)",
+                 (long long)base, (unsigned long long)off);
         }
         EnterCriticalSection(&bg->lock);
         bg->anchor = base;
@@ -2944,6 +3903,11 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
         if (rc == 1)
             continue;                    /* cancelled: consume the request */
         if (rc == 0) {
+            ZLOG("mp3_bg: EOF at %lld samples (%.1fms decode, %.0fx realtime)",
+                 (long long)end_s, bg->decode_ms,
+                 bg->decode_ms > 1e-9
+                     ? ((double)end_s * 1000.0 / (double)(bg->hz ? bg->hz : 44100)) / bg->decode_ms
+                     : 0.0);
             mp3_bg_eof_publish(bg, end_s);
             continue;                    /* park until a seek needs data */
         }
@@ -2970,6 +3934,7 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
                 bg->progress = n * f.channels;
                 mp3_bg_range_merge(bg, 0, n);
                 LeaveCriticalSection(&bg->lock);
+                ZLOG("mp3_bg: sequential fallback (%lld samples)", (long long)n);
                 mp3_bg_eof_publish(bg, n);
                 continue;
             }
@@ -2979,8 +3944,10 @@ static DWORD WINAPI mp3_bg_thread(LPVOID param) {
         InterlockedExchange(&bg->done, 1);
         if (InterlockedAdd(&bg->live, 0))
             InterlockedExchange(&g_app.decode_done, 1);
+        ZLOG("mp3_bg: decode failed (rc=%d), ending track", rc);
         continue;                        /* park; failed flag ends playback */
     }
+    ZLOG("mp3_bg: thread exit");
     return 0;
 }
 
@@ -3199,16 +4166,33 @@ static void ExportWav(void) {
     int16_t *fresh = NULL;
     int64_t fresh_count = 0;
     double export_decode_ms = -1.0, export_realtime = -1.0;
-    if(g_app.type == MEDIA_MP3 && g_app.audio_ring && g_app.mp3_strm_data &&
+    if(g_app.type == MEDIA_MP3 && g_app.audio_ring && g_app.mp3_src &&
        g_app.mp3_strm_size > 0) {
         LARGE_INTEGER fq, t0, t1;
         QueryPerformanceFrequency(&fq);
         QueryPerformanceCounter(&t0);
+        /* v1.0.5: the export decodes from a TRANSIENT source -- the
+         * VFS view directly, or (file mode) a private FULL view over
+         * the session mapping. Never the session's sliding window:
+         * ExportWav runs on the UI thread while the audio thread may
+         * be sliding it. The full view is unmapped the moment the
+         * decode returns; export RAM is the PCM output buffer, which
+         * a WAV of a huge track inherently needs. */
+        const uint8_t *xdata = NULL;
+        uint8_t *xfull = NULL;
+        if (g_app.mp3_src->vfs) {
+            xdata = g_app.mp3_src->vfs;
+        } else {
+            xfull = (uint8_t *)MapViewOfFile(g_app.mp3_src->hmap,
+                                             FILE_MAP_READ, 0, 0, 0);
+            xdata = xfull;
+        }
         z_mp3dec_t *xdec = z_mp3dec_create();
         mp3_pcm_t xout; memset(&xout, 0, sizeof(xout));
-        int xrc = xdec ? z_mp3dec_decode(xdec, g_app.mp3_strm_data,
-                                         g_app.mp3_strm_size, &xout) : -1;
+        int xrc = (xdata && xdec) ? z_mp3dec_decode(xdec, xdata,
+                                                    g_app.mp3_strm_size, &xout) : -1;
         if (xdec) z_mp3dec_destroy(xdec);
+        if (xfull) UnmapViewOfFile(xfull);
         QueryPerformanceCounter(&t1);
         if (xrc == 0 && xout.samples && xout.sample_count > 0) {
             fresh = xout.samples;
@@ -3397,12 +4381,16 @@ static void ExportWav(void) {
         int chunk = left > 262144 ? 262144 : (int)left;   /* 512 KB chunks */
         size_t wv = fwrite(p, sizeof(int16_t), (size_t)chunk, f);
         if(wv != (size_t)chunk) {
+            ZLOG("export: fwrite short %zu/%d (left=%lld) errno=%d",
+                 wv, chunk, (long long)left, ferror(f));
             ok = 0;
             break;
         }
         p += chunk;
         left -= chunk;
     }
+    ZLOG("export: wrote %lld i16 of %lld (ok=%d name=%ls)",
+         (long long)(total_i16 - left), (long long)total_i16, ok, file);
     fclose(f);
     g_rec_busy = 0;
     SetCursor(old_cur);
@@ -3610,6 +4598,14 @@ static const char *sub_lang_name(const char *code);
  * vq_displayed, the instant path, both reset with the ring),
  * so "painted >= land target" means the landing frame is on screen. */
 static volatile int g_vt_painted = -1;
+#ifdef Z_DEBUG
+/* ( dbg): the BGRA-vs-legacy feeder witness -- tags which
+ * vq_present branch fed the UI each second (1=BGRA publish, 2=legacy
+ * convert, 3=stage stall). The rig's black-screen run had the BGRA
+ * lane dead all session; this names the feeder and the ack state. */
+static int s283_vt_tag = 0;
+static int s283_legacy_n = 0;
+#endif
 /* the paint GENERATION discipline. vq_paint_gen is
  * stamped (video-thread) with the seek_gen that was live when the
  * pass's PRESENT DECISION was made; g_vt_painted_gen is its published
@@ -3712,6 +4708,7 @@ static void vq_cc_log(const av1_cc_t *cc);   /* fwd: def below */
  * so the guarded call sites stay reviewable; [MEM] prints
  * sc=0.0(0) as standing proof. */
 #define SC_MAX 1024  /* inert upper bound (nothing allocates) */
+static void stat_emit(const char *fmt, ...);   /* fwd: def below */
 static uint8_t *sc_yuv[SC_MAX];  /* tight 4:2:0 blocks (vq layout) */
 static av1_cc_t  sc_cc[SC_MAX];
 static int       sc_w[SC_MAX], sc_h[SC_MAX], sc_smp[SC_MAX];
@@ -3733,6 +4730,58 @@ static int       vq_seek_land_smp = -1;   /* its target frame index */
 static int       vq_seek_land_rank = -1;  /*...and its display
                                            * rank (the valve compares
                                            * in rank space) */
+
+/* ---- seek-decode progress (v1.0.5: the scrubber's decode overlay) --
+ * While the CURRENT seek's decode-to-target runs, the scrubber splits
+ * into three zones: the solid red snaps to the grind KEYFRAME (the
+ * last position the decoder can honestly paint), a 50%-accent ghost
+ * laid over the known grey track grows with the actual decode
+ * frontier (entropy-pass cursor + pixel-walk submits + boundary
+ * restores), and the knob parks at the user's TARGET; the exact
+ * landing collapses the ghost and the red meets the knob. All values
+ * are AUDIO-sample space (the bar's own coordinate); the advance
+ * sites convert their video-sample frontier through the epoch map.
+ * Protocol (same shape as the land latch): the UI thread arms right
+ * after the seek_gen bump; advance sites only touch the frontier
+ * while the gen they run under matches sp_gen; the land-latch serve
+ * (and teardown / track switch) clears. sp_on without a live gen
+ * match paints nothing. */
+static int64_t   sp_gen = -1;        /* seek_gen this overlay belongs to */
+static int       sp_on = 0;          /* armed by SeekCommit for sp_gen */
+static int       sp_kf_smp = -1;     /* audio-sample of the grind keyframe */
+static int       sp_tgt_smp = -1;    /* audio-sample of the seek target */
+static volatile LONG sp_front = -1;  /* audio-sample of the decode frontier */
+/* video-sample -> audio-sample through the timeline epoch (the same
+ * forward map every clock consumer uses; -1 when unmappable). Safe
+ * from the video / grind threads: it only reads the loaded pts table. */
+static int sp_vid_to_audio(int vid_smp) {
+    if (vid_smp < 0 || !g_app.mp4 || !g_app.video_track
+        || g_app.video_track->type != MP4_TRACK_VIDEO
+        || g_app.video_track->timescale <= 0
+        || g_app.audio_sample_rate <= 0)
+        return -1;
+    int64_t tl = mp4_sample_pts_ms(g_app.mp4, g_app.video_track, vid_smp);
+    int64_t a = (tl - tl_epoch_ms()) * g_app.audio_sample_rate / 1000;
+    if (a < 0) a = 0;
+    return (int)a;
+}
+/* the frontier advance (video / grind threads): gen-guarded, and the
+ * value only ever moves FORWARD within a gen (a boundary restore that
+ * rewinds the codec parks the frontier at the restore point -- the
+ * ghost is progress-toward-target, and both phases move it up). */
+static void sp_advance(int64_t gen, int vid_smp) {
+    if (!sp_on || gen != sp_gen) return;
+    int a = sp_vid_to_audio(vid_smp);
+    if (a < 0) return;
+    if (sp_tgt_smp >= 0 && a > sp_tgt_smp) return;  /* stale overshoot
+                                                     * (a pre-commit
+                                                     * walk submit) is
+                                                     * not progress */
+    LONG old = InterlockedAdd(&sp_front, 0);
+    if (a > old) InterlockedExchange(&sp_front, a);
+}
+/* the arm / clear are UI-thread (SeekCommit) + the serve/teardown
+ * sites below; the paint validates sp_gen against the live seek_gen. */
 
 /* the present glide state (see bran_vqcore.h -- the
  * bounded post-spike catch-up pacer shared with the simulator).
@@ -3768,6 +4817,9 @@ static av1dec_hold_t *vq_staged_hold;
 static const uint8_t *vq_staged_y, *vq_staged_u, *vq_staged_v;
 static int vq_staged_ys, vq_staged_cs;
 static av1_cc_t vq_staged_cc;      /* color of the staged frame */
+#ifdef BRAN_TELEM
+static long long bt_hold_pushes, bt_hold_copies;
+#endif
 
 /* ---- BGRA publication stages --------------------------------
  * Three rotating w*h*4 buffers owned by the video thread. vq_present
@@ -4321,6 +5373,10 @@ static int vq_alloc(int *lead_out, int yuv_mode) {
             if (cap < floor3) cap = floor3;
         }
         lead = cap - 2;
+        stat_emit("vq: ram budget %ldMB -> ring cap %d (lead %d), "
+                  "%d bgra stages, ysz %.1fMB",
+                  ram_mb, cap, lead, bgs,
+                  frame_b / 1048576.0);
         /* arm the warm-start latch (the audio thread's first
          * submit waits for the ring to bank `lead` frames -- see the
          * vq_warm_ok fields at the app state). Target = the lead
@@ -4334,6 +5390,8 @@ static int vq_alloc(int *lead_out, int yuv_mode) {
         g_app.vq_warm_target = lead;
         InterlockedExchange(&g_app.vq_warm_ok, 0);
         g_app.vq_warm_deadline = GetTickCount() + vq_warm_ms();
+        stat_emit("[ ] warm-start armed: target %d frames,"
+                  "hold bound %dms", lead, vq_warm_ms());
     }
     int cap = lead + 2;
     if (yuv_mode) {
@@ -4597,17 +5655,9 @@ static double vq_pace_eff(void) {
     if (vq_sust_n >= 8 && vq_sust_ms > 0.0) return vq_sust_ms;
     return vq_pace_ms;
 }
-/* pts of the last video sample (the frame
- * budget's content length needs it) */
-static double bt_tl_pts_ms(int idx) {
-    /* pts of video sample idx in ms (audio-clock domain). -1 when
-     * the demuxer cannot answer (non-MP4 / out of range). */
-    if (!g_app.mp4 || !g_app.video_track ||
-        g_app.video_track->type != MP4_TRACK_VIDEO) return -1.0;
-    double v = mp4_sample_pts_ms(g_app.mp4, g_app.video_track, idx);
-    return v < 0 ? -1.0 : (double)v;
-}
-
+static double bt_tl_pts_ms(int idx);   /* fwd (defined with the AVSYNC
+ * ledger): budget needs the
+                                        * last sample's PTS */
 /* the stream's real-time frame budget (1000/fps), 0 unknown. */
 static double vq_frame_budget_ms(void) {
     /* the static cache latched the FIRST
@@ -4853,6 +5903,8 @@ static void hold_release_safe(void) {
      * the grind in silence and resumes A/V together at the landing.
      * Audio-only / un-armed sessions take the early return above and
      * are unchanged. */
+    stat_emit("seek hold kept at commit (silent decode,"
+              "release on landing/budget)");
 }
 
 /* scrub-reset ownership: the UI thread must NEVER block on the
@@ -4880,7 +5932,33 @@ static volatile LONG g_dev_reset_pending = 0;
  * block in AudioFillThread). -1 = none. */
 static volatile LONG g_hold_expired_gen = -1;
 
+#ifdef Z_DEBUG
+/* S1150 ( hunt): post-seek invariant probe (BRAN_SEEKASSERT=1).
+ * SeekCommit stamps the committed target + gen; the video thread's
+ * trace block verifies the master clock stays ON the committed timeline
+ * (held at target, or advancing at <= speed x wall from it) and that
+ * the audible position tracks the clock once the hold is gone. Any
+ * sustained violation ZLOGs an SASSERT line -- the repro signature of
+ * the "audio stays minutes ahead when seeking" field bug. Benign races
+ * by design (aligned 64-bit stores, UI-writer/video-reader). */
+static volatile int64_t g_dbg_commit_smp = -1;  /* last commit (samples) */
+static volatile DWORD  g_dbg_commit_tick = 0;
+static volatile int64_t g_dbg_commit_gen = -1;
+#endif
 
+#ifdef BRAN_TELEM
+/* playback counters (bumped by vq_present below, the resync
+ * path, the submit-full retry and the pass census -- all declared*/
+static int64_t bt_late_drops, bt_resyncs, bt_submit_full_seen;
+static int64_t bt_vq_occ[65];      /* vq_count census per pass */
+static int64_t bt_passes;
+/* / the honest skip ledger -- rank-space counters
+ * (see vq_present). emissions = h264 pushes (one per decoder output
+ * frame); multi = silently multi-consumed frames; glide_saved =
+ * frames the pacing painted instead. The exit line reports
+ * them next to the paints so a skip report needs no special run. */
+static int64_t bt_s280_emissions, bt_s285_multi, bt_s285_glide_saved;
+#endif
 /* dead-slot paint refusals -- OUTSIDE the telem guard:
  * the paint path increments it in every build (ship too), so the
  * net can never be compiled out. */
@@ -4984,7 +6062,12 @@ static void chase_disarm(const char *why) {
     /* resume the device FIRST so the ledger below includes the still-
      * open pause interval (chase_audio_set accumulates on resume) */
     chase_audio_set(0);
-        g_chase_active = 0;
+    if (g_chase_active)
+        stat_emit("[CHASE] disarmed (%s) arms=%d resumes=%d "
+                  "audio_paused=%.1fs",
+                  why, g_chase_arms, g_chase_resumes,
+                  g_chase_paused_ms_total / 1000.0);
+    g_chase_active = 0;
     g_chase_sticky = 0;
     g_chase_lag_since = 0;
     g_chase_caught_since = 0;
@@ -5044,6 +6127,7 @@ static int   vq_nentropy;        /* map-needed, not pixel-needed */
 #define SEEKPLAN_MAX_SAMPLES 4096
 #define SEEKPLAN_MAX_STACKED 16    /* frames per sample (av1scan cap) */
 
+static void stat_emit(const char *fmt, ...);   /* fwd: def below */
 
 static void seekscan_shutdown(void) {
     if (g_seekscan) av1scan_destroy(g_seekscan);
@@ -5063,6 +6147,9 @@ static void seekscan_init(const uint8_t *av1c, size_t size) {
     g_seekscan = av1scan_create(av1c, size);
     g_plan_scan = g_seekscan ? av1scan_create(av1c, size) : NULL;
     g_shadow_ok = (g_seekscan && g_plan_scan) ? 1 : 0;
+    ZLOG("seekplan: av1scan %s ( closure %s)",
+         g_seekscan ? "ready" : "n/a (no av1C seq)",
+         g_shadow_ok ? "armed" : "disabled");
 }
 /* Mirror one INGESTED sample into the shadow (call only when the live
  * decoder actually consumed it -- a foundry FULL retry must not scan
@@ -5199,6 +6286,10 @@ static int seek_closure_arm(int lo, int T, int wend) {
     vq_skip_gen = (int64_t)g_app.seek_gen;
     vq_nfull = nfull;
     vq_nentropy = nent;
+    stat_emit("seekclosure: kf=%d target=%d window=%d grind=%d "
+              "(full %d, entropy %d, skip %d = %d%%)", lo, T, wend - T,
+              nfull + nent, nfull, nent, skip,
+              span ? skip * 100 / span : 0);
     return skip;
 }
 
@@ -5210,6 +6301,9 @@ static DWORD g_anim_last_active; /* last anim/input tick */
  * loop owns the UI thread (either the move or the resize form). */
 static volatile int g_sizemove_active;
 static volatile DWORD g_sizemove_last;
+/* (round 8: the round-7 g_drag_seed flag is RETIRED with the
+ * frozen-canvas drag present -- the drag paints the full live body
+ * from its first step again, so there is no frozen canvas to seed.) */
 static void anim_input_ping(void) {   /* input re-arms the 16ms
                                        * animation timer immediately */
     g_anim_last_active = GetTickCount();
@@ -5325,9 +6419,17 @@ static int vq_present(int disp) {
             !seek_owned) {
             vq_glass_grind = 1;
             vq_glass_arms++;
+            stat_emit("[ ] glass-starve grind ARMED: glass %df"
+                      "behind clock (last paint f%d, disp f%d), "
+                      "silent-run %d -- decimated previews until the "
+                      "glass recovers",
+                      glass_lag, vq_paint_smp, disp, vq_silent_run);
         } else if (vq_glass_grind &&
                    (thr <= 0 || glass_lag <= VQ_GLASS_HYST)) {
             vq_glass_grind = 0;
+            stat_emit("[ ] glass-starve grind DISARMED: glass %df"
+                      "behind clock, %lld preview paints this arm",
+                      glass_lag, vq_glass_paints);
             vq_glass_paints = 0;
         } else if (vq_glass_grind && seek_owned) {
             vq_glass_grind = 0;   /* a seek took the screen: stand
@@ -5400,6 +6502,20 @@ static int vq_present(int disp) {
                                 kf_paint,
                                 seek_prev_on,
                                 g_chase_active);
+#ifdef BRAN_TELEM
+        /* the skip ledger -- honest counters in the
+         * now-true rank space. multi = entries consumed in one pass
+         * beyond the newest (the invisible skip class; chase is the
+         * designed live-edge consume, not a skip); glide = frames
+ * the pacing saved from that fate. */
+        {
+            int cons285 = (ps.count < vq_count)
+                             ? vq_count - ps.count : 0;
+            if (cons285 > 1 && !g_chase_active)
+                bt_s285_multi += cons285 - 1;
+            bt_s285_glide_saved = vq_glide.saved;
+        }
+#endif
     }
     /* every slot the decide consumed is gone -- release its
      * held triple BEFORE publishing the new head. The painted slot
@@ -5449,6 +6565,10 @@ static int vq_present(int disp) {
             * must not serve the latch */
         vq_seek_land_smp = -1;   /* served: the landing frame is on screen */
         vq_seek_land_rank = -1;  
+        sp_on = 0;   /* v1.0.5: the exact landing collapses the
+                     * decode ghost -- the red meets the knob */
+        stat_emit("seek: LANDED frame %d%s", vq_displayed,
+                  g_app.clock_hold_active ? "" : " (hold expired)");
         /*         * the hold armed -- the next scrub tick retargets within
          * 60ms and releasing here made the audio thread wake, do
          * the deferred device reset and start PLAYING a burst of
@@ -5470,6 +6590,9 @@ static int vq_present(int disp) {
     if (act == VQ_PRES_HOLD) return 0;
     g_app.video_cur_idx = vq_sample_of_rank(vq_displayed);   
     if (act == VQ_PRES_SILENT) {
+#ifdef BRAN_TELEM
+        bt_late_drops++;   /* late-valve consume (no paint) */
+#endif
         /* VQ ANOMALY GUARD: a LONG unbroken run of valve drops
          * means the queue's tags have desynchronized from the clock
  * (the foundry bug: after a codec re-create every
@@ -5479,7 +6602,7 @@ static int vq_present(int disp) {
          * drops a burst, then paints on the re-lock; a tag tear
          * drops EVERYTHING forever. >120 consecutive drops with a
          * non-empty queue is a tear: say so, loudly, ONCE per run
-         * of 120 (removed in this public build).
+         * of 120 (stat_emit, always compiled).
  * the on-box log fired this guard 3x
          * on GENUINE overload (the completion straggle storm: head
          * advanced 405->796->1008 between firings while every lag
@@ -5496,6 +6619,24 @@ static int vq_present(int disp) {
                 int head_now = vq_sample_of_rank(head_rank); /* for logs */
                 int tear = (vq_anom_head == head_now) ||
                            (disp > head_rank && disp - head_rank > 200);
+                if (tear)
+                    stat_emit("[VQANOM] %d consecutive late-drops, no "
+                              "paint: queue tag/clock TEAR (head stuck "
+                              "at f%d, disp f%d, count=%d "
+                              "displayed=%d)",
+                              120, head_now, disp, vq_count,
+                              vq_displayed);
+                else
+                    stat_emit("[VQOVERLOAD] %d consecutive late-drops "
+                              "(completion straggle: head f%d advancing, "
+                              "disp f%d, gap %d, glass f%d) --"
+                              "grind %s; if the screen is still moving "
+                              "this is the designed decimated mode",
+                              120, head_now, disp,
+                              disp > head_now ? disp - head_now : 0,
+                              vq_paint_smp,
+                              (vq_grinding || vq_glass_grind)
+                                  ? "armed" : "NOT armed (send log)");
                 vq_anom_head = head_now;
             }
         }
@@ -5552,6 +6693,8 @@ static int vq_present(int disp) {
                             h = (h ^ pp[(size_t)r * cs + c])
                                 * 1099511628211ULL;
                 }
+                stat_emit("painthash s=%d %016llx",
+                          vq_sample_of_rank(vq_smp[vq_head]), h);
             }
         }
     }
@@ -5576,6 +6719,28 @@ static int vq_present(int disp) {
             if (vq_bgra_ser[i] == 0 || vq_bgra_ser[i] <= ack) {
                 si = i; break;
             }
+#ifdef Z_DEBUG
+        /* who feeds the UI. The rig's black-screen run had
+         * bgra=NULL all session while the legacy serial advanced --
+         * tag every branch so the 1Hz witness names the feeder. */
+        s283_vt_tag = (si >= 0) ? 1 : 3;   /* 1=BGRA publish, 3=stall */
+        {
+            static DWORD s283_t = 0;
+            static int s283_pub = 0, s283_stall = 0;
+            if (si >= 0) s283_pub++; else s283_stall++;
+            if (GetTickCount() - s283_t >= 1000) {
+                ZLOG("S283vt: pub=%d stall=%d legacy=%d on=%d "
+                     "stages=%d ser0=%ld ack=%ld ser=%ld bser=%ld",
+                     s283_pub, s283_stall, s283_legacy_n, vq_bgra_on,
+                     vq_bgra_stages, (long)vq_bgra_ser[0],
+                     (long)InterlockedAdd(&vq_bgra_ui_done, 0),
+                     (long)g_app.video_frame_serial,
+                     (long)g_app.video_bgra_serial);
+                s283_t = GetTickCount(); s283_pub = 0;
+                s283_stall = 0; s283_legacy_n = 0;
+            }
+        }
+#endif
         if (si >= 0) {
             uint8_t *st = vq_bgra[si];
             if (vq_fmt[vq_head] == VQ_FMT_YUVH && vq_hy[vq_head]
@@ -5636,6 +6801,9 @@ static int vq_present(int disp) {
             }
         } else {
             bt_bgra_stall++;   /* all stages unacked: legacy path */
+#ifdef Z_DEBUG
+            s283_vt_tag = 3;
+#endif
         }
     }
     EnterCriticalSection(&g_app.video_lock);
@@ -5679,7 +6847,11 @@ static int vq_present(int disp) {
              * fed it. vq_sweep_dead_holds() keeps this branch
              * unreachable in steady state -- this guard is the net. */
             bt_deadslots++;
-                        s269_dead_refusal = 1;   /* no new pixels reached
+            if (bt_deadslots == 1)
+                stat_emit("[VQDEADSLOT] paint refused on a dead ring slot "
+                          "(smp=%d fmt=%d) -- holding last picture",
+                          vq_smp[vq_head], (int)vq_fmt[vq_head]);
+            s269_dead_refusal = 1;   /* no new pixels reached
                                       * the glass; the truth must not
                                       * advance on this return */
         }
@@ -5693,6 +6865,10 @@ static int vq_present(int disp) {
          * compose for a frame that never displayed). */
         if (!s269_dead_refusal)
             g_app.video_pub_smp = vq_sample_of_rank(vq_displayed);
+#ifdef Z_DEBUG
+        s283_vt_tag = 2;   /* legacy convert fed the UI */
+        s283_legacy_n++;
+#endif
     }
     LeaveCriticalSection(&g_app.video_lock);
     if (!s269_dead_refusal) {   /* legacy convert put new
@@ -5711,7 +6887,152 @@ static void vq_cc_log(const av1_cc_t *cc) {
     static int logged = 0;
     if (logged || !cc) return;
     logged = 1;
+    stat_emit("[AV1CC] present color: %s range=%s csp=%d up=%s",
+              cc->legacy
+                  ? "bt601-full(LEGACY TWIN)"
+                  : (cc->r_v == 117489 || cc->r_v == 103206) ? "bt709"
+                                                             : "bt601",
+              cc->y_off ? "limited" : "full", (int)cc->csp,
+              cc->legacy ? "nearest(legacy)"
+                         : cc->nearest ? "nearest" : "bilinear");
 }
+
+/* ---- Video playback thread ----------------------------------------
+ * Decodes video IN SAMPLE ORDER (AV1/H.264 inter prediction depends
+ * on every predecessor frame - jumping straight to the frame at the
+ * clock produces garbage), and displays whichever decoded frame
+ * covers the audio clock. When the clock jumps (seek, or decode fell
+ * behind by > RESYNC frames) the decoder is reset and decoding
+ * restarts from the previous keyframe.
+ * The master clock is waveOutGetPosition(), interpolated with QPC
+ * between driver updates ( servo - see audio_clock_interp); a
+ * snapshot taken at pause onset clamps the clock after resume, so no
+ * driver quirk (position counting while paused) can make video
+ * advance during a pause. */
+/* ------------------------------------------------------------------ */
+/* ---- stat_emit: ALWAYS-COMPILED instrumentation output -------------
+ * The env-gated diagnostics (BRAN_JITTER / BRAN_FRAMEHIST / paint
+ * timing / clock masking) used to print through ZLOG, which compiles
+ * to NOTHING in release builds -- the shipped exe's histograms never
+ * printed a line, so no on-box cadence data ever arrived ( bug).
+ * stat_emit prints unconditionally: OutputDebugString (DebugView) and
+ * a best-effort append to bran_stats.log next to the exe. Line-atomic
+ * via the CRT's per-FILE lock (video + UI threads both report).      */
+/* file-scope handle for the stats log + the close-time
+ * drain. stat_flush() runs on the UI THREAD ONLY (WM_DESTROY) so a
+ * slow or scanned disk can never stall a decode/present thread. */
+static FILE *g_stat_file = NULL;
+static int  g_stat_tried = 0;
+static void stat_flush(void) {
+    if (g_stat_file) {
+        fflush(g_stat_file);
+    }
+}
+
+static void stat_emit(const char *fmt, ...) {
+    char buf[1024];   /* 512 -> 1024 for the [TELEM] report lines */
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    /* session-relative wall-clock prefix on EVERY line. The 
+     * on-box logs proved freezes are invisible without timestamps:
+     * "one frame froze for a whole minute" left no trace because
+     * per-line ordering carried no time axis. GetTickCount is cheap
+     * (~1 call/ns-class) and monotonic across the session. */
+    static DWORD t0 = 0;
+    if (!t0) t0 = GetTickCount();
+    DWORD rel = GetTickCount() - t0;
+    char line[1100];
+    _snprintf(line, sizeof line, "[%6u.%02us] %s",
+              (unsigned)(rel / 1000),
+              (unsigned)((rel % 1000) / 10), buf);
+    /* OutputDebugStringA is env-gated now (BRAN_ODS=1).
+     * It is a THIRD-PARTY surface: attached debuggers, DebugView and
+     * hooking/overlay software can make it block for milliseconds per
+     * call -- and it ran TWICE PER LINE, always compiled in, including
+     * from the video thread during freeze reporting (right when the
+     * box is struggling). DebugView users opt in with the env var;
+     * the log file below remains always-on. */
+    static int ods_on = -1;
+    if (ods_on < 0)
+        ods_on = getenv("BRAN_ODS") ? 1 : 0;
+    if (ods_on) {
+        OutputDebugStringA(line);
+        OutputDebugStringA("\n");
+    }
+    /* the per-line fflush was a SYNCHRONOUS DISK WRITE
+     * from the emitting playback thread (ROLLUP/FREEZE lines come
+     * from the video thread). On a box where antivirus/indexers/
+     * sync tools hold the file for scanning, that is a decode stall
+     * from OUTSIDE the decoder -- exactly the third-party lag class
+     * (32KB setvbuf): fprintf copies into the CRT buffer under the
+     * FILE lock (line-atomic); the OS write happens only when the
+     * buffer fills (~500 lines) or stat_flush() runs at close. */
+    if (!g_stat_tried) {
+        g_stat_tried = 1;
+        char path[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH - 24);
+        if (n > 0 && n < MAX_PATH - 24) {
+            char *sl = strrchr(path, '\\');
+            if (sl) {
+                strcpy(sl + 1, "bran_stats.log");
+                g_stat_file = fopen(path, "a");
+                if (g_stat_file) {
+                    SYSTEMTIME st;
+                    GetLocalTime(&st);
+                    setvbuf(g_stat_file, NULL, _IOFBF, 32768);
+                    fprintf(g_stat_file, "==== BranPlayer session %04d-%02d-%02d %02d:%02d:%02d ====\n",
+                            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                }
+            }
+        }
+    }
+    if (g_stat_file)
+        fprintf(g_stat_file, "%s\n", line);
+}
+
+
+/* deep-telemetry master switch. Compiled in with -DBRAN_TELEM
+ * (the shipped build); BRAN_TELEM=0 disables at runtime. Defined
+ * HERE (before every consumer: fh/jtr/pnt latches, the sampler, the
+ * frame-line enrichment, the EOF report). */
+#ifdef BRAN_TELEM
+static int telem_on(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("BRAN_TELEM");
+        cached = (e && *e && !strcmp(e, "0")) ? 0 : 1;
+    }
+    return cached;
+}
+/* (the playback counters live just above vq_present) */
+#else
+#define telem_on() 0
+#endif
+
+/*
+ * "[DECODE] <file> - Frame <n> decoded in <ms>ms" for EVERY video
+ * frame decode, streamed live (stat_emit = bran_stats.log append +
+ * env setup; BRAN_DECODE_LOG=0 disables. Sample index = MP4 video
+ * sample number (0-based), matching the seek/frame-step numbering. */
+static int declog_on(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("BRAN_DECODE_LOG");
+        cached = (e && *e && !strcmp(e, "0")) ? 0 : 1;
+    }
+    return cached;
+}
+
+static const char *declog_basename(const char *p) {
+    if (!p || !*p) return "video";
+    const char *b = strrchr(p, '\\');
+    const char *f = strrchr(p, '/');
+    if (f > b) b = f;
+    return b ? b + 1 : p;
+}
+
 /* physical core count (logical cpus overstates decode
  * throughput on HT / P+E hybrid boxes; the on-box log runs at
  * ~single-core speed on spikes, so topology is now first-class
@@ -5732,6 +7053,24 @@ static int bran_phys_cores(void) {
     free(buf);
     return cores;
 }
+
+/* nf = frames decoded inside this sample (altref pyramids
+ * stack hidden frames; >1 gets a " (Nf)" suffix so a 284ms spike
+ * reads as 5 frames x ~57ms, not one mystery frame). */
+static void declog_frame(int sample_idx, double ms, int nf) {
+    if (!declog_on()) return;
+    const char *fn = "video";
+    if (g_app.playlist.files && g_app.playlist.current >= 0 &&
+        g_app.playlist.current < g_app.playlist.count)
+        fn = declog_basename(g_app.playlist.files[g_app.playlist.current]);
+    if (nf > 1)
+        stat_emit("[DECODE] %s - Frame %d decoded in %.2fms (%df)",
+                  fn, sample_idx, ms, nf);
+    else
+        stat_emit("[DECODE] %s - Frame %d decoded in %.2fms",
+                  fn, sample_idx, ms);
+}
+
 /* BRAN_FRAMEHIST=1: per-frame AV1 decode-time histogram. */
 /* Records the wall time of every av1dec_decode_frame call during     */
 /* playback and prints count/mean/percentiles/worst plus the         */
@@ -5739,6 +7078,51 @@ static int bran_phys_cores(void) {
 /* defaults to 33.3ms (BRAN_FHBUDGET=ms overrides; use 16.7 for      */
 /* 60fps content). Decode path itself is untouched.                  */
 /* ------------------------------------------------------------------ */
+#define FH_CAP 65536
+static double fh_ms[FH_CAP];
+static int    fh_idx[FH_CAP];
+static int    fh_n = 0;
+static int    fh_on = -1;          /* env latch */
+static void fh_record(int sample_idx, double ms) {
+    if (fh_on < 0) fh_on = telem_on() ? 1 : (getenv("BRAN_FRAMEHIST") ? 1 : 0);
+    if (!fh_on) return;
+    if (fh_n < FH_CAP) { fh_ms[fh_n] = ms; fh_idx[fh_n] = sample_idx; fh_n++; }
+}
+static int fh_dbl_cmp(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static void fh_report(void) {
+    if (fh_on < 0) fh_on = telem_on() ? 1 : (getenv("BRAN_FRAMEHIST") ? 1 : 0);
+    if (!fh_on || fh_n < 2) return;
+    double budget = 33.3;
+    const char *be = getenv("BRAN_FHBUDGET");
+    if (be && *be) budget = atof(be);
+    double *s = malloc((size_t)fh_n * sizeof(double));
+    if (!s) return;
+    memcpy(s, fh_ms, (size_t)fh_n * sizeof(double));
+    qsort(s, fh_n, sizeof(double), fh_dbl_cmp);
+    double sum = 0; int over = 0;
+    for (int i = 0; i < fh_n; i++) { sum += fh_ms[i]; if (fh_ms[i] > budget) over++; }
+    stat_emit("framehist: n=%d mean=%.1fms p50=%.1f p90=%.1f p99=%.1f "
+         "max=%.1f over%.1fms=%d (%.1f%%)",
+         fh_n, sum / fh_n, s[fh_n / 2], s[(fh_n * 9) / 10],
+         s[fh_n - 1 - (fh_n / 100 > 0 ? fh_n / 100 : 0)], s[fh_n - 1],
+         budget, over, 100.0 * over / fh_n);
+    /* top-8 worst samples (by recorded time) */
+    for (int k = 0; k < 8; k++) {
+        int bi = -1;
+        for (int i = 0; i < fh_n; i++)
+            if (bi < 0 || fh_ms[i] > fh_ms[bi]) bi = i;
+        if (bi < 0 || fh_ms[bi] <= 0) break;
+        stat_emit("framehist: worst#%d sample=%d %.1fms", k + 1,
+             fh_idx[bi], fh_ms[bi]);
+        fh_ms[bi] = -1.0;   /* consumed */
+    }
+    free(s);
+    fh_n = 0;   /* reset: next track re-records */
+}
+
 /* ---- interpolated audio master clock ------------------------
  * waveOutGetPosition advances in staircase steps of the audio-engine
  * period (~10ms on most drivers). Feeding the raw staircase into the
@@ -5959,6 +7343,13 @@ static int wguard_check(int64_t rate) {
          * of queued, still-audible content forward. Keep it as
          * on-box telemetry (one line per event, then disarm so it
          * cannot re-log the same fallen axis every pass). */
+        ZLOG("word rebase %lld -> %lld observed (detected"
+             "post- or audio-first; the video guard owns the"
+             "re-anchor)",
+             (long long)g_wguard_word, (long long)w);
+        stat_emit("word rebase %lld -> %lld observed"
+                  "(video guard owns recovery)",
+                  (long long)g_wguard_word, (long long)w);
         wguard_disarm();
         return 0;
     }
@@ -6044,6 +7435,42 @@ static void slp_reset(void) {
  * origin after a reset). */
 static void slp_submit(int slot, int64_t dev_hint, int64_t dev_n,
                        int64_t con_a, int64_t con_n) {
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    /* BRAN_SLTRACE=1 -- every ledger entry on the
+     * log, the ground-truth timeline of WHAT CONTENT the device was
+     * told to play at which device offset. The mp3 seek-splice hunt:
+     * a splice = two entries whose content spans disagree with the
+     * device axis progression (a jump backward, a skip, or a stale
+     * region re-served after a retrace).
+ * BRAN_SLFILE=<path> -- the same trace to a plain
+     * file, so SHIP-TIMING rig runs (ZLOG compiled out) keep the full
+     * ledger ground truth. */
+    {
+        static int s252_on = -1;
+        if (s252_on < 0) s252_on = getenv("BRAN_SLTRACE") ? 1 : 0;
+        if (s252_on)
+            ZLOG("SLTRACE: submit slot=%d dev_hint=%lld dev_n=%lld "
+                 "con=[%lld..%lld) gen=%d cur=%lld",
+                 slot, (long long)dev_hint, (long long)dev_n,
+                 (long long)con_a, (long long)(con_a + con_n),
+                 (int)g_app.seek_gen,
+                 (long long)g_app.current_sample);
+        static FILE *s252f = (FILE *)1;
+        if ((FILE *)s252f == (FILE *)1) {
+            const char *sp = getenv("BRAN_SLFILE");
+            s252f = (sp && *sp) ? fopen(sp, "wb") : NULL;
+        }
+        if (s252f)
+            fprintf(s252f,
+                    "SLTRACE: submit slot=%d dev_hint=%lld dev_n=%lld "
+                    "con=[%lld..%lld) gen=%d cur=%lld\n",
+                    slot, (long long)dev_hint, (long long)dev_n,
+                    (long long)con_a, (long long)(con_a + con_n),
+                    (int)g_app.seek_gen,
+                    (long long)g_app.current_sample),
+            fflush(s252f);
+    }
+#endif
     EnterCriticalSection(&g_sl_cs);
     sl_submit(&g_sl, slot, dev_hint, dev_n, con_a, con_n);
     LeaveCriticalSection(&g_sl_cs);
@@ -6110,6 +7537,9 @@ static int quirksim2_active(void) {
         if (qn - qs2_t0 < qs2_at_ms) return 0;
         qs2_fired = 1;
         qs2_fire = qn;
+        ZLOG("QUIRKSIM2: FIRED (mode %d at %lums, param %lums, "
+             "win %lums)", qs2_mode, qs2_at_ms, qs2_param_ms,
+             qs2_win_ms);
     }
     return (qn - qs2_fire < qs2_win_ms) ? 1 : 0;
 }
@@ -6216,6 +7646,8 @@ static void SpeedTrimRebase(void) {
         ? (int64_t)g_app.audio_sample_count
         : (int64_t)(g_app.total_samples > 0 ? g_app.total_samples : 0);
     if (hi > 0 && c > hi) c = hi;
+    ZLOG("speed: trim re-anchor at content %lld (speed %.2fx)",
+         (long long)c, speed_effective());
     g_app.current_sample = (int)c;
     g_app.wave_clock_base = (int)c;
     slp_reset();
@@ -6262,6 +7694,7 @@ static void SetPlaybackSpeed(double s) {
         return;
     }
     g_app.playback_speed = s;
+    ZLOG("speed: set %.2fx", s);
     speed_commit();
 }
 
@@ -6272,6 +7705,84 @@ static void SetPlaybackSpeed(double s) {
  * and reports count/mean/percentiles plus the worst gaps at track
  * end. A staircase audio clock shows up as a bimodal ~30/40ms
  * distribution at 30fps; a healthy clock reads a tight ~33.3ms.   */
+static double jtr_ms[FH_CAP];
+static int    jtr_idx[FH_CAP];
+static int    jtr_n = 0;
+static int    jtr_on = -1;
+static double jtr_last = 0.0;      /* QPC sec of last paint */
+static int    jtr_last_smp = -1;
+/* LOG2: freeze-event hook, defined with the timeline module
+ * below (after BT_FRAMES/bt_sys declarations). jtr_mark calls it
+ * on every present-gap >= 100ms so the event lands IN the log with
+ * its moment's playback state, not only in the EOF top-8. */
+#ifdef BRAN_TELEM
+static void bt_tl_freeze_hook(double gap_ms, int after_sample);
+/* the >= 500ms companion of the freeze hook --
+ * DEFINED with the timeline module below (after the bt_tl struct,
+ * like bt_tl_freeze_hook's definition); jtr_mark calls it through
+ * this forward declaration on every present-gap >= 500ms. */
+static void bt_tl_stall_hook(double gap_ms, int after_sample);
+#endif
+
+static void jtr_mark(int disp) {
+    if (jtr_on < 0) jtr_on = telem_on() ? 1 : (getenv("BRAN_JITTER") ? 1 : 0);
+    if (!jtr_on) return;
+    double now = ac_qpc_sec();
+    if (jtr_last > 0.0 && now > jtr_last) {
+        double gap_s = now - jtr_last;
+        if (gap_s >= 0.500) {
+            /* not cadence -- a STALL. Out of the
+             * histogram (that boundary is correct), INTO the stall
+ * ledger with hold-vs-starve classification. The 
+             * log froze the screen 10s and the freeze ledger never
+             * saw any of it; these gaps are exactly the ones the*/
+#ifdef BRAN_TELEM
+            if (telem_on())
+                bt_tl_stall_hook(gap_s * 1000.0, jtr_last_smp);
+#endif
+        } else if (jtr_n < FH_CAP) {
+            jtr_ms[jtr_n] = gap_s * 1000.0;
+            jtr_idx[jtr_n] = jtr_last_smp;
+            jtr_n++;
+#ifdef BRAN_TELEM
+            /* LOG2: freeze events are FIRST-CLASS log lines now --
+             * the [FREEZE] entry prints immediately with the playback
+             * state at the moment the gap closed (same thread: the
+             * video thread's present step). */
+            if (telem_on() && jtr_ms[jtr_n - 1] >= 100.0)
+                bt_tl_freeze_hook(jtr_ms[jtr_n - 1], jtr_last_smp);
+#endif
+        }
+    }
+    jtr_last = now;
+    jtr_last_smp = disp;
+}
+static void jtr_report(void) {
+    if (jtr_on < 0) jtr_on = telem_on() ? 1 : (getenv("BRAN_JITTER") ? 1 : 0);
+    if (!jtr_on || jtr_n < 2) { jtr_n = 0; jtr_last = 0.0; return; }
+    double *s = malloc((size_t)jtr_n * sizeof(double));
+    if (!s) return;
+    memcpy(s, jtr_ms, (size_t)jtr_n * sizeof(double));
+    qsort(s, jtr_n, sizeof(double), fh_dbl_cmp);
+    double sum = 0;
+    for (int i = 0; i < jtr_n; i++) sum += jtr_ms[i];
+    stat_emit("jitter: n=%d mean=%.2fms p1=%.2f p50=%.2f p99=%.2f max=%.2f",
+         jtr_n, sum / jtr_n, s[jtr_n / 100], s[jtr_n / 2],
+         s[jtr_n - 1 - (jtr_n / 100 > 0 ? jtr_n / 100 : 0)], s[jtr_n - 1]);
+    for (int k = 0; k < 8; k++) {
+        int bi = -1;
+        for (int i = 0; i < jtr_n; i++)
+            if (bi < 0 || jtr_ms[i] > jtr_ms[bi]) bi = i;
+        if (bi < 0 || jtr_ms[bi] <= 0) break;
+        stat_emit("jitter: worst#%d after-sample=%d %.2fms", k + 1,
+             jtr_idx[bi], jtr_ms[bi]);
+        jtr_ms[bi] = -1.0;
+    }
+    free(s);
+    jtr_n = 0;
+    jtr_last = 0.0;
+}
+
 /* ---- BRAN_PAINTMS=1: UI-thread paint-cost histogram -----------------
  * BRAN_JITTER measures the PRESENT decision (PostMessage time) - the
  * wrong end of the pipe when the UI thread is the bottleneck. This
@@ -6279,6 +7790,31 @@ static void SetPlaybackSpeed(double s) {
  * present work: blit + overlays) so a saturated paint path finally
  * shows up in the numbers: at 30fps the p99 must stay comfortably
  * under 33ms or frames get coalesced (skipped) by WM_PAINT.     */
+static double pnt_ms[FH_CAP];
+static int    pnt_n = 0;
+static int    pnt_on = -1;
+static void pnt_record(double ms) {
+    if (pnt_on < 0) pnt_on = telem_on() ? 1 : (getenv("BRAN_PAINTMS") ? 1 : 0);
+    if (!pnt_on) return;
+    if (pnt_n < FH_CAP) { pnt_ms[pnt_n] = ms; pnt_n++; }
+}
+static void paint_report(void) {
+    if (pnt_on < 0) pnt_on = telem_on() ? 1 : (getenv("BRAN_PAINTMS") ? 1 : 0);
+    if (!pnt_on || pnt_n < 2) { pnt_n = 0; return; }
+    double *s = malloc((size_t)pnt_n * sizeof(double));
+    if (!s) { pnt_n = 0; return; }
+    memcpy(s, pnt_ms, (size_t)pnt_n * sizeof(double));
+    qsort(s, pnt_n, sizeof(double), fh_dbl_cmp);
+    double sum = 0;
+    for (int i = 0; i < pnt_n; i++) sum += pnt_ms[i];
+    stat_emit("paintms: n=%d mean=%.2fms p50=%.2f p90=%.2f p99=%.2f max=%.2f",
+              pnt_n, sum / pnt_n, s[pnt_n / 2], s[(pnt_n * 9) / 10],
+              s[pnt_n - 1 - (pnt_n / 100 > 0 ? pnt_n / 100 : 0)],
+              s[pnt_n - 1]);
+    free(s);
+    pnt_n = 0;
+}
+
 /* ---- present helpers -----------------------------------------
  * Extracted from VideoThreadProc so the between-OBUs progress hook
  * (av1dec_set_obu_hook) can run the SAME clock->disp->present
@@ -6295,10 +7831,1492 @@ static int   vq_live = 0;         /* vq ring allocated (mirror of vq_ok) */
 /* stage split per frame, foundry pipeline occupancy, per-lane        */
 /* utilization, system load / effective core clock / page faults      */
 /* sampled every 500ms, present cadence, and an EOF report that       */
-/* RANKS what to improve. All output is log-only and removed from the public build */
+/* RANKS what to improve. All output goes through stat_emit           */
 /* (bran_stats.log + DebugView). BRAN_TELEM=0 disables at runtime.    */
 /* =================================================================== */
-/* (telemetry is removed from the public build) */
+#ifdef BRAN_TELEM
+#define BT_FRAMES 16384          /* per-frame ring (wall + stages) */
+#define BT_SYSN   512            /* 500ms x 512 = ~4min of samples */
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2          /* GetProcessMemoryInfo -> K32* (kernel32,
+                                  * no psapi.lib needed at link) */
+#endif
+#include <psapi.h>
+#include <intrin.h>              /* __cpuid (CPU brand string) */
+
+/* (telem_on + the playback counters live with stat_emit above) */
+
+/* ---- system sampler: 500ms snapshots from a LOWEST-priority thread */
+typedef struct {
+    double t;                    /* QPC seconds */
+    double sys_load;             /* 0..1 non-idle CPU fraction (all cores) */
+    double our_cores;            /* process CPU time / wall (1.0 = one core */
+    double ghz_run;              /* effective GHz while on-core */
+    int64_t pfaults;             /* cumulative page faults */
+    double wset_mb;              /* working set */
+} bt_sys_t;
+static bt_sys_t bt_sys_ring[BT_SYSN];
+static volatile int bt_sys_n = 0;        /* samples taken (ring idx = n-1) */
+static volatile int bt_sampler_run = 0;
+
+static double bt_qpc_sec(void) {
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+
+static DWORD WINAPI bt_sampler_thread(LPVOID arg) {
+    (void)arg;
+    /* baselines */
+    FILETIME bi1, bk1, bu1;
+    GetSystemTimes(&bi1, &bk1, &bu1);
+    FILETIME pt_c, pt_e, pt_k, pt_u;
+    GetProcessTimes(GetCurrentProcess(), &pt_c, &pt_e, &pt_k, &pt_u);
+    ULONGLONG pc1 = 0;
+    typedef LONG (WINAPI *qpc_t)(HANDLE, ULONGLONG *);
+    qpc_t qpc_fn = (qpc_t)(void *)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "QueryProcessCycleTime");
+    if (qpc_fn) qpc_fn(GetCurrentProcess(), &pc1);
+    int64_t pf1 = 0;
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+        pf1 = pmc.PageFaultCount;
+    double t1 = bt_qpc_sec();
+    ULARGE_INTEGER uk1 = { { pt_k.dwLowDateTime, pt_k.dwHighDateTime } };
+    ULARGE_INTEGER uu1 = { { pt_u.dwLowDateTime, pt_u.dwHighDateTime } };
+    int64_t k1 = (int64_t)uk1.QuadPart, u1 = (int64_t)uu1.QuadPart;
+    ULARGE_INTEGER ik1, is1, iu1;
+    ik1.LowPart = bi1.dwLowDateTime; ik1.HighPart = bi1.dwHighDateTime;
+    is1.LowPart = bk1.dwLowDateTime; is1.HighPart = bk1.dwHighDateTime;
+    iu1.LowPart = bu1.dwLowDateTime; iu1.HighPart = bu1.dwHighDateTime;
+
+    while (__atomic_load_n(&bt_sampler_run, __ATOMIC_ACQUIRE)) {
+        Sleep(500);
+        if (!__atomic_load_n(&bt_sampler_run, __ATOMIC_ACQUIRE)) break;
+        FILETIME i2i, k2i, u2i;
+        if (!GetSystemTimes(&i2i, &k2i, &u2i)) continue;
+        FILETIME pt_c2, pt_e2, pt_k2, pt_u2;
+        if (!GetProcessTimes(GetCurrentProcess(), &pt_c2, &pt_e2,
+                             &pt_k2, &pt_u2)) continue;
+        ULARGE_INTEGER ik2, is2, iu2, uk2, uu2;
+        ik2.LowPart = i2i.dwLowDateTime; ik2.HighPart = i2i.dwHighDateTime;
+        is2.LowPart = k2i.dwLowDateTime; is2.HighPart = k2i.dwHighDateTime;
+        iu2.LowPart = u2i.dwLowDateTime; iu2.HighPart = u2i.dwHighDateTime;
+        uk2.LowPart = pt_k2.dwLowDateTime; uk2.HighPart = pt_k2.dwHighDateTime;
+        uu2.LowPart = pt_u2.dwLowDateTime; uu2.HighPart = pt_u2.dwHighDateTime;
+        double t2 = bt_qpc_sec();
+        double wall = t2 - t1;
+        if (wall < 1e-3) continue;
+
+        /* system: idle fraction -> non-idle load */
+        double d_idle = (double)(ik2.QuadPart - ik1.QuadPart) * 1e-7;
+        double d_kern = (double)(is2.QuadPart - is1.QuadPart) * 1e-7;
+        double d_user = (double)(iu2.QuadPart - iu1.QuadPart) * 1e-7;
+        double tot = d_kern + d_user;
+        double load = tot > 1e-9 ? 1.0 - d_idle / tot : 0.0;
+        if (load < 0) load = 0; if (load > 1) load = 1;
+
+        /* ours: CPU seconds / wall = cores in use */
+        double ours = ((double)(uk2.QuadPart - k1)
+                       + (double)(uu2.QuadPart - u1)) * 1e-7;
+        double cores = ours / wall;
+
+        /* effective GHz while on-core: retired cycles / cpu seconds.
+ * FIX: the on-box log showed ghz up to 10.85GHz on an
+         * i3-1215U (max turbo 4.4) -- the sampler window sometimes
+         * caught a sliver of CPU time (ours as low as 0.1ms) with a
+         * cycle counter delta dominated by edge bursts. Require a
+         * meaningful CPU-time sample (>= 20ms) and clamp to a sane
+         * ceiling; sub-threshold windows report 0 (unknown) and the
+         * report's min/mean/max already skips those. */
+        double ghz = 0.0;
+        if (qpc_fn) {
+            ULONGLONG pc2 = 0;
+            if (qpc_fn(GetCurrentProcess(), &pc2) && ours >= 2e-2) {
+                ghz = (double)(pc2 - pc1) / ours / 1e9;
+                if (ghz < 0.0) ghz = 0.0;
+                if (ghz > 8.0) ghz = 8.0;
+            }
+            pc1 = pc2;
+        }
+
+        int64_t pf2 = pf1;
+        double ws = 0.0;
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
+            pf2 = pmc.PageFaultCount;
+            ws = pmc.WorkingSetSize / (1024.0 * 1024.0);
+        }
+
+        int i = __sync_fetch_and_add(&bt_sys_n, 1);
+        bt_sys_t *s = &bt_sys_ring[i % BT_SYSN];
+        s->t = t2; s->sys_load = load; s->our_cores = cores;
+        s->ghz_run = ghz; s->pfaults = pf2; s->wset_mb = ws;
+
+        /* advance baselines */
+        ik1 = ik2; is1 = is2; iu1 = iu2; k1 = (int64_t)uk2.QuadPart;
+        u1 = (int64_t)uu2.QuadPart; pf1 = pf2; t1 = t2;
+    }
+    return 0;
+}
+
+/* freshest snapshot (or zeros before the first sample) */
+static bt_sys_t bt_sys_now(void) {
+    int n = __atomic_load_n(&bt_sys_n, __ATOMIC_ACQUIRE);
+    bt_sys_t z = { 0, 0, 0, 0, 0, 0 };
+    if (n <= 0) return z;
+    return bt_sys_ring[(n - 1) % BT_SYSN];
+}
+
+/* ---- per-frame ring (wall + stage split + concurrent sys state) --- */
+static struct {
+    double wall;
+    double lat;
+    double stg[BT_NSTAGES];
+    int64_t tasks, coeffs;
+    double load, ghz;
+    int ftype, tiles, units;
+    int sample;                /* mp4 index (freeze-context dump) */
+} bt_fr[BT_FRAMES];
+static int    bt_fr_n = 0;         /* total frames recorded (ring) */
+static double bt_fr_wall_all = 0;  /* sum of all walls (no cap) */
+
+/* (playback counters bt_late_drops/bt_resyncs/bt_vq_occ/bt_passes are
+ * declared next to telem_on at the top of the file) */
+
+/* track session state */
+static int     bt_track_live = 0;
+static HANDLE  bt_sampler_th = NULL;
+
+/* LOG2 forward decls (the timeline module lives after the
+ * bt_fr/bt_sys declarations; telem_track_start needs the reset) */
+static void bt_tl_reset(void);
+
+static void telem_track_start(void) {
+    if (!telem_on()) return;
+    av1_bt_reset();
+    bt_fr_n = 0; bt_fr_wall_all = 0;
+    bt_late_drops = bt_resyncs = bt_submit_full_seen = 0;
+    bt_s280_emissions = bt_s285_multi = bt_s285_glide_saved = 0;
+    bt_hold_pushes = bt_hold_copies = 0;   
+    bt_deadslots = 0;   
+    memset(bt_vq_occ, 0, sizeof bt_vq_occ);
+    bt_passes = 0;
+    bt_tl_reset();   /* LOG2: timeline instruments */
+    memset(bt_sys_ring, 0, sizeof bt_sys_ring);
+    __atomic_store_n(&bt_sys_n, 0, __ATOMIC_RELEASE);
+    if (!bt_sampler_th) {
+        __atomic_store_n(&bt_sampler_run, 1, __ATOMIC_RELEASE);
+        bt_sampler_th = CreateThread(NULL, 0, bt_sampler_thread, NULL,
+                                     0, NULL);
+        if (bt_sampler_th)
+            SetThreadPriority(bt_sampler_th, THREAD_PRIORITY_LOWEST);
+    }
+    bt_track_live = 1;
+}
+
+static void telem_track_stop(void);
+
+/* [TELEM] header: machine profile (once per playback start) */
+static void telem_emit_header(int vq_lead, int vq_cap) {
+    if (!telem_on()) return;
+    char brand[49] = "";
+    int regs[4];
+    __cpuid(regs, 0x80000000);   /* max extended leaf */
+    if (regs[0] >= 0x80000004) {
+        for (int i = 0; i < 3; i++) {
+            __cpuid(regs, 0x80000002 + i);
+            memcpy(brand + i * 16, regs, 16);
+        }
+    }
+    brand[48] = 0;
+    for (char *p = brand; *p; p++) {   /* trim leading spaces */
+        if (*p != ' ') { memmove(brand, p, strlen(p) + 1); break; }
+    }
+    for (char *p = brand + strlen(brand) - 1; p >= brand && *p == ' '; p--)
+        *p = 0;
+    SYSTEM_POWER_STATUS ps;
+    int have_ps = GetSystemPowerStatus(&ps);
+    LARGE_INTEGER qf;
+    QueryPerformanceFrequency(&qf);
+    stat_emit("[TELEM] " BRAN_PLAYER_VERSION " cpu=\"%s\" qpc=%.1fMHz "
+              "ac=%s batt=%d%% "
+              "ff=%d lanes=%d vq=%d/%d",
+              brand[0] ? brand : "?",
+              qf.QuadPart / 1e6,
+              !have_ps ? "?" :
+              (ps.ACLineStatus == 1 ? "on" :
+               ps.ACLineStatus == 0 ? "off" : "?"),
+              have_ps ? (int)ps.BatteryLifePercent : -1,
+              av1dec_ff_active(),
+              g_app.av1_dec ? av1_tp_pool_workers() : 0,
+              vq_lead, vq_cap);
+    stat_emit("[TELEM] sampler=500ms sys=load,cores,ghz,pf,ws "
+              "stages=chain,p1,gate,recon,deblock,cdef,lr,pix,emit,wrap,est "
+              "( p1 = fused inline decode by default; sym= msac"
+              "symbols)");
+    stat_emit("[TELEM] fmt " BRAN_PLAYER_VERSION ": DECODE+ adds "
+              "est=7.9-est tp=tile-ser "
+              "eob/nz/mv=coef+mvstack census + LONG tag at work>=50ms | "
+              "HEAVY per-frame anatomy >=100ms (BRAN_HEAVY_MS) | ROLLUP "
+              "every 10s (window decode+desync+lag+queue) + ROLLUP2 "
+              "(long-frame census w50/w100/w200/w400 + proc cores + ws "
+              "+ priv + pool ledgers + mapped-file ws trim) | FREEZE "
+              "every >100ms present gap with cause + last-decode "
+              "context | BIGFREEZE >=400ms dumps the last 10 decodes | "
+              "AVSYNC EOF ledger | LADDER+HIST EOF + top-10 freezes + "
+              "RAM/CPU ledgers ( priv= the TaskManager-comparable"
+              "number; vq ring = compact YUV)");
+}
+
+/* stage names for reports */
+static const char *bt_stg_name(int i) {
+    static const char *n[BT_NSTAGES] = {
+        "chain", "p1", "gate", "recon", "deblock", "cdef", "lr",
+        "pix", "emit", "wrap", "est"
+    };
+    return n[i];
+}
+
+#ifdef BRAN_TELEM
+/* ============ LOG2: timeline instruments ======================
+ * The on-box log could tell WHAT a frame cost but not WHERE the
+ * playback stood when it cost it -- the 25s A/V overrun had to be
+ * reconstructed by hand from EOF aggregates. This block adds four
+ * always-on (telem build) timeline instruments:
+ *
+ *   [ROLLUP]  every 10s of wall: window decode stats + live on-screen
+ *             desync + decode lag + queue starvation + drop/snap
+ *             deltas -- the "where did the 25 seconds go" curve.
+ *   [FREEZE]  every present-gap > BRAN_FREEZE_MS (100): the gap + the
+ *             playback state at the moment it closed (desync, lag,
+ *             queue depth, load, ghz).
+ *   [HEAVY]   every sample over BRAN_HEAVY_MS (150): the full anatomy
+ *             (nodes/tiles/est/tile-serialization/sym/eob/nz/mv)
+ *   [AVSYNC]  EOF ledger: wall vs content, sustained ms/frame, snap/
+ *             drop accounting, freeze total, worst desync moments.
+ *
+ * All state below is written ONLY by the video thread (telem_frame,
+ * the pass hook, jtr_mark all run there) -- plain statics, no locks.*/
+#define BT_ROLL_SEC   10
+#define BT_ROLL_N     2048     /* window work samples (>= 10s*60fps) */
+#define BT_FREEZE_MS  100.0
+#define BT_HEAVY_MS   100.0    /*
+                               * long-frame (>50ms / >100ms) visibility:
+                               * DECODE+ tags every frame >= 50ms with
+                               * LONG and HEAVY prints the full anatomy
+                               * at >= 100 (BRAN_HEAVY_MS still pins). */
+#define BT_BIGFREEZE_MS 400.0 /* deep context dump threshold */
+#define BT_FREEZE_HIST  96    /* freeze-event history (EOF top-10) */
+typedef struct {
+    double t;                  /* seconds into playback */
+    double gap;                /* ms */
+    int    after_f;
+    int    vq, lag;
+    int    cause;              /* 0 queue-dry 1 decode-behind 2 present-stall */
+} bt_frz_t;
+static struct {
+    /* window state */
+    DWORD  t0;                         /* window start tick */
+    int    n;
+    double w[BT_ROLL_N];
+    double ds_min, ds_max, ds_sum; int ds_n;   /* desync ms */
+    double lag_sum; int lag_n;
+    long   vq0, vq_passes;
+    long   drops_base, snaps_base;
+    int    paints;
+    /* window long-frame census (work > 50/100/200/400 ms) */
+    int    w50, w100, w200, w400;
+    /* whole-run desync tracking */
+    double run_ds_min, run_ds_max, run_ds_sum; int run_ds_n;
+    double run_ds_worst_at;            /* tick of run_ds_max */
+    /* freeze accounting (fed by jtr_mark, same thread) */
+    int    freeze_events;
+    double freeze_total_ms;
+    bt_frz_t frz[BT_FREEZE_HIST];      /* ring (index % HIST) */
+    int    frz_n;
+    /* STALL accounting -- present gaps >= 500ms.
+     * The cadence histogram deliberately discards these (they span
+     * pause/seek holds, not frame cadence), which made every
+ * multi-second screen-stall INVISIBLE: the on-box log's
+     * freeze ledger read 1.7s total / max 208ms while the glass sat
+     * still for a 10-second window (paints=0, 324 drops). Stalls
+     * are now first-class: counted, totaled, worst-tracked, and
+     * classified hold-vs-starve at close time. */
+    int    stall_events;
+    int    stall_holds;              /* classified hold (pause/seek) */
+    double stall_total_ms;
+    double stall_starve_ms;          /* total of the starve class */
+    double stall_worst_ms;
+    int    stall_worst_after;
+    /* completion-frontier lag (disp - done_idx)
+     * accumulation + the live glass-lag snapshot. */
+    double lagc_sum; int lagc_n;
+    /* snap accounting (fed by the clock_snap handler) */
+    int    snap_events;
+    long   snap_skip_frames;
+    DWORD  snap_last_tick;
+    /* playback wall bounds */
+    DWORD  play_start, audio_end, video_end;
+    int    audio_tail_seen;
+    /* live snapshot for [FREEZE] context lines (pass hook writes) */
+    double snap_ds, snap_lag;
+    double snap_lagc;   /* completion-frontier lag */
+    double snap_glag;   /* glass lag (disp - last real paint) */
+    int    snap_vq, snap_ld;
+    double snap_ghz;
+    int    snap_disp;
+    /* the decode the video thread LAST logged (FREEZE context) */
+    double snap_lastwork;
+    int    snap_lastf;
+} bt_tl;
+
+static double bt_tl_pts_ms(int idx) {
+    /* pts of video sample idx in ms (audio-clock domain). -1 when
+     * the demuxer cannot answer (non-MP4 / out of range). */
+    if (!g_app.mp4 || !g_app.video_track ||
+        g_app.video_track->type != MP4_TRACK_VIDEO) return -1.0;
+    double v = mp4_sample_pts_ms(g_app.mp4, g_app.video_track, idx);
+    return v < 0 ? -1.0 : (double)v;
+}
+
+static void bt_tl_reset(void) {
+    memset(&bt_tl, 0, sizeof bt_tl);
+    bt_tl.t0 = GetTickCount();
+    bt_tl.play_start = bt_tl.t0;
+    bt_tl.run_ds_min = 1e30;
+    bt_tl.run_ds_max = -1e30;
+    bt_tl.ds_min = 1e30;
+    bt_tl.ds_max = -1e30;
+    bt_tl.drops_base = bt_late_drops;
+    bt_tl.snaps_base = 0;
+    bt_tl.audio_end = bt_tl.video_end = 0;
+    bt_tl.audio_tail_seen = 0;
+}
+
+static void bt_tl_rollup_flush(int final) {
+    DWORD now = GetTickCount();
+    double span = (double)(now - bt_tl.t0);
+    if (!final && span < BT_ROLL_SEC * 1000.0) return;
+    /* window percentiles */
+    double p50 = 0, p90 = 0, mx = 0, mean = 0;
+    if (bt_tl.n > 0) {
+        int over = 0;
+        for (int i = 0; i < bt_tl.n; i++) {
+            mean += bt_tl.w[i];
+            if (bt_tl.w[i] > 33.3) over++;
+            if (bt_tl.w[i] > mx) mx = bt_tl.w[i];
+        }
+        mean /= bt_tl.n;
+        /* small in-place selection sort for p50/p90 (n <= 2048:
+         * ~1ms worst case, EOF/10s cadence only) */
+        double *s = (double *)_alloca(sizeof(double) * (size_t)bt_tl.n);
+        memcpy(s, bt_tl.w, sizeof(double) * (size_t)bt_tl.n);
+        for (int i = 0; i < bt_tl.n; i++)
+            for (int j = i + 1; j < bt_tl.n; j++)
+                if (s[j] < s[i]) { double t = s[i]; s[i] = s[j]; s[j] = t; }
+        p50 = s[bt_tl.n / 2];
+        p90 = s[(bt_tl.n * 9) / 10];
+        stat_emit("[ROLLUP] t=%.0f-%.0fs dec n=%d mean=%.1f p50=%.1f "
+                  "p90=%.1f max=%.1f",
+                  span / 1000.0 + (final ? 0 : BT_ROLL_SEC),
+                  (double)(now - bt_tl.play_start) / 1000.0,
+                  bt_tl.n, mean, p50, p90, mx);
+        (void)over;
+    } else {
+        stat_emit("[ROLLUP] t=%.0fs dec n=0",
+                  (double)(now - bt_tl.play_start) / 1000.0);
+    }
+    double ds_mean = bt_tl.ds_n ? bt_tl.ds_sum / bt_tl.ds_n : 0;
+    long drops = bt_late_drops - bt_tl.drops_base;
+    /* the three lags, signed correctly. lagf = submit
+     * frontier behind (was inverted-and-misleading); lagc =
+     * completion frontier behind (what the valve feels); glag =
+ * three sit near 0; the storm read lagf~0 while lagc
+     * and glag ran 12-38+. */
+    stat_emit("[ROLLUP+] desync min/mean/max=%.0f/%.0f/%.0fms "
+              "lagf=%.1ff lagc=%.1ff glag=%.1ff vq0=%.0f%% "
+              "vqmean~%d paints=%d drops=%ld "
+              "snaps=%d ld=%d%% ghz~%.2f",
+              bt_tl.ds_n ? bt_tl.ds_min : 0, ds_mean,
+              bt_tl.ds_n ? bt_tl.ds_max : 0,
+              bt_tl.lag_n ? bt_tl.lag_sum / bt_tl.lag_n : 0,
+              bt_tl.lagc_n ? bt_tl.lagc_sum / bt_tl.lagc_n : 0,
+              bt_tl.snap_glag,
+              bt_tl.vq_passes ? 100.0 * bt_tl.vq0 / bt_tl.vq_passes : 0,
+              bt_tl.vq_passes ?
+                  (int)(bt_tl.vq_passes - bt_tl.vq0) : 0, /* nonzero passes */
+              bt_tl.paints, drops, bt_tl.snap_events - bt_tl.snaps_base,
+              bt_tl.snap_ld, bt_tl.snap_ghz);
+    /* LOG2 [ROLLUP2]: the long-frame census + machine-side cost
+     * of this window -- the "where did the stutter / CPU / RAM go"
+     * companions. w50/w100/w200/w400 = frames whose WORK time broke
+     * the threshold; proc = our process CPU-seconds / wall (cores);
+     * ws = live working set; grid/buf = pooled mi-grids + idle plane
+     * triples (the decoder's two big pools); fulls = foundry
+     * ring-full backpressure events this window. */
+    {
+        bt_sys_t s2 = bt_sys_now();
+        long long fulls_now = bt_submit_full_seen;
+        static long long fulls_prev = 0;
+        long long fulls_d = fulls_now - fulls_prev;
+        fulls_prev = fulls_now;
+        int gpool = av1dec_grid_pool_count();
+        int bpool = g_app.av1_dec ? av1dec_bufpool_count(g_app.av1_dec)
+                                  : 0;
+        /* mapped-file ws trim + private-ws split. The demuxer
+         * faults the file's pages in as it walks the sample table;
+         * those pages are file-backed and free to the OS, but they
+ * inflate WorkingSetSize (the +128MB "creep" in the log).
+         * VirtualUnlock on never-locked mapped pages moves them to the
+         * standby list (documented behavior; returns FALSE with
+         * ERROR_NOT_LOCKED but still trims) -- one syscall per 10s
+         * window, re-faults only on seek. BRAN_MPTRIM=0 disables. */
+        static int mptrim = -1;
+        if (mptrim < 0) {
+            const char *e = getenv("BRAN_MPTRIM");
+            mptrim = (e && atoi(e) == 0) ? 0 : 1;
+        }
+        if (mptrim && g_app.mp4_mapped && g_app.mp4_map_size > 0)
+            VirtualUnlock(g_app.mp4_data, g_app.mp4_map_size);
+        double priv_mb = 0;
+        {
+            PROCESS_MEMORY_COUNTERS_EX pmcx;
+            pmcx.cb = sizeof pmcx;
+            if (GetProcessMemoryInfo(GetCurrentProcess(),
+                                     (PROCESS_MEMORY_COUNTERS *)&pmcx,
+                                     sizeof pmcx) && pmcx.cb >= sizeof pmcx)
+                priv_mb = pmcx.PrivateUsage / (1024.0 * 1024.0);
+        }
+        stat_emit("[ROLLUP2] work>ms 50:%d 100:%d 200:%d 400:%d | "
+                  "proc=%.2fcores ld=%d%% ws=%.0fMB priv=%.0fMB | "
+                  "gridpool=%dx%.1fMB bufpool=%d(~3MB ea) vq=%d/%d "
+                  "fulls=%lld",
+                  bt_tl.w50, bt_tl.w100, bt_tl.w200, bt_tl.w400,
+                  s2.our_cores, (int)(s2.sys_load * 100.0 + 0.5),
+                  s2.wset_mb, priv_mb,
+                  gpool, av1dec_grid_pool_bytes() / 1048576.0,
+                  bpool, vq_count, vq_cap, fulls_d);
+        /* [MEM] census: walk every process heap (the
+         * ground-truth malloc total) + every named big buffer, so the
+         * BRAN_RAM_MB budget story can be audited line by line and
+         * over-budget sinks identified. Telemetry builds only. */
+        {
+            double heap_b = 0; long heap_blocks = 0;
+            {
+                /* big-block histogram alongside the total */
+                size_t big[16]; memset(big, 0, sizeof big);
+                HANDLE heaps[64];
+                int nh = GetProcessHeaps(64, heaps);
+                for (int h = 0; h < nh; h++) {
+                    PROCESS_HEAP_ENTRY ent;
+                    memset(&ent, 0, sizeof ent);
+                    if (!HeapLock(heaps[h])) continue;
+                    while (HeapWalk(heaps[h], &ent)) {
+                        if (ent.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+                            heap_b += (double)ent.cbData;
+                            heap_blocks++;
+                            if (ent.cbData > big[15]) {
+                                big[15] = ent.cbData;
+                                for (int k = 15; k > 0 && big[k] > big[k-1]; k--) {
+                                    size_t t = big[k]; big[k] = big[k-1]; big[k-1] = t;
+                                }
+                            }
+                        }
+                    }
+                    HeapUnlock(heaps[h]);
+                }
+                heap_b /= 1048576.0;
+                stat_emit("[MEMBIG] top16 KB: %zu %zu %zu %zu %zu %zu %zu "
+                          "%zu %zu %zu %zu %zu %zu %zu %zu %zu",
+                          big[0]/1024, big[1]/1024, big[2]/1024, big[3]/1024,
+                          big[4]/1024, big[5]/1024, big[6]/1024, big[7]/1024,
+                          big[8]/1024, big[9]/1024, big[10]/1024, big[11]/1024,
+                          big[12]/1024, big[13]/1024, big[14]/1024,
+                          big[15]/1024);
+            }
+            double av1_inst_mb = g_app.av1_dec
+                ? av1dec_inst_n() * (double)av1dec_t_size() / 1048576.0
+                : 0;
+            double av1_grid_mb = g_app.av1_dec
+                ? av1dec_grid_live_bytes() / 1048576.0 : 0;
+            double av1_buf3_mb = g_app.av1_dec
+                ? av1dec_buf3_live_bytes() / 1048576.0 : 0;
+            double av1_scr_mb  = g_app.av1_dec
+                ? av1dec_scratch_bytes() / 1048576.0 : 0;
+            /* report the ring's LIVE block total (lazy slots),
+             * not cap x slot bytes -- the census must reflect what is
+             * actually committed. */
+            double ring_mb = vq_yuv_mode
+                ? vq_yuv_alloc_n * (double)vq_yuv_bytes / 1048576.0
+                : vq_cap * (double)vq_bytes / 1048576.0;
+            double bgra_mb = vq_bgra_on
+                ? vq_bgra_stages * (double)vq_bgra_bytes / 1048576.0 : 0;
+            double stage_mb = ((vq_yuv_mode ? vq_stage_yuv : vq_stage)
+                               ? (double)(vq_yuv_mode ? vq_yuv_bytes
+                                       : vq_bytes) : 0) / 1048576.0;
+            /* the pcm census reports the
+             * ALLOCATED bytes, not the decode frontier. The old
+             * formula (audio_sample_count x ch x 2) counted the
+             * DECODED TOTAL: on a ring-mode track (whole PCM over
+             * BRAN_RETAIN_MAX_BYTES -- every normal-length AAC/Opus/
+             * MP3 stereo track) the allocation is the fixed
+             * 1<<21-sample ring while the frontier walks to EOF, so
+             * the field log read "pcm=10->26MB and growing" for a
+             * buffer that is flat 8MB the whole session (the RAM-hunt
+             * field report was chasing a census artifact). The
+             * frontier stays visible as pcmfront= so fill progress
+             * is still observable. Retained tracks (< the cap)
+             * report their linear capacity: aac_bg_capacity when the
+             * AAC bg owns it, else total_samples (the exact-size
+             * linear allocs). */
+            double pcm_mb = g_app.audio_ring
+                ? ((double)g_app.audio_ring_mask + 1.0)
+                  * (double)g_app.audio_channels * 2 / 1048576.0
+                : ((double)(g_app.aac_bg_capacity > 0
+                            ? g_app.aac_bg_capacity
+                            : g_app.total_samples)
+                   * (double)g_app.audio_channels * 2 / 1048576.0);
+            double pcmfront_mb = g_app.audio_sample_count
+                * (double)g_app.audio_channels * 2 / 1048576.0;
+            double wave_mb = 16 * (double)g_app.wave_buf_size / 1048576.0;
+            double rgbst_mb = g_app.video_frame_rgb
+                ? (double)g_app.video_width * g_app.video_height * 3
+                  / 1048576.0 : 0;
+            double sc_mb = sc_alloc * (double)vq_yuv_bytes / 1048576.0;
+            double arena_mb = g_app.av1_dec
+                ? av1_rt_arena_pool_bytes() / 1048576.0 : 0;
+            double lfpack_mb = g_app.av1_dec
+                ? av1_lfpack_pool_bytes() / 1048576.0 : 0;
+#ifdef Z_DEBUG
+            bat_report();   /* big-alloc call-site ledger (debug only) */
+#endif
+            stat_emit("[MEM] heap=%.0fMB(%ldblk) | av1: inst=%ld(%.0f) "
+                      "gridL=%ld(%.0f)+idle%d(%.1f) gh=%lld ga=%lld "
+                      "buf3L=%ld(%.0f) idle=%d bh=%lld ba=%lld scr=%.1f "
+                      "| vq: ring=%.0f(%d/%d) holds=%d "
+                      "bgra=%.0f "
+                      "stage=%.1f sc=%.1f(%d) arena=%.1f(%d) "
+                      "lfpack=%.1f(%d) | pcm=%.0f front=%.0f wave=%.1f "
+                      "rgbst=%.1f",
+                      heap_b, heap_blocks,
+                      g_app.av1_dec ? av1dec_inst_n() : 0, av1_inst_mb,
+                      g_app.av1_dec ? av1dec_grid_live_n() : 0,
+                      av1_grid_mb, gpool,
+                      av1dec_grid_pool_bytes() / 1048576.0,
+                      (long long)av1dec_grid_pool_hits(),
+                      (long long)av1dec_grid_allocs(),
+                      g_app.av1_dec ? av1dec_buf3_live_n() : 0,
+                      av1_buf3_mb, bpool,
+                      (long long)av1dec_buf3_pool_hits(),
+                      (long long)av1dec_buf3_allocs(), av1_scr_mb,
+                      ring_mb, vq_yuv_alloc_n, vq_cap, vq_count, bgra_mb, stage_mb, sc_mb, sc_alloc,
+                      arena_mb, av1_rt_arena_pool_count(),
+                      lfpack_mb, av1_lfpack_pool_count(),
+                      pcm_mb, pcmfront_mb, wave_mb, rgbst_mb);
+            /* GDI + USER object counts -- the repeated-drag UI
+ * death ( field report) smells like handle leakage in
+             * the drag/paint cycle; the census now tracks it live. */
+            stat_emit("[GDI] objects=%ld user=%ld",
+                      (long)GetGuiResources(GetCurrentProcess(),
+                                            GR_GDIOBJECTS),
+                      (long)GetGuiResources(GetCurrentProcess(),
+                                            GR_USEROBJECTS));
+        }
+    }
+    /* reset window */
+    bt_tl.t0 = now;
+    bt_tl.n = 0;
+    bt_tl.w50 = bt_tl.w100 = bt_tl.w200 = bt_tl.w400 = 0;
+    bt_tl.ds_min = 1e30; bt_tl.ds_max = -1e30;
+    bt_tl.ds_sum = 0; bt_tl.ds_n = 0;
+    bt_tl.lag_sum = 0; bt_tl.lag_n = 0;
+    bt_tl.vq0 = bt_tl.vq_passes = 0;
+    bt_tl.paints = 0;
+    bt_tl.drops_base = bt_late_drops;
+    bt_tl.snaps_base = bt_tl.snap_events;
+}
+
+/* per-pass hook (video thread, after the present step). ds = live
+ * on-screen desync (audio clock - pts of the LAST PAINTED frame);
+ * when the queue holds a fresh frame the caller passes the painted
+ * index; between paints the last painted index persists. */
+static void bt_tl_pass(int64_t clock_ms, int disp, int dec_idx,
+                       int done_idx, int vq_count, int painted) {
+    (void)painted;
+    if (!bt_tl.play_start) { bt_tl_reset(); }
+    if (!g_app.audio_tail && bt_tl.audio_tail_seen) {
+        /* (defensive: tail flag never un-sets in practice) */
+    }
+    if (g_app.audio_tail && !bt_tl.audio_tail_seen) {
+        bt_tl.audio_tail_seen = 1;
+        bt_tl.audio_end = GetTickCount();
+        stat_emit("[AVSYNC] audio ended at t=%.1fs (video frontier "
+                  "f=%d/%d, desync now %.0fms)",
+                  (double)(bt_tl.audio_end - bt_tl.play_start) / 1000.0,
+                  dec_idx, disp, bt_tl.ds_n ? bt_tl.ds_max : 0);
+    }
+    double pts = bt_tl_pts_ms(vq_sample_of_rank(disp));   
+    if (pts >= 0) {
+        double ds = (double)clock_ms - pts;
+        if (ds < bt_tl.ds_min) bt_tl.ds_min = ds;
+        if (ds > bt_tl.ds_max) bt_tl.ds_max = ds;
+        bt_tl.ds_sum += ds; bt_tl.ds_n++;
+        bt_tl.snap_ds = ds;   /* live value for [FREEZE] context */
+        if (ds < bt_tl.run_ds_min) bt_tl.run_ds_min = ds;
+        if (ds > bt_tl.run_ds_max) {
+            bt_tl.run_ds_max = ds;
+            bt_tl.run_ds_worst_at = GetTickCount();
+        }
+        bt_tl.run_ds_sum += ds; bt_tl.run_ds_n++;
+    }
+    /* lag sign FIXED + the two lags that were
+     * missing. The old code accumulated dec_idx - disp gated on
+     * dec_idx >= disp -- positive only while the SUBMIT frontier
+     * rides AHEAD of the clock (the decode-ahead lead, by design),
+     * and accumulated ZERO when the frontier was actually behind:
+ * every "lag=" in the on-box log was the LEAD, not the
+     * lag, and the FREEZE cause-classifier mislabeled 21s-window
+     * events "queue-dry at frontier" while completions straggled
+     * ~35 frames behind. Frontier lag is now disp - dec_idx
+     * (positive = behind), and two companions are tracked:
+     *   lagc = disp - done_idx  (completion frontier: the frames
+     *         actually available to present -- the number the
+     *         valve feels; the deep node runway can park the SUBMIT
+     *         frontier a second ahead of this)
+     * All three accumulate positive-only into per-window means. */
+    {
+        double lagf = dec_idx >= 0 && disp > dec_idx
+                          ? (double)(disp - dec_idx) : 0.0;
+        double lagc = done_idx >= 0 && disp > done_idx
+                          ? (double)(disp - done_idx) : 0.0;
+        double glag = vq_paint_smp >= 0 && disp > vq_paint_smp
+                          ? (double)(disp - vq_paint_smp) : 0.0;
+        bt_tl.lag_sum += lagf; bt_tl.lag_n++;
+        bt_tl.lagc_sum += lagc; bt_tl.lagc_n++;
+        bt_tl.snap_lag = lagf;
+        bt_tl.snap_lagc = lagc;
+        bt_tl.snap_glag = glag;
+    }
+    bt_tl.vq_passes++;
+    if (vq_count <= 0) bt_tl.vq0++;
+    bt_tl.snap_disp = disp;
+    bt_tl.snap_vq = vq_count;
+    {   /* machine state at this pass (500ms sampler equivalent) */
+        bt_sys_t s = bt_sys_now();
+        bt_tl.snap_ld = (int)(s.sys_load * 100.0 + 0.5);
+        bt_tl.snap_ghz = s.ghz_run;
+    }
+    if (bt_tl.t0 && GetTickCount() - bt_tl.t0 >= BT_ROLL_SEC * 1000)
+        bt_tl_rollup_flush(0);
+}
+
+static void bt_tl_paint(void) { bt_tl.paints++; }
+
+/* the >= 500ms stall hook's DEFINITION (forward-
+ * declared at jtr_mark). Classified by the live player state at
+ * a seek asked for (pause / clock hold / drag / audio tail) vs a
+ * starve the machine caused (clock ran, nothing painted). Same
+ * thread as jtr_mark (the present step), so the state reads are
+ * ordered. */
+static void bt_tl_stall_hook(double gap_ms, int after_sample) {
+    int hold = g_app.is_paused || g_app.clock_hold_active ||
+               g_app.seek_dragging || g_app.audio_tail;
+    bt_tl.stall_events++;
+    bt_tl.stall_total_ms += gap_ms;
+    if (!hold) bt_tl.stall_starve_ms += gap_ms;
+    else bt_tl.stall_holds++;
+    if (gap_ms > bt_tl.stall_worst_ms) {
+        bt_tl.stall_worst_ms = gap_ms;
+        bt_tl.stall_worst_after = after_sample;
+    }
+    stat_emit("[STALL] t=%.1fs gap=%.2fs after-f=%d glass=f%d %s | "
+              "disp=%d vqc=%d ld=%d%%",
+              (double)(GetTickCount() - bt_tl.play_start) / 1000.0,
+              gap_ms / 1000.0, after_sample,
+              vq_paint_smp,
+              hold ? "hold (pause/seek -- expected)"
+                  : "STARVE (clock ran, nothing painted)",
+              bt_tl.snap_disp, bt_tl.snap_vq,
+              bt_tl.snap_ld);
+}
+
+/* jtr_mark's >= 100ms gap -> [FREEZE] line + run-total accounting.
+ * Same thread (video present step). CAUSE-FIX: the on-box log
+ * showed 298 of 314 freezes as "lag=0f vq=1 present-stall: frames
+ * WERE queued" -- vq_count==1 is the frame BEING presented, not a
+ * banked queue (healthy = vq_lead deep); the old classifier treated
+ * vq>=1 as "queued" and mislabeled decode starvation as a paint-side
+ * stall. New rule: LIVE vq_count read (racy int read, benign -- the
+ * decode thread only ever increments/advances it): vq>=2 with a
+ * >100ms gap really does mean frames sat undisplayed (clock/paint
+ * side); vq<=1 means the queue was dry (decode-bound), split by the
+ * frontier lag snapshot for the "behind" vs "at-frontier, nothing
+ * banked" distinction.
+ * the split now keys on the COMPLETION lag
+ * (snap_lagc) -- the submit-frontier lag (snap_lag) reads ~0
+ * whenever the decode-ahead lead parks the frontier ahead of the
+ * clock while completions straggle, which is exactly the 
+ * storm shape the old classifier mislabeled "queue-dry at
+ * frontier". lagc >= 2 = completions are the bottleneck
+ * (decode-behind); lagc < 2 but lagf >= 2 = even the SUBMIT frontier
+ * fell behind (deep stall); both empty = genuinely at-frontier. */
+static void bt_tl_freeze_hook(double gap_ms, int after_sample) {
+    bt_tl.freeze_events++;
+    bt_tl.freeze_total_ms += gap_ms;
+    int vq_now = vq_count;   /* live: snapshot lags up to one pass */
+    int cause;
+    const char *cause_s;
+    if (vq_now >= 2) {
+        cause = 2;
+        cause_s = "present-stall: frames WERE queued (clock/paint side)";
+    } else if (bt_tl.snap_lagc >= 2) {
+        cause = 1;
+        cause_s = "decode-behind: completions straggling, queue EMPTY (decode-bound)";
+    } else if (bt_tl.snap_lag >= 2) {
+        cause = 1;
+        cause_s = "decode-behind: SUBMIT frontier behind too (deep decode stall)";
+    } else {
+        cause = 0;
+        cause_s = "queue-dry: decoder at frontier, nothing banked (decode-bound)";
+    }
+    stat_emit("[FREEZE] t=%.1fs gap=%.0fms after-f=%d desync~%.0fms "
+              "lagf=%.0ff lagc=%.0ff glag=%.0ff vq=%d ld=%d%% ghz~%.2f "
+              "lastdec=f%d %.1fms "
+              "fulls=%lld | %s",
+              (double)(GetTickCount() - bt_tl.play_start) / 1000.0,
+              gap_ms, after_sample, bt_tl.snap_ds, bt_tl.snap_lag,
+              bt_tl.snap_lagc, bt_tl.snap_glag,
+              vq_now, bt_tl.snap_ld, bt_tl.snap_ghz,
+              bt_tl.snap_lastf, bt_tl.snap_lastwork,
+              (long long)bt_submit_full_seen, cause_s);
+    /* history ring for the EOF top-N table */
+    {
+        int h = bt_tl.frz_n % BT_FREEZE_HIST;
+        bt_tl.frz[h].t = (double)(GetTickCount() - bt_tl.play_start)
+                         / 1000.0;
+        bt_tl.frz[h].gap = gap_ms;
+        bt_tl.frz[h].after_f = after_sample;
+        bt_tl.frz[h].vq = vq_now;
+        bt_tl.frz[h].lag = (int)bt_tl.snap_lagc;   /* completion
+                                                   * lag (was the
+                                                   * inverted submit
+                                                   * lead) */
+        bt_tl.frz[h].cause = cause;
+        bt_tl.frz_n++;
+    }
+    /* [BIGFREEZE]: gap >= BT_BIGFREEZE_MS (400) dumps the last
+     * ten decoded frames' WORK + LATENCY from the per-frame ring --
+     * the "what was the decoder doing while the screen sat still"
+     * trace, printed at the moment it closes. This is the line the*/
+    if (gap_ms >= BT_BIGFREEZE_MS) {
+        char ctx[640];
+        int off = 0;
+        int m = bt_fr_n < 10 ? bt_fr_n : 10;
+        for (int k = m; k > 0 && off < 600; k--) {
+            int idx = (bt_fr_n - k + BT_FRAMES) % BT_FRAMES;
+            off += snprintf(ctx + off, sizeof ctx - off,
+                            "f%d:%.0fms(l%.0f) ", bt_fr[idx].sample,
+                            bt_fr[idx].wall, bt_fr[idx].lat);
+        }
+        stat_emit("[BIGFREEZE] t=%.1fs gap=%.0fms after-f=%d -- last "
+                  "%d decodes (work, pipeline-lat): %s| vq=%d lag=%.0ff "
+                  "ds=%.0fms",
+                  (double)(GetTickCount() - bt_tl.play_start) / 1000.0,
+                  gap_ms, after_sample, m, ctx, vq_now, bt_tl.snap_lag,
+                  bt_tl.snap_ds);
+    }
+}
+
+/* EOF ledger: the [AVSYNC] block. Call once when video_done fires. */
+static void bt_tl_avsync_eof(void) {
+    bt_tl.video_end = GetTickCount();
+    if (!bt_tl.play_start) return;
+    double wall = (double)(bt_tl.video_end - bt_tl.play_start) / 1000.0;
+    double content = 0;
+    if (g_app.audio_sample_rate > 0 && g_app.total_samples > 0)
+        content = (double)g_app.total_samples /
+                  (double)g_app.audio_sample_rate;
+    else if (g_app.mp4 && g_app.video_track)
+        content = bt_tl_pts_ms((int)g_app.video_track->sample_count - 1)
+                  / 1000.0 + 0.04;
+    double overrun = wall - content;
+    int n = bt_fr_n > BT_FRAMES ? BT_FRAMES : bt_fr_n;
+    double sustained = n ? bt_fr_wall_all / n : 0;
+    double tail = bt_tl.audio_end ?
+        (double)(bt_tl.video_end - bt_tl.audio_end) / 1000.0 : 0;
+    stat_emit("[AVSYNC] wall=%.1fs content=%.1fs overrun=%+.1fs "
+              "sustained=%.1fms/f (budget %.1f)",
+              wall, content, overrun, sustained,
+              content > 0 ? content * 1000.0 /
+                  (n > 0 ? n : 1) : 0.0);
+    stat_emit("[AVSYNC+] desync final=%.0fms worst=+%.0fms@t=%.0fs "
+              "best=%.0fms mean=%.0fms | tail(video after audio)=%.1fs",
+              bt_tl.run_ds_n ? bt_tl.ds_sum / bt_tl.run_ds_n : 0,
+              bt_tl.run_ds_max > -1e29 ? bt_tl.run_ds_max : 0,
+              (double)(bt_tl.run_ds_worst_at - bt_tl.play_start) / 1000.0,
+              bt_tl.run_ds_min < 1e29 ? bt_tl.run_ds_min : 0,
+              bt_tl.run_ds_n ? bt_tl.run_ds_sum / bt_tl.run_ds_n : 0,
+              tail);
+    stat_emit("[AVSYNC+] snaps=%d skip=%ldf late_drops=%lld "
+              "freeze_events=%d freeze_total=%.1fs",
+              bt_tl.snap_events, bt_tl.snap_skip_frames,
+              (long long)bt_late_drops, bt_tl.freeze_events,
+              bt_tl.freeze_total_ms / 1000.0);
+    /* the honest skip ledger (rank space). emissions
+     * = h264 pushes; paints = real valve paints; multi = frames
+     * silently consumed in multi-consume passes; glide_saved = what
+ * the pacing rescued. On healthy playback multi stays ~0
+     * and paints ~= emissions; a persistent gap is the skip class
+ * the warped counters could never see. */
+    stat_emit("[SKIP] emissions=%lld paints=%lld multi_consumed=%lld "
+              "glide_saved=%lld late_drops=%lld",
+              (long long)bt_s280_emissions,
+              (long long)bt_tl.paints,
+              (long long)bt_s285_multi,
+              (long long)bt_s285_glide_saved,
+              (long long)bt_late_drops);
+    /* the STALL ledger -- the glass-truth companion
+     * the freeze ledger never had. freeze_total counts only the
+     * 100-500ms gaps; stall_total counts every >= 500ms screen-still,
+ * froze the picture while the clock ran). On the on-box
+     * log this line would have read ~10s of starve the freeze ledger
+     * reported as 0. */
+    stat_emit("[STALL] EOF ledger: %d stalls (%d holds), "
+              "total=%.1fs, starve=%.1fs, worst=%.2fs after-f=%d",
+              bt_tl.stall_events, bt_tl.stall_holds,
+              bt_tl.stall_total_ms / 1000.0,
+              bt_tl.stall_starve_ms / 1000.0,
+              bt_tl.stall_worst_ms / 1000.0,
+              bt_tl.stall_worst_after);
+    /* the glass-grind ledger -- arms/paints. arms=0
+     * on an overloaded box means the starve threshold never tripped
+     * (send the log); arms>0 with paints means the screen stayed
+     * live through the storms at the decimated cadence. */
+    stat_emit("[ ] EOF ledger: glass-grind arms=%d, preview paints"
+              "total=%lld, last glass f%d",
+              vq_glass_arms, (long long)vq_glass_paints, vq_paint_smp);
+    /* chase-mode ledger. arms=0 means decode held
+     * realtime through the whole track (or chase never armed) --
+     * the line is still printed so its ABSENCE vs presence is
+     * itself the signal. */
+    stat_emit("[CHASE] EOF arms=%d resumes=%d sticky=%d "
+              "audio_paused_total=%.1fs%s",
+              g_chase_arms, g_chase_resumes, g_chase_sticky,
+              (g_chase_paused_ms_total
+               + (g_chase_paused_at
+                   ? (int64_t)(GetTickCount() - g_chase_paused_at)
+                   : 0)) / 1000.0,
+              (g_chase_paused_at && !g_app.audio_tail)
+                  ? " (STILL PAUSED AT EOF)"
+                  : "");
+    if (content > 0 && overrun > 0.5) {
+        /* METRIC-FIX: "sustained" (work mean) sums PARALLEL LANE
+         * time, so a 2-tile frame decoded by two lanes counts both --
+         * it is an intensity metric, not a wall clock. The true
+         * per-frame wall is wall/n (includes deliberate clock-paced
+         * idling of easy sections); the overrun is the honest
+         * realtime-failure number. Print all three, labeled. */
+        stat_emit("[AVSYNC] READING: video finished %.1fs after audio "
+              "== the overrun above; work=%.1fms/f (lane-sum, parallel "
+              "tiles double-counted) vs wall=%.1fms/f (true, includes "
+              "clock-paced banking) vs budget %.1f -> decode could not "
+              "hold realtime through the heavy clusters and the tail "
+              "drained sequentially. snap skips gave back %.1fs of it.",
+              overrun, sustained, wall * 1000.0 / (n > 0 ? n : 1),
+              content * 1000.0 / (n > 0 ? n : 1),
+              bt_tl.snap_skip_frames * content /
+                  (double)(n > 0 ? n : 1));
+    }
+}
+#endif /* BRAN_TELEM */
+
+/* record one closed sample (video thread, right after declog_frame).
+ *
+ * METRIC CHANGE: the "decoded in X ms" headline and the frame
+ * histogram now report the sample's WORK time -- the sum of its
+ * decode stages (chain + p1 + recon + filters + pix + emit), i.e.
+ * how long decoding THIS frame actually took -- because the 
+ * deep pipeline (up to ~90 in-flight nodes vs 's 14) inflates
+ * the submit-to-ready LATENCY by design (that is the cushion doing
+ * its job) and the latency number is meaningless against the 33ms
+ * budget. The pipeline latency stays visible as lat= on [DECODE+].
+ * gate waits count toward NEITHER (pure dependency stall). */
+static double telem_frame(int sample, double wall) {
+    if (!telem_on() || !bt_track_live) return wall;
+    double ms[BT_NSTAGES];
+    int64_t meta[12];
+    if (!av1_bt_sample_get(sample, ms, meta)) return wall;
+    bt_sys_t s = bt_sys_now();
+    double work = ms[BT_CHAIN] + ms[BT_P1] + ms[BT_RECON] +
+                  ms[BT_DEBLOCK] + ms[BT_CDEF] + ms[BT_LR] +
+                  ms[BT_PIX] + ms[BT_EMIT];
+    int i = bt_fr_n % BT_FRAMES;
+    bt_fr[i].wall = work;          /* budget metric = WORK */
+    bt_fr[i].lat = wall;           /* pipeline latency (freeze ctx) */
+    bt_fr[i].sample = sample;      
+    for (int k = 0; k < BT_NSTAGES; k++) bt_fr[i].stg[k] = ms[k];
+    bt_fr[i].tasks = meta[0]; bt_fr[i].coeffs = meta[1];
+    bt_fr[i].units = (int)meta[3]; bt_fr[i].tiles = (int)meta[4];
+    bt_fr[i].ftype = (int)meta[5];
+    bt_fr[i].load = s.sys_load; bt_fr[i].ghz = s.ghz_run;
+    bt_fr_n++;
+    bt_fr_wall_all += work;
+    /* FREEZE-context snapshot + window long-frame census */
+    bt_tl.snap_lastwork = work;
+    bt_tl.snap_lastf = sample;
+    if (work > 50)  bt_tl.w50++;
+    if (work > 100) bt_tl.w100++;
+    if (work > 200) bt_tl.w200++;
+    if (work > 400) bt_tl.w400++;
+    /* LOG2: window record for the 10s [ROLLUP] */
+    if (bt_tl.n < BT_ROLL_N) bt_tl.w[bt_tl.n++] = work;
+    /* tile-serialization factor = tp1_sum / tp1_max (>1 when
+     * the entropy phase is serialized across tiles; t>1 only). */
+    double tser = (meta[10] > 0) ? (double)meta[9] / (double)meta[10] : 0.0;
+    /* enriched [DECODE] line: stage split + symbols + machine state.
+ * adds: est= mfmv estimation, tp= tile serialization, and
+     * the coef/mv census (eob scan positions / nonzeros / mvstack
+     * calls) -- the oracle-grade anatomy, on-box, per frame. */
+    stat_emit("[DECODE+] f=%d work=%.2fms%s lat=%.2fms | "
+              "c/e/g/r/lf/p/o=%.1f/%.1f/%.1f/"
+              "%.1f/%.1f/%.1f/%.1f est=%.1f tp=%.1f sym=%lldk "
+              "eob=%lldk nz=%lldk mv=%lldk t=%d u=%d "
+              "ghz=%.2f ld=%d%%",
+              sample, work, work >= 50.0 ? " LONG" : "", wall,
+              ms[BT_CHAIN], ms[BT_P1], ms[BT_GATE], ms[BT_RECON],
+              ms[BT_DEBLOCK] + ms[BT_CDEF] + ms[BT_LR],
+              ms[BT_PIX], ms[BT_EMIT], ms[BT_EST], tser,
+              (long long)(meta[0] / 1000),
+              (long long)(meta[6] / 1000),
+              (long long)(meta[7] / 1000),
+              (long long)(meta[8] / 1000),
+              (int)meta[4], (int)meta[3],
+              s.ghz_run > 0.01 ? s.ghz_run : 0.0,
+              (int)(s.sys_load * 100.0 + 0.5));
+    /* LOG2 [HEAVY]: full anatomy on every sample over the*/
+    {
+        static double heavy_ms = -1.0;
+        if (heavy_ms < 0) {
+            const char *e = getenv("BRAN_HEAVY_MS");
+            heavy_ms = (e && *e) ? atof(e) : BT_HEAVY_MS;
+        }
+        if (work >= heavy_ms) {
+            double us_per_sym = meta[0] > 0 ?
+                1000.0 * ms[BT_P1] / (double)meta[0] : 0;
+            double ns_per_eob = meta[6] > 0 ?
+                1e6 * ms[BT_P1] / (double)meta[6] : 0;
+            stat_emit("[HEAVY] f=%d work=%.1fms nodes=%d tiles=%d | "
+                      "chain=%.1f est=%.1f p1=%.1f (tile sum/max="
+                      "%.1f/%.1f ser=%.2f) gate=%.1f recon=%.1f "
+                      "lf=%.1f cdef=%.1f lr=%.1f pix=%.1f emit=%.1f "
+                      "wrap=%.1f | sym=%lld eob=%lld nz=%lld mv=%lld "
+                      "| %.2fus/sym %.0fns/eobpos | ghz=%.2f ld=%d%%",
+                      sample, work, (int)meta[3], (int)meta[4],
+                      ms[BT_CHAIN], ms[BT_EST], ms[BT_P1],
+                      (double)meta[9] / 1000.0, (double)meta[10] / 1000.0,
+                      tser,
+                      ms[BT_GATE], ms[BT_RECON], ms[BT_DEBLOCK],
+                      ms[BT_CDEF], ms[BT_LR], ms[BT_PIX], ms[BT_EMIT],
+                      ms[BT_WRAP],
+                      (long long)meta[0], (long long)meta[6],
+                      (long long)meta[7], (long long)meta[8],
+                      us_per_sym, ns_per_eob,
+                      s.ghz_run > 0.01 ? s.ghz_run : 0.0,
+                      (int)(s.sys_load * 100.0 + 0.5));
+        }
+    }
+    return work;   /* caller: budget metric for declog/framehist */
+}
+
+static int bt_dbl_cmp2(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+typedef struct { double load, wall; } bt_pair_t;
+static int bt_pair_cmp(const void *a, const void *b) {
+    const bt_pair_t *x = (const bt_pair_t *)a, *y = (const bt_pair_t *)b;
+    return x->load < y->load ? -1 : x->load > y->load ? 1 : 0;
+}
+static double bt_pct(double *sorted, int n, int p) {
+    int i = n * p / 100;
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    return sorted[i];
+}
+
+/* EOF mega-report + ranked hints (video thread, before exit) */
+static void telem_report(void) {
+    if (!telem_on() || !bt_track_live) return;
+    bt_track_live = 0;
+
+    /* a stall still OPEN at EOF never closed (no
+     * paint ever followed it) -- the close-time hook cannot see it,
+     * so report it here from the raw jtr timestamp. After the audio
+     * tail the last-frame hold is the NORMAL end shape; before it,
+     * an open gap this large is the "session ended frozen" shape. */
+    if (jtr_last > 0.0 && bt_tl.play_start) {
+        double open_s = ac_qpc_sec() - jtr_last;
+        if (open_s >= 0.5)
+            stat_emit("[STALL] EOF UNCLOSED: last paint %.2fs before "
+                      "exit (after-f=%d) -- %s",
+                      open_s, jtr_last_smp,
+                      g_app.audio_tail
+                          ? "end-of-content hold (normal)"
+                          : "screen still holding BEFORE audio end "
+                            "(starve shape -- send the log)");
+    }
+
+    int n = bt_fr_n > BT_FRAMES ? BT_FRAMES : bt_fr_n;
+    if (n < 8) { stat_emit("[TELEM] EOF n<8 (too little data)"); return; }
+
+    /* ---- frame walls ---- */
+    double *w = malloc((size_t)n * sizeof(double));
+    if (!w) { stat_emit("[TELEM] EOF (report malloc failed)"); return; }
+    for (int i = 0; i < n; i++) w[i] = bt_fr[i].wall;
+    qsort(w, n, sizeof(double), bt_dbl_cmp2);
+    double wsum = 0;
+    for (int i = 0; i < n; i++) wsum += w[i];
+
+    /* ---- stage sums (over the recorded ring) ---- */
+    double stg[BT_NSTAGES]; int64_t calls[BT_NSTAGES];
+    double stg_sum = 0;
+    for (int k = 0; k < BT_NSTAGES; k++) {
+        stg[k] = 0;
+        for (int i = 0; i < n; i++) stg[k] += bt_fr[i].stg[k];
+        stg_sum += stg[k];
+        calls[k] = __atomic_load_n(&g_av1_bt.stg_calls[k],
+                                   __ATOMIC_RELAXED);
+    }
+    int64_t tasks = __atomic_load_n(&g_av1_bt.tasks, __ATOMIC_RELAXED);
+    int64_t coeffs = __atomic_load_n(&g_av1_bt.coeffs, __ATOMIC_RELAXED);
+    int64_t tus = __atomic_load_n(&g_av1_bt.tus, __ATOMIC_RELAXED);
+
+    stat_emit("[TELEM] EOF frames=%d wall_mean=%.1fms p50=%.1f p90=%.1f "
+              "p99=%.1f max=%.1f", n, wsum / n, bt_pct(w, n, 50),
+              bt_pct(w, n, 90), bt_pct(w, n, 99), w[n - 1]);
+
+    /* LOG2: the full ladder + budget share + log-bucket
+     * histogram -- the single line that quantifies "slow" (which
+     * percentile breaches 33.3ms and by how much). */
+    {
+        int over = 0, over2x = 0;
+        for (int i = 0; i < n; i++) {
+            if (w[i] > 33.3) over++;
+            if (w[i] > 66.7) over2x++;
+        }
+        stat_emit("[TELEM] LADDER p1=%.1f p5=%.1f p10=%.1f p25=%.1f "
+                  "p50=%.1f p75=%.1f p90=%.1f p95=%.1f p99=%.1f "
+                  "p99.5=%.1f max=%.1f | >33.3ms=%d (%.1f%%) "
+                  ">66.7ms=%d (%.1f%%) sustained=%.1fms/f",
+                  bt_pct(w, n, 1), bt_pct(w, n, 5), bt_pct(w, n, 10),
+                  bt_pct(w, n, 25), bt_pct(w, n, 50), bt_pct(w, n, 75),
+                  bt_pct(w, n, 90), bt_pct(w, n, 95), bt_pct(w, n, 99),
+                  bt_pct(w, n, 995), w[n - 1],
+                  over, 100.0 * over / n, over2x, 100.0 * over2x / n,
+                  wsum / n);
+        /* log-bucket histogram */
+        static const double bhi[9] =
+            { 8, 16, 33.3, 66.7, 100, 200, 400, 800, 1e30 };
+        long hist[9] = { 0 };
+        for (int i = 0; i < n; i++) {
+            double v = w[i];
+            for (int b = 0; b < 9; b++)
+                if (v <= bhi[b]) { hist[b]++; break; }
+        }
+        stat_emit("[TELEM] HIST <=8:%ld 8-16:%ld 16-33:%ld 33-67:%ld "
+                  "67-100:%ld 100-200:%ld 200-400:%ld 400-800:%ld "
+                  ">800:%ld",
+                  hist[0], hist[1], hist[2], hist[3], hist[4],
+                  hist[5], hist[6], hist[7], hist[8]);
+    }
+
+    /* stage table (share of the summed stage time) */
+    if (stg_sum > 1e-6) {
+        char line[512];
+        int off = 0;
+        for (int k = 0; k < BT_NSTAGES && off < 400; k++) {
+            if (stg[k] < 0.0005 * stg_sum) continue;
+            off += snprintf(line + off, sizeof line - off, "%s=%.0fms/%.0f%% ",
+                            bt_stg_name(k), stg[k],
+                            100.0 * stg[k] / stg_sum);
+        }
+        stat_emit("[TELEM] STAGE %s(sum=%.0fms, avg %.1fms/frame)", line,
+                  stg_sum, stg_sum / n);
+    } else {
+        stat_emit("[TELEM] STAGE (sync path: no foundry stages recorded)");
+    }
+
+    /* symbol rates (the kernel's real speedometer) */
+    {
+        double p1r = stg[BT_P1] + stg[BT_RECON];
+        int64_t syms = __atomic_load_n(&g_av1_bt.symbols,
+                                       __ATOMIC_RELAXED);
+        stat_emit("[TELEM] SYM msac_symbols=%lld tasks=%lld coeffs=%lld "
+                  "tus=%lld sym/s=%s%.0f coeff/s=%.0f",
+                  (long long)syms, (long long)tasks, (long long)coeffs,
+                  (long long)tus,
+                  p1r > 1e-6 ? "" : "~",
+                  p1r > 1e-6 ? (double)syms / (p1r / 1000.0) : 0.0,
+                  p1r > 1e-6 ? (double)coeffs / (p1r / 1000.0) : 0.0);
+    }
+
+    /* ---- pipeline ---- */
+    {
+        int64_t submits = __atomic_load_n(&g_av1_bt.samples,
+                                          __ATOMIC_RELAXED);
+        int64_t fulls = __atomic_load_n(&g_av1_bt.submit_full,
+                                        __ATOMIC_RELAXED);
+        int64_t nodes = __atomic_load_n(&g_av1_bt.nodes,
+                                        __ATOMIC_RELAXED);
+        int lanes = g_av1_bt.nlanes;
+        double busy = 0, idle = 0, scan = 0;
+        for (int l = 0; l < BT_LANES && l < lanes; l++) {
+            busy += __atomic_load_n(&g_av1_bt.lane_busy_us[l],
+                                    __ATOMIC_RELAXED) / 1000.0;
+            idle += __atomic_load_n(&g_av1_bt.lane_idle_us[l],
+                                    __ATOMIC_RELAXED) / 1000.0;
+            scan += __atomic_load_n(&g_av1_bt.lane_scan_us[l],
+                                    __ATOMIC_RELAXED) / 1000.0;
+        }
+        double lfs = __atomic_load_n(&g_av1_bt.lf_serial_us,
+                                     __ATOMIC_RELAXED) / 1000.0;
+        double lft = __atomic_load_n(&g_av1_bt.lf_thread_us,
+                                     __ATOMIC_RELAXED) / 1000.0;
+        char occ[512]; int off = 0;
+        for (int k = 0; k <= 32 && off < 460; k++) {
+            int64_t c = __atomic_load_n(&g_av1_bt.occ_hist[k],
+                                        __ATOMIC_RELAXED);
+            if (c) off += snprintf(occ + off, sizeof occ - off,
+                                   "%d:%lld ", k, (long long)c);
+        }
+        stat_emit("[TELEM] PIPE submits=%lld units=%lld full=%lld (%.1f%%) "
+                  "class fused=%lld split=%lld intrabc=%lld "
+                  "occ[%s] evq_max=%lld",
+                  (long long)submits, (long long)nodes, (long long)fulls,
+                  submits > 0 ? 100.0 * (double)fulls / (double)submits
+                              : 0.0,
+                  (long long)__atomic_load_n(&g_av1_bt.fused_units,
+                                             __ATOMIC_RELAXED),
+                  (long long)__atomic_load_n(&g_av1_bt.split_units,
+                                             __ATOMIC_RELAXED),
+                  (long long)__atomic_load_n(&g_av1_bt.fused1_units,
+                                             __ATOMIC_RELAXED),
+                  occ[0] ? occ : "-",
+                  (long long)__atomic_load_n(&g_av1_bt.evq_max,
+                                             __ATOMIC_RELAXED));
+        stat_emit("[TELEM] PIPE lanes=%d busy=%.0fms idle=%.0fms "
+                  "scan=%.0fms lf_serial=%.0fms lf_thread=%.0fms "
+                  "gate_max=%.1fms co_fb=%lld sync_dec=%lld "
+                  "wakes=%lld/tok=%lld",
+                  lanes, busy, idle, scan, lfs, lft,
+                  __atomic_load_n(&g_av1_bt.gate_ms_max,
+                                  __ATOMIC_RELAXED) / 1000.0,
+                  (long long)__atomic_load_n(&g_av1_bt.co_fallbacks,
+                                             __ATOMIC_RELAXED),
+                  (long long)__atomic_load_n(&g_av1_bt.sync_decodes,
+                                             __ATOMIC_RELAXED),
+                  (long long)__atomic_load_n(&g_av1_bt.wake_posts,
+                                             __ATOMIC_RELAXED),
+                  (long long)__atomic_load_n(&g_av1_bt.wake_tokens,
+                                             __ATOMIC_RELAXED));
+    }
+
+    /* ---- system + sensitivity ---- */
+    {
+        int sn = __atomic_load_n(&bt_sys_n, __ATOMIC_ACQUIRE);
+        int m = sn > BT_SYSN ? BT_SYSN : sn;
+        double lmin = 1e9, lmax = 0, lsum = 0;
+        double gmin = 1e9, gmax = 0, gsum = 0;
+        int gs = 0;
+        int64_t pf0 = -1, pf1 = 0;
+        double ws_max = 0;
+        for (int i = 0; i < m; i++) {
+            int idx = (sn - m + i + BT_SYSN * 4) % BT_SYSN;
+            bt_sys_t *s = &bt_sys_ring[idx];
+            if (s->sys_load < lmin) lmin = s->sys_load;
+            if (s->sys_load > lmax) lmax = s->sys_load;
+            lsum += s->sys_load;
+            if (s->ghz_run > 0.05) {
+                if (s->ghz_run < gmin) gmin = s->ghz_run;
+                if (s->ghz_run > gmax) gmax = s->ghz_run;
+                gsum += s->ghz_run; gs++;
+            }
+            if (pf0 < 0) pf0 = s->pfaults;
+            pf1 = s->pfaults;
+            if (s->wset_mb > ws_max) ws_max = s->wset_mb;
+        }
+        if (m > 2) {
+            stat_emit("[TELEM] SYS samples=%d load mean=%.0f%% max=%.0f%% "
+                      "ghz min/mean/max=%.2f/%.2f/%.2f pf=%lld ws_max=%.0fMB",
+                      m, 100.0 * lsum / m, 100.0 * lmax,
+                      gmin < 1e9 ? gmin : 0.0,
+                      gs ? gsum / gs : 0.0,
+                      gmax, (long long)(pf1 - pf0), ws_max);
+        }
+        /* load sensitivity: mean decode wall in the least-loaded vs
+         * most-loaded half of frames (qsort pairs by load) */
+        int half = n / 2;
+        bt_pair_t *pairs = malloc((size_t)n * sizeof(bt_pair_t));
+        if (pairs) {
+        for (int i = 0; i < n; i++) {
+            pairs[i].load = bt_fr[i].load;
+            pairs[i].wall = bt_fr[i].wall;
+        }
+        qsort(pairs, n, sizeof(bt_pair_t), bt_pair_cmp);
+        double lo = 0, hi = 0;
+        for (int i = 0; i < half; i++) lo += pairs[i].wall;
+        for (int i = n - half; i < n; i++) hi += pairs[i].wall;
+        free(pairs);
+        if (half > 3 && lo > 1e-9) {
+            lo /= half; hi /= half;
+            stat_emit("[TELEM] SENS decode mean @low-load=%.1fms "
+                      "@high-load=%.1fms ratio=%.2fx",
+                      lo, hi, hi / lo);
+        }
+        }   /* pairs alloc guard */
+    }
+
+    /* ---- playback path ---- */
+    {
+        int64_t passes = bt_passes;
+        double occ_mean = 0;
+        if (passes > 0) {
+            double s = 0;
+            for (int k = 0; k <= 64; k++)
+                s += (double)k * (double)bt_vq_occ[k];
+            occ_mean = s / (double)passes;
+        }
+        stat_emit("[TELEM] PLAY passes=%lld vqocc_mean=%.1f late_drops=%lld "
+                  "resyncs=%lld submit_full=%lld hold=%lld copy=%lld "
+                  "bgra=%lld stall=%lld deadslots=%lld",
+                  (long long)passes, occ_mean,
+                  (long long)bt_late_drops, (long long)bt_resyncs,
+                  (long long)bt_submit_full_seen,
+                  (long long)bt_hold_pushes, (long long)bt_hold_copies,
+                  (long long)bt_bgra_pub, (long long)bt_bgra_stall,
+                  (long long)bt_deadslots);
+    }
+
+    /* ---- worst frames (top 8, with attribution) ---- */
+    for (int k = 0; k < 8; k++) {
+        int bi = -1;
+        for (int i = 0; i < n; i++)
+            if (bi < 0 || bt_fr[i].wall > bt_fr[bi].wall) bi = i;
+        if (bi < 0 || bt_fr[bi].wall <= 0) break;
+        stat_emit("[TELEM] WORST#%d wall=%.1fms c/e/g/r/lf/p/o=%.1f/%.1f/"
+                  "%.1f/%.1f/%.1f/%.1f/%.1f sym=%lldk ghz=%.2f ld=%d%%",
+                  k + 1, bt_fr[bi].wall,
+                  bt_fr[bi].stg[BT_CHAIN], bt_fr[bi].stg[BT_P1],
+                  bt_fr[bi].stg[BT_GATE], bt_fr[bi].stg[BT_RECON],
+                  bt_fr[bi].stg[BT_DEBLOCK] + bt_fr[bi].stg[BT_CDEF]
+                      + bt_fr[bi].stg[BT_LR],
+                  bt_fr[bi].stg[BT_PIX], bt_fr[bi].stg[BT_EMIT],
+                  (long long)(bt_fr[bi].tasks / 1000),
+                  bt_fr[bi].ghz, (int)(bt_fr[bi].load * 100 + 0.5));
+        bt_fr[bi].wall = -1.0;
+    }
+    /* restore walls we negated? no: report runs once at track end */
+
+    /* ---- top-10 freezes (ranked by gap, with cause) ---- */
+    if (bt_tl.frz_n > 0) {
+        int fn = bt_tl.frz_n > BT_FREEZE_HIST ? BT_FREEZE_HIST
+                                              : bt_tl.frz_n;
+        /* selection over the ring without mutating it */
+        for (int k = 0; k < 10; k++) {
+            int bi = -1;
+            for (int i = 0; i < fn; i++) {
+                int idx = (bt_tl.frz_n - fn + i + BT_FREEZE_HIST) %
+                          BT_FREEZE_HIST;
+                if (bt_tl.frz[idx].gap <= 0) continue;
+                if (bi < 0 || bt_tl.frz[idx].gap >
+                              bt_tl.frz[bi].gap) bi = idx;
+            }
+            if (bi < 0) break;
+            static const char *cs[3] = {
+                "queue-dry(decode-bound)",
+                "decode-behind(queue EMPTY)",
+                "present-stall(frames queued!)"
+            };
+            stat_emit("[TELEM] FREEZE#%d t=%.1fs gap=%.0fms after-f=%d "
+                      "vq=%d lag=%df | %s",
+                      k + 1, bt_tl.frz[bi].t, bt_tl.frz[bi].gap,
+                      bt_tl.frz[bi].after_f, bt_tl.frz[bi].vq,
+                      bt_tl.frz[bi].lag,
+                      cs[bt_tl.frz[bi].cause & 3]);
+            bt_tl.frz[bi].gap = -bt_tl.frz[bi].gap; /* mark used */
+        }
+        for (int i = 0; i < fn; i++) {
+            int idx = (bt_tl.frz_n - fn + i + BT_FREEZE_HIST) %
+                      BT_FREEZE_HIST;
+            if (bt_tl.frz[idx].gap < 0) bt_tl.frz[idx].gap = -bt_tl.frz[idx].gap;
+        }
+    }
+
+    /* ---- memory + CPU ledger (the "why 650MB / why 30% CPU"
+     * receipts: every big pool with a live count at EOF)
+ * the ws number is split. WorkingSetSize counts the mapped
+     * FILE's resident pages (file-backed, shareable, evicted by the OS
+     * under any pressure -- TaskManager's default private column does
+     * NOT count them); PrivateUsage is the number to compare against
+ * other players. The log's "+128MB creep" was the 111MB file
+     * walking itself into the ws, not a leak. */
+    {
+        PROCESS_MEMORY_COUNTERS pmc;
+        PROCESS_MEMORY_COUNTERS_EX pmcx;
+        double ws_now = 0, priv_now = 0;
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+            ws_now = pmc.WorkingSetSize / (1024.0 * 1024.0);
+        pmcx.cb = sizeof pmcx;
+        if (GetProcessMemoryInfo(GetCurrentProcess(),
+                                 (PROCESS_MEMORY_COUNTERS *)&pmcx,
+                                 sizeof pmcx) && pmcx.cb >= sizeof pmcx)
+            priv_now = pmcx.PrivateUsage / (1024.0 * 1024.0);
+        FILETIME c1, e1, k1, u1;
+        double cpu_s = 0;
+        if (GetProcessTimes(GetCurrentProcess(), &c1, &e1, &k1, &u1)) {
+            ULARGE_INTEGER uk, uu;
+            uk.LowPart = k1.dwLowDateTime; uk.HighPart = k1.dwHighDateTime;
+            uu.LowPart = u1.dwLowDateTime; uu.HighPart = u1.dwHighDateTime;
+            cpu_s = ((double)uk.QuadPart + (double)uu.QuadPart) * 1e-7;
+        }
+        double wall_s = bt_tl.play_start ?
+            (double)(GetTickCount() - bt_tl.play_start) / 1000.0 : 0;
+        int gpool = av1dec_grid_pool_count();
+        int bpool = g_app.av1_dec ? av1dec_bufpool_count(g_app.av1_dec) : 0;
+        double slot_mb = (vq_yuv_mode ? (double)vq_yuv_bytes
+                                      : (double)vq_bytes) / 1048576.0;
+        double vq_mb = (double)vq_cap * slot_mb;
+        double map_mb = g_app.mp4_mapped
+            ? (double)g_app.mp4_map_size / 1048576.0 : 0.0;
+        SYSTEM_INFO si;
+        ZeroMemory(&si, sizeof si);
+        GetSystemInfo(&si);
+        int ncpu = si.dwNumberOfProcessors ? (int)si.dwNumberOfProcessors : 1;
+        stat_emit("[TELEM] RAM live ledger: ws_now=%.0fMB"
+                  "priv_now=%.0fMB (commit) map=%.0fMB (file-backed, "
+                  "OS-evictable, not private) | vq holds=%d/%d ring "
+                  "frames banked (each pins a decoder plane triple -- "
+                  "the no-freeze cushion; vqocc in PLAY tells the "
+                  "mean) | yuv ring blocks %d/%d x %.1fMB ( lazy)"
+                  "| grid pool %d entries %.0fMB idle ( cap,"
+                  "measured load-bearing: ga=%lld allocs) gh=%lld "
+                  "ga=%lld | buf3 pool %d idle | pcm alloc %.0fMB "
+                  "(frontier %.0fMB) | foundry ring %d",
+                  ws_now, priv_now, map_mb,
+                  vq_count, vq_cap,
+                  vq_yuv_alloc_n, vq_cap, slot_mb,
+                  gpool, av1dec_grid_pool_bytes() / 1048576.0,
+                  (long long)av1dec_grid_pool_hits(),
+                  (long long)av1dec_grid_allocs(),
+                  bpool,
+                  g_app.audio_ring
+                    ? ((double)g_app.audio_ring_mask + 1.0)
+                      * (double)g_app.audio_channels * 2 / 1048576.0
+                    : ((double)(g_app.aac_bg_capacity > 0
+                                ? g_app.aac_bg_capacity
+                                : g_app.total_samples)
+                       * (double)g_app.audio_channels * 2 / 1048576.0),
+                  g_app.audio_sample_count
+                    * (double)g_app.audio_channels * 2 / 1048576.0,
+                  av1ff_ring_depth());   /* the live node-ring
+                                          * depth (BRAN_FFNODES/
+                                          * FF_MAX_NODES) */
+        stat_emit("[TELEM] CPU proc-total=%.1fs over %.1fs wall = "
+                  "%.2f cores avg (of %d logical; TaskManager%% = "
+                  "%.0f%%) | lane busy 0-3 = %.0f/%.0f/%.0f/%.0fms | "
+                  "see [ROLLUP2] proc= per window",
+                  cpu_s, wall_s, wall_s > 0 ? cpu_s / wall_s : 0,
+                  ncpu, wall_s > 0 ? 100.0 * cpu_s / wall_s /
+                      (double)ncpu : 0,
+                  __atomic_load_n(&g_av1_bt.lane_busy_us[0],
+                                  __ATOMIC_RELAXED) / 1000.0,
+                  __atomic_load_n(&g_av1_bt.lane_busy_us[1],
+                                  __ATOMIC_RELAXED) / 1000.0,
+                  __atomic_load_n(&g_av1_bt.lane_busy_us[2],
+                                  __ATOMIC_RELAXED) / 1000.0,
+                  __atomic_load_n(&g_av1_bt.lane_busy_us[3],
+                                  __ATOMIC_RELAXED) / 1000.0);
+    }
+
+    /* ---- ranked hints: what to improve, by measured share ------- */
+    {
+        char hints[1024];
+        int off = 0, hn = 0;
+        #define BT_HINT(...) do { \
+            if (off < (int)sizeof hints - 160) { \
+                int w_ = snprintf(hints + off, sizeof hints - off, \
+                                  __VA_ARGS__); \
+                if (w_ > 0) off += w_; } \
+            hn++; } while (0)
+        double kern = stg[BT_P1] + stg[BT_RECON];
+        double lf = stg[BT_DEBLOCK] + stg[BT_CDEF] + stg[BT_LR];
+        if (stg_sum > 1e-6) {
+            if (100.0 * kern / stg_sum > 40.0)
+                BT_HINT("[1] entropy+recon kernel %.0f%% of decode -> "
+                        "the #1 speed target (symbol loop / fused MC). ",
+                        100.0 * kern / stg_sum);
+            if (100.0 * lf / stg_sum > 20.0)
+                BT_HINT("[2] loop filters %.0f%% (lf_lock serial %.0fms) "
+                        "-> SB-row parallel filters / AVX2 kernels. ",
+                        100.0 * lf / stg_sum,
+                        __atomic_load_n(&g_av1_bt.lf_serial_us,
+                                        __ATOMIC_RELAXED) / 1000.0);
+            if (100.0 * stg[BT_GATE] / stg_sum > 12.0)
+                BT_HINT("[3] gate waits %.0f%% -> dependency stalls: "
+                        "deeper node ring / earlier pixel commits. ",
+                        100.0 * stg[BT_GATE] / stg_sum);
+            if (100.0 * stg[BT_CHAIN] / stg_sum > 15.0)
+                BT_HINT("[4] serial chain (header+CDF) %.0f%% -> "
+                        "cache CDF loads / header fast path. ",
+                        100.0 * stg[BT_CHAIN] / stg_sum);
+            if (100.0 * stg[BT_EMIT] / stg_sum > 8.0)
+                BT_HINT("[5] grain+RGB emit %.0f%% -> SIMD swizzle path. ",
+                        100.0 * stg[BT_EMIT] / stg_sum);
+        }
+        {
+            int64_t submits = __atomic_load_n(&g_av1_bt.samples,
+                                              __ATOMIC_RELAXED);
+            int64_t fulls = __atomic_load_n(&g_av1_bt.submit_full,
+                                            __ATOMIC_RELAXED);
+            if (submits > 20 && fulls * 10 > submits)
+                BT_HINT("[P] node ring FULL on %.0f%% of submits -> "
+                        "raise ring depth or cut vq_lead. ",
+                        100.0 * (double)fulls / (double)submits);
+        }
+        if (w[n - 1] > 2.0 * bt_pct(w, n, 50) && bt_pct(w, n, 99) >
+            1.6 * bt_pct(w, n, 50))
+            BT_HINT("[V] frame time spread p99/p50=%.1fx -> "
+                    "keyframe/spike absorption (deeper vq). ",
+                    bt_pct(w, n, 99) / (bt_pct(w, n, 50) > 1e-9
+                        ? bt_pct(w, n, 50) : 1.0));
+        stat_emit("[TELEM] HINTS %s", hints[0] ? hints : "(none ranked)");
+        (void)hn;
+        #undef BT_HINT
+    }
+    free(w);
+}
+
+static void telem_track_stop(void) {
+    /* LOG2: final rollup + the [AVSYNC] EOF ledger, printed
+     * BEFORE the aggregate [TELEM] blocks so the log reads top-down:
+     * timeline first (when it happened), then totals (how much). */
+    if (bt_track_live) {
+        bt_tl_rollup_flush(1);
+        bt_tl_avsync_eof();
+    }
+    telem_report();
+    /* sampler thread: leave it alive across tracks (cheap); it stops
+     * sampling into a fresh ring at the next track start */
+}
+#else /* !BRAN_TELEM: everything compiles away */
+/* (telem_on() is the macro defined at stat_emit) */
+static double telem_frame(int sample, double wall) { (void)sample; return wall; }
+static void telem_track_start(void) {}
+static void telem_track_stop(void) {}
+static void telem_emit_header(int a, int b) { (void)a; (void)b; }
+static void telem_report(void) {}
+#endif /* BRAN_TELEM */
 
 /* background-load immunity state:
  *  g_ui_tid        - the UI (paint) thread's id, recorded in WinMain
@@ -6491,6 +9509,10 @@ static void quirksim_poll(void) {
         qs_armed = 1;
         qs_fired = 0;
         qs_resume_tick = GetTickCount();
+        ZLOG("QUIRKSIM: armed at resume (delay %lldms, fall %lldms, "
+             "win %lldms)",
+             (long long)qs_delay_ms, (long long)qs_fall_ms,
+             (long long)qs_win_ms);
     } else if (!qs_armed && qs_prev_gen >= 0 &&
                (LONG)g_app.seek_gen != qs_prev_gen) {
         /* a fresh seek commit while playing (not the paused
@@ -6502,6 +9524,10 @@ static void quirksim_poll(void) {
         qs_armed = 1;
         qs_fired = 0;
         qs_resume_tick = GetTickCount();
+        ZLOG("QUIRKSIM: armed at seek gen %d (delay %lldms, fall "
+             "%lldms, win %lldms)",
+             (int)qs_prev_gen, (long long)qs_delay_ms,
+             (long long)qs_fall_ms, (long long)qs_win_ms);
     }
     if (qs_prev_gen < 0) qs_prev_gen = (LONG)g_app.seek_gen;
     DWORD tn = GetTickCount();
@@ -6509,6 +9535,9 @@ static void quirksim_poll(void) {
         tn - qs_resume_tick >= (DWORD)qs_delay_ms) {
         qs_fired = 1;
         qs_fire_tick = tn;
+        ZLOG("QUIRKSIM: FIRED (the video-thread word read falls "
+             "%lldms for %lldms)",
+             (long long)qs_fall_ms, (long long)qs_win_ms);
     }
 }
 static int64_t read_master_clock_sample(int64_t *raw_c) {
@@ -6601,6 +9630,14 @@ static int64_t read_master_clock_sample(int64_t *raw_c) {
                     + (int64_t)((fw_el + 0.150) * (double)fw_rate);
                 if (pos > fw_bound) {
                     int64_t P2 = vc2_last_good;
+                    stat_emit("clock forward-rebase masked"
+                              "(word %lld -> %lld, bound %lld, "
+                              "elapsed %ums) -- re-anchor at %lld",
+                              (long long)vc2_word, (long long)pos,
+                              (long long)fw_bound,
+                              (unsigned)(vc2_word_tick ?
+                                          fw_now - vc2_word_tick : 0),
+                              (long long)P2);
                     vc_masked_ct++;
                     EnterCriticalSection(&g_fill_cs);
                     g_app.current_sample = (int)P2;
@@ -6648,6 +9685,13 @@ static int64_t read_master_clock_sample(int64_t *raw_c) {
                     /* diag: the guard's full evaluation when a QS
                      * fall is live on this read (why did/didn't it mask) */
                     if (qs_fired) {
+                        ZLOG("QSDBG2: c=%lld vc_last_good=%lld vc_gen=%d "
+                             "live_gen=%d =%d quit=%d/%d playing=%d",
+                             (long long)c, (long long)vc_last_good,
+                             (int)vc_gen, (int)g_app.seek_gen,
+                             (int)s205_on(), (int)g_app.video_thread_quit,
+                             (int)g_app.audio_thread_quit,
+                             (int)g_app.is_playing);
                     }
                     /* the in-generation back-jump guard.
                      * ... (see above). Suppressed while the session is
@@ -6715,6 +9759,14 @@ static int64_t read_master_clock_sample(int64_t *raw_c) {
                          * entry class) -- the same discipline as every
                          * other trim site. */
                         int64_t P = vc_last_good;
+                        stat_emit("clock back-jump masked #%lld"
+                                  "(word %lld, content %lld -> %lld)"
+                                  " -- re-anchor at %lld, frontier "
+                                  "was %d",
+                                  (long long)(vc_masked_ct + 1),
+                                  (long long)pos, (long long)P,
+                                  (long long)c, (long long)P,
+                                  g_app.current_sample);
                         vc_masked_ct++;
                         EnterCriticalSection(&g_fill_cs);
                         g_app.current_sample = (int)P;
@@ -6860,6 +9912,15 @@ static void present_step_now(void) {
     if (disp < 0) return;
     if (vq_present(disp) && g_app.hwnd_main) {
         PostMessage(g_app.hwnd_main, WM_VIDEO_FRAME, 0, 0);
+        jtr_mark(vq_sample_of_rank(disp));   
+#ifdef BRAN_TELEM
+        /* this paint site never counted -- the
+         * OBU-hook mid-decode present is often the ONLY paint on a
+         * decode-bound box (the main loop is parked in submit
+         * backpressure), so paints= undercounted exactly when the
+         * present side mattered most. Both sites count now. */
+        if (telem_on()) bt_tl_paint();
+#endif
     }
 }
 
@@ -7022,6 +10083,13 @@ static int s247_init(void);
 static int s247_pass_arm(int gen, int kf, int target);
 static void s247_wait_clear(const char *why);
 static void s247_shutdown(void);
+static void s247_warm_clear(void);
+static unsigned s247_map_hash(int kf, int tgt);
+struct s247_warm_rec;
+static struct s247_warm_rec *s247_warm_find(int kf, int tgt, unsigned mh);
+static void s247_warm_commit(int kf, int tgt, unsigned mh);
+static void s247_warm_keep_blob(int pos, av1ff_seek_state_t *st);
+static void s247_warm_keep_final(av1ff_seek_state_t *st);
 static void join_thread_hard(HANDLE *ph, const char *who);  /* house
     HARD join (def below the thread procs); the s247 teardown must
     never give up on a live thread -- the why is at the shutdown */
@@ -7081,6 +10149,139 @@ static unsigned char g_s247_cmd_skip[S247_SKIP_MAX / 8];
 static unsigned char g_s247_cmd_full[S247_SKIP_MAX / 8];
 static int g_s247_cmd_lo, g_s247_cmd_hi;   /* the snapshot's span */
 
+/* ---- the warm landing-state cache --------------------------------
+ * A scrub-heavy session seeks back and forth over the same few
+ * targets (the field shape: "seeked back and forth a bunch of
+ * times"). The second seek to a target this session already landed
+ * on re-runs the whole two-tier pass -- yet every capture the pass
+ * parks is a pure function of (bitstream, anchor, closure map).
+ * The cache keeps the LAST S247_WARM_N landings' parked state
+ * series (the boundary blobs + the final), keyed (kf, tgt,
+ * map-hash): a warm hit pre-parks the series into the live pass
+ * structures and never wakes the grind thread -- the video
+ * thread's progressive walk (the FULL pixel decodes -- the landing
+ * frame's reference slots must exist in the live decoder, so the
+ * walk is NOT skippable) runs unpaced, installing the cached
+ * states instead of waiting for the entropy pass to park them.
+ * The entropy side (often the longer half of the pass) costs
+ * zero on every repeat seek.
+ *
+ * Ownership: a cold pass ACCUMULATES its installed blobs/final
+ * into the current entry (the install hands ownership to the
+ * cache; the landing commits it); a warm hit consumes the entry.
+ * Aborted passes free the partial entry. Bounded: 2 entries x 8
+ * captures x ~2.3MB at 1080p. Cleared on shutdown (new files
+ * invalidate the sample numbering). */
+#define S247_WARM_N 2
+#define S247_WARM_MAX_CAP 8
+typedef struct s247_warm_rec {
+    int kf, tgt;
+    unsigned mh;              /* the closure-map hash (the pass id) */
+    int nblob;
+    int blob_pos[S247_WARM_MAX_CAP];
+    av1ff_seek_state_t *blob_st[S247_WARM_MAX_CAP];
+    av1ff_seek_state_t *final_;
+} s247_warm_t;
+static s247_warm_t g_s247_warm[S247_WARM_N];
+static int g_s247_nwarm;
+static s247_warm_t g_s247_warm_acc;   /* the accumulating entry's
+                                        * backing store (video thread) */
+/* the accumulating entry of the pass in flight (video thread only)
+ * + the gen it belongs to; NULL/-1 when not accumulating */
+static s247_warm_t *g_s247_warm_cur;
+static int g_s247_warm_gen = -1;
+static unsigned g_s247_warm_mh;
+
+static void s247_warm_entry_free(s247_warm_t *e) {
+    for (int i = 0; i < e->nblob; i++)
+        av1ff_seek_state_free(e->blob_st[i]);
+    if (e->final_) av1ff_seek_state_free(e->final_);
+    memset(e, 0, sizeof *e);
+}
+static void s247_warm_clear(void) {
+    for (int i = 0; i < g_s247_nwarm; i++)
+        s247_warm_entry_free(&g_s247_warm[i]);
+    g_s247_nwarm = 0;
+    if (g_s247_warm_cur) {
+        s247_warm_entry_free(g_s247_warm_cur);
+        g_s247_warm_cur = NULL;
+    }
+    g_s247_warm_gen = -1;
+}
+/* the closure-map hash: the pass id (lo/hi/target + both bit maps).
+ * Two maps that hash equal are the same pass by construction --
+ * the planner is deterministic. */
+static unsigned s247_map_hash(int kf, int tgt) {
+    unsigned h = 2166136261u;
+    #define MH_MIX(v) do { h ^= (unsigned)(v); h *= 16777619u; } while (0)
+    MH_MIX(kf); MH_MIX(tgt); MH_MIX(vq_skip_lo); MH_MIX(vq_skip_hi);
+    if (vq_skip_map) {
+        int span = vq_skip_hi - vq_skip_lo;
+        if (span > S247_SKIP_MAX) span = S247_SKIP_MAX;
+        int nb = (span + 7) >> 3;
+        for (int i = 0; i < nb; i++) { MH_MIX(vq_skip_map[i]); }
+    }
+    if (vq_full_map) {
+        int span = vq_skip_hi - vq_skip_lo;
+        if (span > S247_SKIP_MAX) span = S247_SKIP_MAX;
+        int nb = (span + 7) >> 3;
+        for (int i = 0; i < nb; i++) { MH_MIX(vq_full_map[i]); }
+    }
+    #undef MH_MIX
+    return h ? h : 1;
+}
+static struct s247_warm_rec *s247_warm_find(int kf, int tgt, unsigned mh) {
+    for (int i = 0; i < g_s247_nwarm; i++)
+        if (g_s247_warm[i].kf == kf && g_s247_warm[i].tgt == tgt &&
+            g_s247_warm[i].mh == mh)
+            return &g_s247_warm[i];
+    return NULL;
+}
+static void s247_warm_commit(int kf, int tgt, unsigned mh) {
+    s247_warm_t *e = g_s247_warm_cur;
+    if (!e) return;
+    if (!e->final_ || e->nblob >= S247_WARM_MAX_CAP) {
+        s247_warm_entry_free(e);   /* incomplete/oversized: don't cache */
+        g_s247_warm_cur = NULL;
+        return;
+    }
+    e->kf = kf; e->tgt = tgt; e->mh = mh;
+    /* evict to a slot (LRU: the oldest entry dies) */
+    s247_warm_t *slot;
+    if (g_s247_nwarm < S247_WARM_N) {
+        slot = &g_s247_warm[g_s247_nwarm++];
+    } else {
+        slot = &g_s247_warm[0];
+        s247_warm_entry_free(slot);
+        for (int i = 1; i < g_s247_nwarm; i++) g_s247_warm[i - 1] = g_s247_warm[i];
+        slot = &g_s247_warm[g_s247_nwarm - 1];
+    }
+    *slot = *e;
+    memset(e, 0, sizeof *e);
+    g_s247_warm_cur = NULL;
+}
+/* the install sites hand the consumed captures to the accumulating
+ * entry (the cache takes ownership; the landing commits or the
+ * abort frees) */
+static void s247_warm_keep_blob(int pos, av1ff_seek_state_t *st) {
+    s247_warm_t *e = g_s247_warm_cur;
+    if (e && e->nblob < S247_WARM_MAX_CAP) {
+        e->blob_pos[e->nblob] = pos;
+        e->blob_st[e->nblob] = st;
+        e->nblob++;
+    } else {
+        av1ff_seek_state_free(st);
+    }
+}
+static void s247_warm_keep_final(av1ff_seek_state_t *st) {
+    s247_warm_t *e = g_s247_warm_cur;
+    if (e && !e->final_) {
+        e->final_ = st;
+    } else {
+        av1ff_seek_state_free(st);
+    }
+}
+
 extern _Thread_local int av1_ent_tls_no_stamp;   /* av1dec.c */
 
 static int s247_needed_bit(int s);   /* fwd: snapshot helpers below */
@@ -7092,7 +10293,19 @@ static int s247_needed_bit(int s);   /* fwd: snapshot helpers below */
  * the codec's slot map for future continue-case plans -- scans the
  * same span now. ( fed the whole skipped span at arm time; the
  * progressive flow would double-scan every sample the live really
- * submits below, so the feed moved to the restores.) */
+ * submits below, so the feed moved to the restores.)
+ *
+ * THE MAP-HONORING FIX: the codec absorbed exactly the map-NEEDED
+ * samples of [from, to) (the grind decoded those; the closure's
+ * skips never touched it). The old form scanned EVERY sample of the
+ * span -- the shadow's slot map then held refreshes the codec never
+ * took, and any later CONTINUE-case plan (a forward seek in the
+ * same GOP, e.g. scrubbing over an already-played region) built
+ * its closure against slot state the codec did not hold. Feed the
+ * needed ones; ADVANCE over the skips without scanning -- exactly
+ * the decode loop's own closure-skip discipline (g_shadow_pos =
+ * idx, no scan), so the shadow stays slot-identical AND
+ * position-continuous. */
 static void s247_shadow_span(int from, int to) {
     for (int s = from; s < to; s++) {
         if (s247_needed_bit(s)) {
@@ -7122,11 +10335,19 @@ static int s247_full_bit(int s) {
     return (g_s247_cmd_full[o >> 3] >> (o & 7)) & 1;
 }
 
-/* the grind thread body: one pass = create a no-foundry sync decoder,
- * entropy-decode [kf, tgt) honoring the closure map, park a
- * state capture at every pixel-boundary, park the final capture when
- * done. ALL its decodes are entropy-only -- the live foundry owns
- * every pixel decode (the FULL samples' symbols still adapt the ctx
+/* the persistent grind decoder: created once per session (first
+ * pass), then av1dec_reset per pass. The per-pass create+destroy
+ * paid the mi-grid + saved-array re-allocation and its first-touch
+ * faults on EVERY armed seek; the reset is a state clear (the
+ * decoder owns no foundry, so av1dec_reset is pure decode-state
+ * work). Killed in s247_shutdown after the thread joins. */
+static av1dec_t *g_s247_gdec;
+
+/* the grind thread body: one pass = one entropy-only walk over
+ * [kf, tgt) honoring the closure map, parking a state capture at
+ * every pixel-boundary, parking the final capture when done. ALL
+ * its decodes are entropy-only -- the live foundry owns every
+ * pixel decode (the FULL samples' symbols still adapt the ctx
  * chain, so the grind replays them too). */
 static DWORD WINAPI S247GrindProc(LPVOID arg) {
     (void)arg;
@@ -7145,13 +10366,27 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
         LeaveCriticalSection(&g_s247_cs);
         if (g_s247_quit) break;
         if (kf < 0 || tgt <= kf) continue;
-
-        av1dec_t *d = av1dec_create_ex(g_app.video_width,
-                                       g_app.video_height, 1);
-        if (d && g_app.video_track && g_app.video_track->codec_config &&
-            g_app.video_track->codec_config_size > 0)
-            av1dec_set_config(d, g_app.video_track->codec_config,
-                              g_app.video_track->codec_config_size);
+        /* the persistent decoder: create on the first pass, soft
+         * reset on every later one (the state clear below makes it
+         * byte-equivalent to a fresh create for the pass) */
+        if (!g_s247_gdec) {
+            g_s247_gdec = av1dec_create_ex(g_app.video_width,
+                                           g_app.video_height, 1);
+            if (g_s247_gdec && g_app.video_track &&
+                g_app.video_track->codec_config &&
+                g_app.video_track->codec_config_size > 0)
+                av1dec_set_config(g_s247_gdec,
+                                  g_app.video_track->codec_config,
+                                  g_app.video_track->codec_config_size);
+        } else {
+            av1dec_reset(g_s247_gdec);
+            if (g_app.video_track && g_app.video_track->codec_config &&
+                g_app.video_track->codec_config_size > 0)
+                av1dec_set_config(g_s247_gdec,
+                                  g_app.video_track->codec_config,
+                                  g_app.video_track->codec_config_size);
+        }
+        av1dec_t *d = g_s247_gdec;
         if (!d) {
             EnterCriticalSection(&g_s247_cs);
             g_s247_failed_gen = gen;
@@ -7176,6 +10411,9 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
              * of "needed". */
             if (s > kf && !s247_needed_bit(s)) {
                 InterlockedIncrement(&g_s247_progress);
+                /* v1.0.5 seek-decode frontier: the entropy cursor
+                 * (closure-skipped samples are done trivially) */
+                sp_advance((int64_t)gen, s);
                 continue;
             }
             if (s > kf) {
@@ -7205,23 +10443,21 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
             if (sd && ssz)
                 av1dec_decode_frame(d, sd, ssz, NULL);
             InterlockedIncrement(&g_s247_progress);
+            /* v1.0.5 seek-decode frontier: the entropy cursor */
+            sp_advance((int64_t)gen, s);
         }
         EnterCriticalSection(&g_s247_cs);
         InterlockedExchange(&g_s247_busy, 0);
         if (aborted || g_s247_quit) {
-            /* drop everything this pass parked; the decoder dies
-             * here -- it belongs to this thread alone */
-            for (int i = 0; i < g_s247_nblob; i++)
-                av1ff_seek_state_free(g_s247_blob[i].st);
-            g_s247_nblob = 0;
-            if (g_s247_final) {
-                av1ff_seek_state_free(g_s247_final);
-                g_s247_final = NULL;
-            }
-            av1dec_destroy(d);
+            /* OWNERSHIP RULE: everything in g_s247_blob / g_s247_final
+             * belongs to the VIDEO THREAD once parked (the warm-cache
+             * pre-park may have refilled the arrays while this pass
+             * was aborting -- freeing them here would destroy the
+             * new pass's parked states). The video thread's cleanup
+             * paths (s247_wait_clear / try_post's superseded sweep /
+             * shutdown) own the disposal. */
         } else {
             g_s247_final = av1ff_seek_state_capture(d);
-            av1dec_destroy(d);
             g_s247_ready_gen = gen;
         }
         g_s247_last_progress = 0;   /* reset for the next pass */
@@ -7243,7 +10479,9 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
 static int s247_pass_arm(int gen, int kf, int target) {
     if (!s247_enabled()) return 0;
     if (!s247_init()) return 0;
-    if (g_s247_wait_gen == gen) return 1;   /* already armed this gen */
+    /* idempotent: the plan-phase head-start arm may have already
+     * armed this gen (the kf-landing site's retry becomes a no-op) */
+    if (g_s247_wait_gen == gen) return 1;
     /* the closure maps must be armed for THIS landing (the plan built
      * them one block above the jump site); without them there is no
      * entropy/full split to exploit */
@@ -7265,6 +10503,63 @@ static int s247_pass_arm(int gen, int kf, int target) {
         prev_full = sfull;
     }
     if (caps >= S247_MAX_BLOBS) return 0;
+    /* ---- the warm landing-state cache ----
+     * A repeat seek to a target this session already landed on (the
+     * scrub loop) pre-parks the cached blob series + final into the
+     * pass structures: the grind thread never wakes, and the walk's
+     * installs pull the parked states instantly instead of waiting
+     * for the entropy pass to park them. The map hash pins the
+     * entry to THIS exact pass (same anchor, same needed-set). */
+    g_s247_warm_mh = s247_map_hash(kf, target);
+    g_s247_warm_cur = NULL;
+    {
+        s247_warm_t *w = s247_warm_find(kf, target, g_s247_warm_mh);
+        if (w) {
+            EnterCriticalSection(&g_s247_cs);
+            for (int i = 0; i < w->nblob && g_s247_nblob < S247_MAX_BLOBS; i++) {
+                g_s247_blob[g_s247_nblob].pos = w->blob_pos[i];
+                g_s247_blob[g_s247_nblob].st = w->blob_st[i];
+                g_s247_nblob++;
+            }
+            g_s247_final = w->final_;
+            g_s247_ready_gen = gen;   /* the pass is already complete */
+            LeaveCriticalSection(&g_s247_cs);
+            memset(w, 0, sizeof *w);   /* consumed */
+            if (w == &g_s247_warm[0] && g_s247_nwarm > 1) {
+                /* keep the array compact (LRU order matters) */
+                g_s247_warm[0] = g_s247_warm[1];
+                memset(&g_s247_warm[1], 0, sizeof g_s247_warm[1]);
+            }
+            g_s247_nwarm--;
+            /* the walk's installs RE-ACCUMULATE the consumed series
+             * into a fresh entry (committed at the landing) -- a
+             * scrub loop stays warm indefinitely instead of going
+             * cold every other hop */
+            memset(&g_s247_warm_acc, 0, sizeof g_s247_warm_acc);
+            g_s247_warm_cur = &g_s247_warm_acc;
+            g_s247_warm_gen = gen;     /* try_post: snapshot only, no
+                                          * command post */
+            g_s247_wait_gen = gen;
+            g_s247_wait_kf = kf;
+            g_s247_wait_tgt = target;
+            g_s247_wait_t0 = GetTickCount();
+            g_s247_last_progress = 0;
+            g_s247_last_progress_tick = g_s247_wait_t0;
+            g_s247_preview = 0;
+            g_s247_installed = 0;
+            InterlockedExchange(&g_s247_progress, 0);
+            stat_emit("seek: WARM-PASS kf=%d -> %d (%d cached states, "
+                      "0 entropy)", kf, target, g_s247_nblob + 1);
+            return 1;
+        }
+    }
+    /* cold pass: start the accumulating warm entry (the install
+     * sites hand their consumed captures to it; the landing commits
+     * it, an abort frees it) */
+    if (g_s247_warm_cur) s247_warm_entry_free(g_s247_warm_cur);
+    g_s247_warm_cur = &g_s247_warm_acc;
+    memset(g_s247_warm_cur, 0, sizeof *g_s247_warm_cur);
+    g_s247_warm_gen = -1;
     g_s247_wait_gen = gen;
     g_s247_wait_kf = kf;
     g_s247_wait_tgt = target;
@@ -7274,6 +10569,9 @@ static int s247_pass_arm(int gen, int kf, int target) {
     g_s247_preview = 0;
     g_s247_installed = 0;
     InterlockedExchange(&g_s247_progress, 0);
+    stat_emit("seek: INSTANT-PASS armed kf=%d -> %d (entropy %d, "
+              "full %d, boundaries %d)",
+              kf, target, vq_nentropy, vq_nfull, caps);
     return 1;
 }
 
@@ -7302,6 +10600,14 @@ static int s247_try_post(void) {
                (size_t)((span + 7) >> 3));
         memcpy(g_s247_cmd_full, vq_full_map,
                (size_t)((span + 7) >> 3));
+    }
+    /* the warm-cache landing: the pass's parked states are already
+     * in place (pre-parked at arm time) -- the map snapshot above is
+     * still needed (the walk's shadow-span feed reads the cmd bits),
+     * but the grind thread must never be woken for it */
+    if (g_s247_warm_gen == gen) {
+        g_s247_posted_gen = gen;
+        return 1;
     }
     EnterCriticalSection(&g_s247_cs);
     /* a superseded pass's parked state dies here (the grind thread
@@ -7335,6 +10641,14 @@ static void s247_wait_clear(const char *why) {
     if (g_s247_wait_gen < 0) return;
     g_s247_wait_gen = -1;
     g_s247_preview = 0;
+    /* the accumulating warm entry dies with an un-landed pass (the
+     * landed path committed it before calling here -- warm_cur is
+     * NULL there, so this free is a no-op) */
+    if (g_s247_warm_cur) {
+        s247_warm_entry_free(g_s247_warm_cur);
+        g_s247_warm_cur = NULL;
+    }
+    g_s247_warm_gen = -1;
     InterlockedExchange(&g_s247_abort, 1);
     EnterCriticalSection(&g_s247_cs);
     /* the grind thread parks its captures for us: consume + free
@@ -7350,7 +10664,9 @@ static void s247_wait_clear(const char *why) {
     g_s247_failed_gen = -100;
     g_s247_cmd_active = 0;
     LeaveCriticalSection(&g_s247_cs);
-    }
+    if (why)
+        stat_emit("seek: INSTANT-PASS cleared (%s)", why);
+}
 
 /* spawn the grind thread on first use (video thread) */
 static int s247_init(void) {
@@ -7400,9 +10716,14 @@ static int s247_wait_drive(int *out_tgt, int decode_idx) {
         s247_wait_clear("new seek");
         return 0;
     }
-    /* the plan-phase head-start can arm (and post the grind) before
-     * the seek keyframe submits; until the frontier passes the
-     * anchor, stand down (r==0) so the normal loop submits it */
+    /* THE ANCHOR GUARD: with the plan-phase head-start the wait can
+     * be armed (and the grind posted) BEFORE the seek keyframe has
+     * been submitted. Until the anchor decodes (decode_idx passes
+     * it), the driver must stand down entirely -- return 0 (not 1!)
+     * so the normal loop submits the keyframe through the foundry:
+     * the KF-paint instant response and the live's slot pixels both
+     * depend on it, and r==1 would block the submit and deadlock
+     * the landing on the 15s deadline. */
     if (decode_idx <= g_s247_wait_kf) return 0;
     int tgt = g_s247_wait_tgt;
     if (decode_idx >= tgt) {   /* the frontier reached/passed it */
@@ -7484,17 +10805,36 @@ static int s247_wait_drive(int *out_tgt, int decode_idx) {
             s247_wait_clear("geometry shift (exact grind fallback)");
             return 0;
         }
-        av1ff_seek_state_free(blob);
+        /* the consumed capture goes to the accumulating warm entry
+         * (the landing commits the series for repeat seeks; an abort
+         * frees it) -- warm pre-parked captures are re-cached the
+         * same way, so a scrub loop stays warm indefinitely */
+        if (p == tgt)
+            s247_warm_keep_final(blob);
+        else
+            s247_warm_keep_blob(p, blob);
         g_s247_installed++;
+        /* v1.0.5 seek-decode frontier: the boundary restore moved
+         * the codec's honest position to p -- the ghost jumps to it
+         * (the walk's FULL submits from p continue the advance). */
+        sp_advance((int64_t)g_app.seek_gen, p);
         /* the shadow scanner must mirror the span the codec just
          * absorbed virtually (the install made its state exactly
          * what a map-honoring sequential decode would hold at p) --
  * the arm-time pre-feed would double-scan the samples
          * the live now REALLY submits below. */
         s247_shadow_span(decode_idx, p);
+        stat_emit("seek: INSTANT-BOUNDARY %d (state restore #%d)",
+                  p, g_s247_installed);
     } else if (p > decode_idx) {
-        /* pure-skip leap: nothing ingested -- advance the shadow over
-         * the span or the next submit feed distrusts it */
+        /* a PURE-SKIP leap (no entropy stretch below p): the codec
+         * ingested NOTHING in [decode_idx, p) -- the shadow must
+         * advance over the span without scanning, or the next real
+         * submit's feed hits the continuity check (idx !=
+         * g_shadow_pos+1), distrusts the shadow, and every later
+         * CONTINUE-case seek falls back to the slow full reset grind
+         * until the next codec reset (a silent seek-speed loss on
+         * exactly the scrub-heavy sessions that seek the most). */
         g_shadow_pos = p - 1;
     }
     if (p == tgt) {
@@ -7502,7 +10842,20 @@ static int s247_wait_drive(int *out_tgt, int decode_idx) {
          * the normal loop decodes it with the exact state + pixels.
          * The wait is served -- kill the pass's remaining entropy
          * work (nothing ahead of the frontier needs it). */
+        /* v1.0.5: the frontier reaches the target -- the ghost is
+         * full; the landing paint (the land-latch serve) collapses
+         * it a few ms later. */
+        sp_advance((int64_t)g_app.seek_gen, tgt);
         DWORD dt = now - g_s247_wait_t0;
+        /* the warm entry's series is complete: commit it (a repeat
+         * seek to this target re-installs the parked states and
+         * skips the entropy pass entirely) */
+        s247_warm_commit(g_s247_wait_kf, tgt, g_s247_warm_mh);
+        stat_emit("seek: INSTANT-LAND %d -> %d (entropy pass %lums, "
+                  "%d boundary restores%s)",
+                  g_s247_wait_kf, tgt, (unsigned long)dt,
+                  g_s247_installed,
+                  g_s247_warm_gen == gen ? ", warm" : "");
         s247_wait_clear(NULL);
         *out_tgt = tgt;
         return 2;
@@ -7551,6 +10904,14 @@ static void s247_shutdown(void) {
         g_s247_final = NULL;
     }
     LeaveCriticalSection(&g_s247_cs);
+    /* the persistent grind decoder + the warm landing cache die with
+     * the session (the next file's dimensions and sample numbering
+     * invalidate both) */
+    if (g_s247_gdec) {
+        av1dec_destroy(g_s247_gdec);
+        g_s247_gdec = NULL;
+    }
+    s247_warm_clear();
     DeleteCriticalSection(&g_s247_cs);
     g_s247_inited = 0;
     g_s247_wait_gen = -1;
@@ -7561,6 +10922,17 @@ static int s247_enabled(void) {
      * approx-on); the exact grind never arms it. */
     return seek_approx_on() && g_app.av1_dec && !g_app.h264_dec;
 }
+
+/* the soft codec reset on the reset-seek path (default ON;
+ * BRAN_HARD_RESET=1 keeps the destroy+create twin for A/B and as
+ * the emergency fallback). */
+static int soft_seek_reset(void) {
+    static int on = -1;
+    if (on < 0)
+        on = getenv("BRAN_HARD_RESET") ? 0 : 1;
+    return on;
+}
+
 
 
 /* the video thread's coarse pass phase, read by the
@@ -7635,6 +11007,7 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
         if (ui_th)
             SetThreadPriority(ui_th, THREAD_PRIORITY_ABOVE_NORMAL);
     }
+    ZLOG("VideoThreadProc: started");
     /* 1ms timer resolution for the whole playback session. The default
      * 15.6ms Windows quantum turns every Sleep(1..5) below into a
      * 15-31ms stall - visible as video judder and as refill gaps in the
@@ -7726,11 +11099,24 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                     (size_t)vq_n_samples, 1);
                 if (vq_nosub) {
                     vq_emit_arm(0);
+                    stat_emit("vq: display-order mapping armed"
+                              "(%d samples, reorder %s)",
+                              vq_n_samples,
+                              (vq_disp_order[0] != 0 ||
+                               vq_disp_order[vq_n_samples - 1] !=
+                                   vq_n_samples - 1)
+                                  ? "PRESENT" : "none (monotone)");
                     /* the AV1 submit-frontier bound
                      * arms with the mapping -- one line per session
                      * so the on-box log shows the shipped shape (and
                      * BRAN_VQFRONT=0 A/B runs name themselves). */
-                                    } else {
+                    if (g_app.av1_dec && !g_app.h264_dec)
+                        stat_emit("vq: AV1 submit frontier armed"
+                                  "(anchor+lead, ring cap %d/lead %d)%s",
+                                  vq_cap, vq_lead,
+                                  vq_ff_frontier_on()
+                                      ? "" : " [BRAN_VQFRONT=0: OFF]");
+                } else {
                     vq_disp_order = NULL; vq_disp_rank = NULL;
                 }
             } else {
@@ -7750,30 +11136,51 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
             (size_t)g_app.video_width * g_app.video_height * 3 + 64);
     if (!vq_ok) {
         vq_lead = 1;   /* legacy single-frame lookahead */
+        ZLOG("VideoThreadProc: queue alloc failed - legacy direct decode");
     } else {
+        ZLOG("VideoThreadProc: decode-ahead lead=%d frames (%d buffers, "
+             "%s ring %.1fMB/slot)",
+             vq_lead, vq_cap,
+             vq_yuv_mode ? "yuv" : "rgb",
+             (vq_yuv_mode ? (double)vq_yuv_bytes : (double)vq_bytes)
+                 / (1024.0 * 1024.0));
     }
     vq_live = vq_ok ? 1 : 0;
     /* live decode log: one config header per playback start so the*/
-    if (0) /*kept*/ {
+    if (declog_on()) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         int cpus = (int)si.dwNumberOfProcessors;
         const char *fn = "video";
         if (g_app.playlist.files && g_app.playlist.current >= 0 &&
             g_app.playlist.current < g_app.playlist.count)
+            fn = declog_basename(g_app.playlist.files[g_app.playlist.current]);
         /* the self-diagnosing topo line (scan outcome codes,
  * env opt-out flag, derived pw) -- the log's topo=off on
          * a hybrid i3 was unactionable; this line says WHY. */
-                {
+        if (g_app.av1_dec)
+            stat_emit("%s", av1_sched_topo_diag());
+        {
             /* A3: nw=8(p4) -- total lanes + the P-lane width in
              * parens (the rest are E-lanes). 0 parens = not hybrid. */
             int nwv = g_app.av1_dec ? av1_tp_pool_workers() : 0;
             int pwv = g_app.av1_dec ? av1_tp_pwidth() : 0;
             int lfl = g_app.av1_dec ? av1ff_lf_thread_planned() : 0;
+            stat_emit("[DECODE] start %s %dx%d vq_lead=%d vq_cap=%d "
+                      "vq_fmt=%s cpus=%d cores=%d nw=%d(p%d) lflt=%d "
+                      "adapt=%d mmcss=%d perf=%d topo=%s rt=%s",
+                      fn, g_app.video_width, g_app.video_height,
+                      vq_lead, vq_cap, vq_yuv_mode ? "yuv" : "rgb",
+                      cpus, bran_phys_cores(), nwv, pwv, lfl,
+                      (g_app.av1_dec && vq_ok)
+                          ? av1_tp_adapt_active() : 0,
+                      mmcss_bound, g_perf_guard_ok,
+                      av1_sched_topo_desc(),
+                      g_app.av1_dec ? av1_tp_split_desc() : "off");
         }
         /* one line describing the steady-lanes policy (replaces
          * the whole tpmode: transition stream the ladder emitted). */
-        /* the banner was a LITERAL log line
+        /* the banner goes through stat_emit as a LITERAL
          * ("%s" + one arg), never as a format -- earlier rounds let
          * raw text through as the fmt and any bare percent in the
          * prose ("-28.6% on q_and_a") became a bogus conversion
@@ -7781,10 +11188,18 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
          * crash right after the [DECODE] start line (every battery
          * run rc=5).  Same for the [TELEM] fmt lines below: any
          * future prose edits keep their percent signs harmless. */
+        stat_emit("%s", "sched: " BRAN_PLAYER_VERSION " EXACT-FRAME seeks "
+                  "(every seek decodes to its target -- no keyframe "
+                  "snapping, no stale-reference preview; drag = live "
+                  "seek steering with coalescing; release hands off "
+                  "the already-landed frame; forward seeks continue "
+                  "from the live decode frontier)");
     }
     /* deep telemetry session (reset + sampler + machine header).
      * Must run after the [DECODE] start header so the log reads
  * [DECODE] start... then [TELEM].. */
+    telem_track_start();
+    telem_emit_header(vq_lead, vq_cap);
     /* interleave present decisions between OBUs of long
      * multi-OBU packets (altref pyramids) via the decoder hook. */
     if (g_app.av1_dec)
@@ -7809,6 +11224,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
             DWORD s_now = GetTickCount();
             if (s_now - s_vid_last >= 1000) {
                 s_vid_last = s_now;
+                ZLOG("VID: alive tid=%lu idx=%d quit=%d playing=%d "
+                     "hold=%d",
+                     (unsigned long)GetCurrentThreadId(), decode_idx,
+                     (int)g_app.video_thread_quit,
+                     (int)g_app.is_playing,
+                     (int)g_app.clock_hold_active);
             }
             g_vt_decode_idx = decode_idx;   /* diag mirror */
         }
@@ -7897,12 +11318,152 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
             else Sleep(20);
             continue;
         }
+#ifdef BRAN_TELEM
+        /* vq occupancy census -- every ACTIVE pass (decode passes
+         * `continue` before the pass-end sleep, so sampling at the top
+         * is the only unbiased spot) */
+        {
+            int c = vq_count;
+            if (c < 0) c = 0;
+            if (c > 64) c = 64;
+            bt_vq_occ[c]++;
+            bt_passes++;
+        }
+#endif
         /* master clock: guarded driver read + QPC interpolation
          * (read_master_clock_sample / audio_clock_interp; a seek
          * re-anchors the servo on the new device counter). */
         int64_t raw_c = 0;
         int s249e_pre = qs_fired;   /* the mask clears qs_fired */
         int64_t clock_sample = read_master_clock_sample(&raw_c);
+#ifdef Z_DEBUG
+        {   /* flake hunt: what did THIS pass's read return? */
+            static DWORD s249e_t = 0;
+            if (s249e_pre) {
+                DWORD n249 = GetTickCount();
+                if (n249 - s249e_t > 2) {  /* dedup the OBU-hook spam */
+                    s249e_t = n249;
+                    ZLOG("read ret=%lld raw_c=%lld pb=%d"
+                         "pf_pass=%d paused_clk=%lld",
+                         (long long)clock_sample, (long long)raw_c,
+                         g_app.playback_sample, (int)pf_pass,
+                         (long long)paused_clock);
+                }
+            }
+        }
+#endif
+#ifdef Z_DEBUG
+        /* clock trace (BRAN_CLOCKTRACE=1) -- the pause/resync
+         * bug hunt: raw device-mapped word, the servo'd clock, the
+         * fill frontier, the presented frame, 5x/sec.
+ * S1150: + tail/hold/grind state on the same line,
+         * and the BRAN_SEEKASSERT=1 invariant probe:
+         *   (a) clock ON the committed timeline: clk must sit at the
+         *       committed target (hold) or within target + speed x
+         *       wall-elapsed + slack (playback). A clk minutes off =
+         *       the "audio minutes ahead" field bug, on-box.
+         *   (b) audible-vs-clock: once the hold is gone the audible
+         *       position must track the clock within the 2s queue
+         *       depth (catches a fill thread stuck at the OLD
+         *       position: clock right, AUDIO WRONG = "completely
+         *       offset" audio).
+         *   (c) video-vs-clock: outside grinds the displayed frame
+         *       must cover the clock (catches the video burning to a
+         *       stale-ahead clock while audio plays the target). */
+        {
+            static int ct_on = -1;
+            if (ct_on < 0)
+                ct_on = getenv("BRAN_CLOCKTRACE") ? 1 : 0;
+            if (ct_on) {
+                static DWORD ct_last;
+                DWORD nowT = GetTickCount();
+                if (nowT - ct_last >= 200) {
+                    ct_last = nowT;
+                    ZLOG("CLKt raw=%lld clk=%lld cur=%d disp=%d "
+                         "pb=%d paused=%d gen=%d tail=%d hold=%d "
+                         "grind=%d",
+                         (long long)raw_c, (long long)clock_sample,
+                         g_app.current_sample, g_app.video_cur_idx,
+                         g_app.playback_sample, g_app.is_paused,
+                         (int)g_app.seek_gen, (int)g_app.audio_tail,
+                         (int)g_app.clock_hold_active, vq_seek_grind);
+                }
+            }
+            {
+                static int sa_on = -1;
+                if (sa_on < 0)
+                    sa_on = getenv("BRAN_SEEKASSERT") ? 1 : 0;
+                if (sa_on) {
+                    static DWORD sa_last;
+                    DWORD nowT2 = GetTickCount();
+                    int64_t rate = g_app.audio_sample_rate > 0
+                        ? (int64_t)g_app.audio_sample_rate : 48000;
+                    if (nowT2 - sa_last >= 200) {
+                        sa_last = nowT2;
+                        int64_t tgt = g_dbg_commit_smp;
+                        if (tgt >= 0 &&
+                            (int64_t)g_app.seek_gen == g_dbg_commit_gen &&
+                            !g_app.is_paused) {
+                            DWORD since = nowT2 - g_dbg_commit_tick;
+                            double spd = speed_effective();
+                            int64_t slack = rate / 4;      /* 250ms */
+                            int64_t hi = tgt + (int64_t)((double)since
+                                         / 1000.0 * spd * (double)rate)
+                                         + rate * 3 / 4 + slack;
+                            if (since > 2500 &&
+                                (clock_sample < tgt - slack ||
+                                 clock_sample > hi))
+                                ZLOG("SASSERT: CLOCK OFF TIMELINE "
+                                     "clk=%lld tgt=%lld delta=%lld "
+                                     "since=%ums gen=%d pb=%d cur=%d "
+                                     "disp=%d tail=%d",
+                                     (long long)clock_sample,
+                                     (long long)tgt,
+                                     (long long)(clock_sample - tgt),
+                                     (unsigned)since, (int)g_app.seek_gen,
+                                     g_app.playback_sample,
+                                     g_app.current_sample,
+                                     g_app.video_cur_idx,
+                                     (int)g_app.audio_tail);
+                        }
+                        /* (b) audible tracks the clock once the hold
+                         * is gone and the tail is not free-running
+                         * (S1150: skip the teardown window -- the quit
+                         * path resets the device while pb holds the
+                         * last live estimate; that is not a bug) */
+                        /* seek-commit grace -- a seek landing
+                         * during the audio thread's staged wait
+                         * re-anchors the ledger one stage later, so
+                         * the clock (rebased at commit) legitimately
+                         * runs ahead of pb for that window (the
+                         * CLOCK OFF TIMELINE check above uses the
+                         * same pattern with 2500ms; convergence is
+                         * separately proven by AVSYNC final=0ms on
+                         * every sweep). */
+                        int in_seek_grace =
+                            (int64_t)g_app.seek_gen == g_dbg_commit_gen &&
+                            (DWORD)(nowT2 - g_dbg_commit_tick) < 600;
+                        if (!in_seek_grace &&
+                            !g_app.clock_hold_active && !g_app.audio_tail &&
+                            !g_app.is_paused && !g_app.audio_thread_quit &&
+                            g_app.playback_sample > 0) {
+                            int64_t dv = (int64_t)g_app.playback_sample
+                                       - clock_sample;
+                            if (dv < 0) dv = -dv;
+                            if (dv > (int64_t)rate * 5 / 2)
+                                ZLOG("SASSERT: AUDIO POSITION OFF CLOCK "
+                                     "pb=%d clk=%lld delta=%lld gen=%d "
+                                     "cur=%d",
+                                     g_app.playback_sample,
+                                     (long long)clock_sample,
+                                     (long long)dv, (int)g_app.seek_gen,
+                                     g_app.current_sample);
+                        }
+                    }
+                }
+            }
+        }
+#endif
         if (pf_pass) {
             /* prefetch-under-pause: the clock is FROZEN at the
              * latch (re-latched after any seek). Belt-and-suspenders
@@ -7999,6 +11560,8 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         vq_seek_land_smp == sc_smp[hit]) {
                         vq_seek_land_smp = -1;
                         vq_seek_land_rank = -1;   
+                        sp_on = 0;   /* v1.0.5: the instant cached
+                                     * landing collapses the ghost too */
                     }
                 }
             }
@@ -8124,6 +11687,17 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                 vq_snap_on() ? vq_pace_eff() : -1.0,
                                 vq_frame_budget_ms(),   
                                 &plan);
+#ifdef Z_DEBUG
+                if (act == VQ_SYNC_RESET)
+                    ZLOG("S249diag: RESET disp=%d last_disp=%d "
+                         "decode_idx=%d start=%d pre_gen=%d "
+                         "consumed_gen=%d live_gen=%d ring=[%d..%d] "
+                         "clk=%lld",
+                         disp, core.last_disp, core.decode_idx,
+                         plan.start, pre_gen,
+                         (int)s205_consumed_gen, (int)g_app.seek_gen,
+                         ring_lo, ring_hi, (long long)clock_sample);
+#endif
             /* freeze policy: the decision core asked for a clock
              * re-anchor (unaffordable seek grind / hopeless lag).
              * Re-anchor WITHOUT arming the exact-seek hold: the video
@@ -8155,6 +11729,27 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             snap_smp = g_app.total_samples;
                     }
                 }
+                stat_emit("snap: clock %d -> %d (pace=%.1fms sust=%.1fms "
+                          "budget=%.1fms gap=%d est=%.0fms) %s",
+                          disp_smp, snap_smp280,
+                          vq_pace_ms, vq_sust_ms, vq_frame_budget_ms(),
+                          disp - decode_idx,
+                          (double)(disp < plan.clock_snap
+                                   ? plan.clock_snap - disp
+                                   : disp - decode_idx) * vq_pace_eff(),
+                          plan.start >= 0 && plan.codec_reset
+                              ? "skip-fwd" : "reanchor");
+#ifdef BRAN_TELEM
+                /* LOG2: snap accounting for the [AVSYNC] ledger:
+                 * every snap gives up (clock_snap - disp) frames of
+                 * backlog by jumping the clock forward. */
+                if (telem_on()) {
+                    bt_tl.snap_events++;
+                    if (plan.clock_snap > disp)
+                        bt_tl.snap_skip_frames += plan.clock_snap - disp;
+                    bt_tl.snap_last_tick = GetTickCount();
+                }
+#endif
                 /* the snap re-anchors the clock + resets the device
                  * - the same critical section the audio thread's write
                  * path and the UI trims use, so no fill can straddle it
@@ -8210,6 +11805,11 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                      * solely in sample 0, and without the seed a fresh
                      * decoder decodes NOTHING after a mid-file reset -
                      * the post-seek eternal hold. */
+                    ZLOG("VideoThreadProc: resync %d -> %d (reset)",
+                         decode_idx, plan.start);
+#ifdef BRAN_TELEM
+                    bt_resyncs++;
+#endif
                     /* the destroy drains the foundry (lane joins
                      * + pool flush) -- time it; a slow destroy under
                      * video_lock stalls the UI paint path, and the
@@ -8219,14 +11819,40 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                     static LARGE_INTEGER d_fq = { 0 };
                     if (!d_fq.QuadPart) QueryPerformanceFrequency(&d_fq);
                     QueryPerformanceCounter(&d0);
-                    /* held triples belong to the OLD decoder's
-                     * buf3 pool -- release them all BEFORE the pool
-                     * dies (the flush below would otherwise release
-                     * into the NEW decoder's pool). */
+                    /* held triples: the ring sweep below releases the
+                     * slots the flush drops; releasing all holds here
+                     * keeps the buf3 pool tight through the reset (the
+                     * soft reset keeps the pool alive -- the release
+                     * discipline is the same either way). */
                     g_vid_phase = VPH_RESET;   
                     vq_holds_release_all();
                     EnterCriticalSection(&g_app.video_lock);
-                    if (g_app.av1_dec) { av1dec_destroy(g_app.av1_dec);
+                    /* THE SOFT CODEC RESET: av1dec_reset returns the
+                     * decoder to fresh-post-create state while every
+                     * allocation survives (plane pool, mi grid, slot
+                     * arrays, foundry instance banks + work pools) --
+                     * the destroy+create cycle this replaces spent
+                     * nearly its whole wall re-allocating them and
+                     * first-touching the pages (the measured
+                     * first-keyframe delta is ~2x at 1080p). The seek
+                     * always restarts at a KEYFRAME, which is
+                     * self-contained by spec (CDF re-init, all-slots
+                     * refresh), so the zeroed bank is never read
+                     * before rewritten. BRAN_HARD_RESET=1 keeps the
+                     * destroy+create twin (A/B + the emergency
+                     * fallback). */
+                    if (g_app.av1_dec && soft_seek_reset()) {
+                        av1dec_reset(g_app.av1_dec);
+                        /* re-seed the sequence header (idempotent; the
+                         * in-band-only case carries it solely in
+                         * sample 0) */
+                        if (g_app.video_track->codec_config &&
+                            g_app.video_track->codec_config_size > 0)
+                            av1dec_set_config(g_app.av1_dec,
+                                              g_app.video_track->codec_config,
+                                              g_app.video_track->codec_config_size);
+                    } else if (g_app.av1_dec) {
+                        av1dec_destroy(g_app.av1_dec);
                         g_app.av1_dec = av1dec_create(g_app.video_width, g_app.video_height);
                         if (g_app.av1_dec && g_app.video_track->codec_config &&
                             g_app.video_track->codec_config_size > 0)
@@ -8239,13 +11865,19 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                          * on the fresh decoder (video thread). */
                         if (g_app.av1_dec)
                             av1dec_set_obu_hook(g_app.av1_dec,
-                                                av1_obu_progress_hook, NULL); }
+                                                av1_obu_progress_hook, NULL);
+                    }
                     if (g_app.h264_dec) { h264dec_destroy(g_app.h264_dec);
                         g_app.h264_dec = h264dec_create(g_app.video_track->codec_config,
                                                         g_app.video_track->codec_config_size,
                                                         g_app.video_width, g_app.video_height); }
                     LeaveCriticalSection(&g_app.video_lock);
                     QueryPerformanceCounter(&d1);
+                    stat_emit("reset: codec %d -> %d %s=%.1fms",
+                              decode_idx, plan.start,
+                              soft_seek_reset() ? "soft" : "destroy+create",
+                              (double)(d1.QuadPart - d0.QuadPart) * 1000.0 /
+                                  (double)d_fq.QuadPart);
                     g_app.video_cur_idx = -1;
                     seekscan_reset();
                 }
@@ -8253,6 +11885,7 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                 vq_emit_arm(decode_idx);   /* the new segment's
                     * never-submit prefix is [0, decode_idx); skips
                     * re-accumulate from here */
+                ZLOG("S241probe: post-reset decode_idx=%d", decode_idx);
                 /* only a SEEK (or device back-jump) flushes the
                  * ring -- plan.flush_ring. An ORGANIC overload relock
                  * (decode jumped to the keyframe covering the clock,
@@ -8274,7 +11907,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                     vq_reset();
                 } else if (plan.codec_reset) {
                     int dropped = vq_sweep_dead_holds();
-                                    }
+                    if (dropped > 0)
+                        stat_emit("vq: organic reset swept %d dead-hold "
+                                  "slot%s (ring %d left)",
+                                  dropped, dropped == 1 ? "" : "s",
+                                  vq_count);
+                }
                 /* arm the closure plan for this SEEK grind
                  * (organic relocks keep their previews: skipped frames
                  * would never display, so no closure). The shadow
@@ -8301,8 +11939,11 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             }
                         }
                     }
+                    ZLOG("S241probe: pre-closure arm (start=%d disp=%d "
+                         "wend=%d)", plan.start, disp, wend);
                     int nskipped = seek_closure_arm(plan.start, disp,
                                                     wend);
+                    ZLOG("S241probe: closure armed");
                     /* THE HONEST HOLD ESTIMATE. The commit-time estimate
                      * priced the FULL keyframe..target span at the
                      * pace EMA; the closure now proves the real decode
@@ -8319,6 +11960,10 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                        * vq_pace_ms + 250.0;
                         if (e > 30000.0) e = 30000.0;
                         InterlockedExchange(&g_hold_est_ms, (LONG)e);
+                        stat_emit("seek: hold est %ldms (%d needed "
+                                  "samples x %.1fms, was span-based)",
+                                  (long)e, vq_nfull + vq_nentropy,
+                                  vq_pace_ms);
                     }
                 } else {
                     vq_skip_clear();
@@ -8360,12 +12005,16 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                      * (the grind thread, the closure map, decode_idx);
                      * translate the rank-space plan points once */
                     int s234_start = vq_sample_of_rank(plan.start);
+                    ZLOG("S241probe: arm entry (start=%d disp=%d)",
+                         s234_start, disp_smp);
                     int target = disp_smp;
                     if (vq_seek_land_smp >= 0 &&
                         vq_seek_land_gen == (int64_t)g_app.seek_gen &&
                         vq_seek_land_smp < tv)
                         target = (int)vq_seek_land_smp;
                     if (target > s234_start + 1) {
+                        ZLOG("S241probe: arm+shadow loop (kf=%d"
+                             "tgt=%d)", s234_start, target);
                         g_s234_kf = s234_start;
                         g_s234_jump = target;
                         g_s234_gen = (int)g_app.seek_gen;
@@ -8396,13 +12045,25 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                          * kf's refresh-255 overwrites every slot, so
                          * the pre-seek shadow state is irrelevant). */
                         g_shadow_pos = plan.start - 1;
-                        /* the grind head-start: post the entropy pass
+                        stat_emit("seek: INSTANT-ARM kf=%d -> target=%d "
+                                  "(skipping %d grind frames; landing "
+                                  "exact)",
+                                  plan.start, target,
+                                  target - plan.start - 1);
+                        /* THE GRIND HEAD-START: post the entropy pass
                          * NOW, from the plan phase -- the grind thread
-                         * decodes its own kf copy entropy-only, so
-                         * the kf-decode window runs concurrent with
-                         * the grind's span walk instead of ahead of
-                         * it. Declined here: the kf-landing site
-                         * retries unchanged. */
+                         * decodes its own keyframe copy entropy-only
+                         * and never needs the live's kf decode, so
+                         * the whole kf-decode + KF-paint window runs
+                         * CONCURRENT with the grind's span walk
+                         * instead of ahead of it. Same command the
+                         * wait poller would post one pass later (after
+                         * the kf lands); the landing latency loses the
+                         * kf-decode window. The anchor guard in
+                         * s247_wait_drive keeps the driver stood down
+                         * until the live's kf submit lands. Declined
+                         * here: the kf-landing site retries unchanged
+                         * (a scrub redirect may re-arm the maps). */
                         if (s247_pass_arm((int)g_app.seek_gen,
                                           s234_start, target))
                             s247_try_post();
@@ -8434,6 +12095,8 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                     }
                 }
                 seek_closure_arm(decode_idx, disp, wend);
+                stat_emit("seek: CONTINUE from %d to %d (no codec reset, "
+                          "no keyframe re-grind)", decode_idx, disp);
             }
             /* Grind state for the present step (bran_vqcore.h): an
              * ORGANIC catch-up grind shows fast-forward previews; a
@@ -8490,7 +12153,20 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                 GetTickCount() - g_chase_last_resume <
                                     CHASE_RESTICK_MS) {
                                 g_chase_sticky = 1;
+                                stat_emit("[CHASE] STICKY: the decoder "
+                                          "cannot hold this file in "
+                                          "realtime (lag %.0fms, work-ema "
+                                          "%.0fms/f) -- audio paused, "
+                                          "presenting at decode rate to "
+                                          "the end of the track",
+                                          lag_ms, vq_pace_ms);
                             } else {
+                                stat_emit("[CHASE] armed: decode lag "
+                                          "%.0fms sustained (work-ema "
+                                          "%.0fms/f) -- audio paused, "
+                                          "presenting the decode frontier "
+                                          "until it catches the clock",
+                                          lag_ms, vq_pace_ms);
                             }
                             g_chase_lag_since = 0;
                         }
@@ -8517,6 +12193,8 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                    CHASE_RESUME_SUSTAIN) {
                             g_chase_resumes++;
                             g_chase_last_resume = GetTickCount();
+                            stat_emit("[CHASE] caught up (lag %.0fms) -- "
+                                      "audio resumed in sync", lag_ms);
                             chase_disarm("caught up");
                         }
                     } else {
@@ -8548,6 +12226,16 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                 DWORD s250_now = GetTickCount();
                 if (s250_now - s250_t >= 1000) {
                     s250_t = s250_now;
+                    ZLOG("S250valve: disp=%d vqc=%d dispd=%d dec=%d "
+                         "land=%d/%lld lgen=%lld gen=%d hgen=%d "
+                         "hold=%d map=%d sg=%d",
+                         disp, vq_count, vq_displayed, decode_idx,
+                         vq_seek_land_smp, (long long)vq_seek_land_gen,
+                         (long long)g_app.seek_gen,
+                         g_app.clock_hold_gen,
+                         (int)g_app.clock_hold_active,
+                         vq_skip_map ? 1 : 0, vq_seek_grind,
+                         g_chase_active ? 1 : 0);
                     /* the BLACK-SCREEN witness. The
                      * field bug: "open an mp4, audio plays, video
                      * never shows; seeking doesn't fix; opening a new
@@ -8565,11 +12253,24 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         if (!s275_warned &&
                             s250_now - s275_t0 >= 3000) {
                             s275_warned = 1;
+                            ZLOG("VIDNOPAINT after %ums"
+                                 "(dec=%d disp=%d vqc=%d phase=%d "
+                                 "quit=%d playing=%d vsup=%d "
+                                 "hw=%p)",
+                                 (unsigned)(s250_now - s275_t0),
+                                 decode_idx, disp, vq_count,
+                                 (int)g_vid_phase,
+                                 (int)g_app.video_thread_quit,
+                                 (int)g_app.is_playing,
+                                 (int)g_app.video_supported,
+                                 (void *)g_app.hwave);
                         }
                     } else {
                         s275_t0 = s250_now;   /* painted: re-arm */
                         if (s275_warned) {
                             s275_warned = 0;
+                            ZLOG("paint recovered (painted=%d)",
+                                 (int)g_vt_painted);
                         }
                     }
                 }
@@ -8590,8 +12291,23 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                  * (vq_displayed), not the frozen clock's disp -- the
                  * jitter recorder must mark what actually hit the
                  * screen or the cadence reads as a flat line. */
+                jtr_mark(vq_sample_of_rank(
+                    g_chase_active ? vq_displayed : disp));   
+#ifdef BRAN_TELEM
+                if (telem_on()) bt_tl_paint();   /* LOG2 */
+#endif
             }
             }
+#ifdef BRAN_TELEM
+            /* LOG2: per-pass timeline hook -- live desync, decode
+             * lag, queue starvation, rollup cadence. Same thread, plain
+             * state, one mp4 pts lookup per pass. */
+            if (telem_on())
+                bt_tl_pass(audio_clock_ms, disp,
+                           vq_rank_of_sample(decode_idx),   
+                           vq_done_smp,   /* rank (set at push) */
+                           vq_ok ? vq_count : 0, vq_displayed);
+#endif
 
             /* ( the citizenship ladder that lived here is
              * DELETED -- plain NORMAL priorities everywhere; see the
@@ -8642,9 +12358,17 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             tag288 = (vq_n_samples > 0)
                                        ? vq_n_samples - 1 : 0;
                         vq_push(tag288);
+#ifdef BRAN_TELEM
+                        bt_s280_emissions++;
+#endif
                         s288_n++;
                     }
-                                    }
+                    if (s288_n > 0)
+                        stat_emit("EOS tailout +%d frame%s"
+                                  "(reorder drain at frontier %d)",
+                                  s288_n, s288_n == 1 ? "" : "s",
+                                  decode_idx);
+                }
             }
 
             /* tail drain: once the audio has ended and every
@@ -8737,7 +12461,13 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             vq_staged_y = hy; vq_staged_u = hu;
                             vq_staged_v = hv;
                             vq_staged_ys = hys; vq_staged_cs = hcs;
+#ifdef BRAN_TELEM
+                            bt_hold_pushes++;
+#endif
                         } else {
+#ifdef BRAN_TELEM
+                            bt_hold_copies++;
+#endif
                             if (vq_staged_hold) {
                                 av1dec_hold_release(g_app.av1_dec,
                                                     vq_staged_hold);
@@ -8746,10 +12476,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         }
                     }
                     if (closed) {
-                        double work = wall;
+                        double work = telem_frame(si, wall);
                         vq_pace_update(work);   /* grind budget */
                         vq_sust_collect(vq_ok && vq_count == 0 &&
                                        vq_rank_of_sample(si) < disp); /* + */
+                        fh_record(si, work);
+                        declog_frame(si, work, nf);
                         /* far-ahead paused-prefetch frames go
                          * to the history cache ONLY (the queue keeps
                          * its resume cushion); every QUEUED frame is
@@ -8817,10 +12549,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         av1dec_get_cc(g_app.av1_dec, &vq_staged_cc);
                     }
                     if (closed) {
-                        double work = wall;
+                        double work = telem_frame(si, wall);
                         vq_pace_update(work);   /* grind-budget pace */
                         vq_sust_collect(vq_ok && vq_count == 0 &&
                                        vq_rank_of_sample(si) < disp); /* + */
+                        fh_record(si, work);
+                        declog_frame(si, work, nf);
                         /* same routing as the hold branch --
                          * cache-only for far prefetch, capture-at-push
                          * for everything queued. */
@@ -8856,10 +12590,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         /* headline + histogram report the WORK
                          * time (decode stages), not the pipeline
                          * latency -- see telem_frame */
-                        double work = wall;
+                        double work = telem_frame(si, wall);
                         vq_pace_update(work);   /* grind-budget pace */
                         vq_sust_collect(vq_ok && vq_count == 0 &&
                                        vq_rank_of_sample(si) < disp); /* + */
+                        fh_record(si, work);
+                        declog_frame(si, work, nf);
                         if (ff_cv_any) {
                             if (vq_ok) {
                                 memcpy(vq_stage, vq_stage_ff, vq_bytes);
@@ -8924,6 +12660,9 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
             if (g_app.vq_warm_target > 0 && !g_app.vq_warm_ok &&
                 vq_count >= g_app.vq_warm_target) {
                 InterlockedExchange(&g_app.vq_warm_ok, 1);
+                stat_emit("[ ] warm-start: ring banked %d frames"
+                          "(target %d) -- clock released",
+                          vq_count, g_app.vq_warm_target);
             }
             int lead_anchor = g_chase_active ? vq_displayed : disp;
             /* the AV1 submit-frontier bound. The 
@@ -9073,6 +12812,9 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         /* diag: bracket the decode + push to
                          * pin the submit-phase stall site (B-frame
                          * reorder hang post-mortem). */
+                        ZLOG_IF((++s_diag_dec & 0x3f) == 1,
+                                "DIAG: pre-decode s=%d ring=%d",
+                                decode_idx, (int)vq_count);
                         if (vq_ok) {
                             /* the boundary guard -- a
                              * display boundary firing DURING this
@@ -9145,6 +12887,9 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             LeaveCriticalSection(&g_app.video_lock);
                         }
                         QueryPerformanceCounter(&h1);
+                        declog_frame(decode_idx,   /* live log */
+                                     (double)(h1.QuadPart - h0.QuadPart) *
+                                         1000.0 / (double)h_fq.QuadPart, 0);
                     } else if (g_app.av1_dec) {
                         /* No lock while decoding: the codec is exclusively
                          * owned by this thread during synced playback,
@@ -9230,6 +12975,10 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                     PostMessage(g_app.hwnd_main,
                                                 WM_VIDEO_FRAME, 0, 0);
                             }
+                            fh_record(decode_idx, sw);
+                            declog_frame(decode_idx, sw,
+                                         av1dec_last_frames(g_app.av1_dec));
+                            telem_frame(decode_idx, sw);
                             vq_pace_update(sw); /* sync-path pace */
                             /* sync path: wall IS the work time */
                         } else if ((sample = av1dec_submit(g_app.av1_dec,
@@ -9238,6 +12987,13 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                    == AV1SUBMIT_FULL) {
                             vd = NULL;   /* view: no free, retry next pass */
                             ff_submit_full = 1;   /* retry next pass */
+                            ZLOG_IF(++s241_full_ct % 50 == 1,
+                                    "S241probe: submit FULL x%d "
+                                    "(decode_idx=%d)",
+                                    s241_full_ct, decode_idx);
+#ifdef BRAN_TELEM
+                            bt_submit_full_seen++;
+#endif
                         } else if (sample >= 0) {
                             got_frame = 1;   /* collected above/below */
                             /* the foundry owns this sample now --
@@ -9306,6 +13062,9 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                     : vq_rank_of_sample(decode_idx);
                                 if (tag280 < 0) tag280 = decode_idx;
                                 vq_push(tag280);
+#ifdef BRAN_TELEM
+                                bt_s280_emissions++;
+#endif
                             }
                             if (!vq_ok && g_app.hwnd_main)
                                 PostMessage(g_app.hwnd_main, WM_VIDEO_FRAME, 0, 0);
@@ -9329,6 +13088,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                     decoded_one = 0;
                     ff_full_sleep = 1;
                 } else {
+                    /* v1.0.5 seek-decode frontier: this gen's walk
+                     * submitted another sample -- the ghost grows
+                     * (foundry submit == decode coverage; the async
+                     * pixel drain tracks it closely, and the gen /
+                     * target guards reject any stale overshoot). */
+                    sp_advance((int64_t)g_app.seek_gen, decode_idx);
                     decode_idx++;
                     /* / the INSTANT jump arm -- the
                      * keyframe just decoded through the normal loop
@@ -9354,11 +13119,16 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             /* grind unavailable (no thread / not
                              * eligible): the exact grind continues
                              * from kf+1 -- the safe landing */
+                            stat_emit("seek: INSTANT declined kf=%d "
+                                      "(exact grind fallback)",
+                                      g_s234_kf);
                         }
                     }
                     g_s234_jump = -1;   /* one-shot: consumed or stale */
                     decoded_one = 1;
-                                    }
+                    if (decode_idx >= tv)
+                        fh_report();   /* BRAN_FRAMEHIST: whole-track report */
+                }
             }
             if (decoded_one) {
                 /* BRAN_SLOWDEC_MS -- per-DECODE throttle
@@ -9391,6 +13161,9 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
             InterlockedExchange(&g_app.video_done, 1);
         }
         if (ff_full_sleep) {
+            ZLOG_IF(++s241_fullsl_ct % 50 == 1,
+                    "S241probe: full-sleep x%d (decode_idx=%d)",
+                    s241_fullsl_ct, decode_idx);
             /* the caller is BACKPRESSURE-BLOCKED here --
              * the foundry ring is saturated and THIS thread (the only
              * collector) has nothing to present yet. On the APG 4K60
@@ -9444,6 +13217,10 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                          * second */
         }
     }
+    ZLOG("VideoThreadProc: exiting");
+#ifdef BRAN_TELEM
+    telem_track_stop();   /* EOF report before the other reports */
+#endif
     /* the grind thread dies with the video thread (the
      * session is over; any parked pass decoder goes with it). */
     s247_wait_clear(NULL);
@@ -9461,6 +13238,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
      * c <= current_sample guard rejected. Anything above a few percent
      * means the raw device clock is masked (silence-fed device time or
      * a fill stall) and the master clock is running on the fallback. */
+    if (ac_polls > 0)
+        stat_emit("clock: polls=%lld masked=%lld (%.2f%%)",
+                  (long long)ac_polls, (long long)ac_masked,
+                  100.0 * (double)ac_masked / (double)ac_polls);
+    jtr_report();   /* BRAN_JITTER: whole-track cadence report */
+    paint_report(); /* BRAN_PAINTMS: whole-track paint-cost report */
     timeEndPeriod(1);
     /* restore the UI thread's citizenship and release the
      * MMCSS registration (thread is about to exit; both are no-ops
@@ -9503,6 +13286,12 @@ static void mp3_stream_fill(int64_t need) {
     QueryPerformanceFrequency(&fqc);
     QueryPerformanceCounter(&ft0);
     int ring = g_app.audio_ring_mask + 1;
+    /* v1.0.5: the fill decodes through the session SOURCE (the sliding
+     * window over the file mapping, or the VFS view) -- mp3_strm_off
+     * is the ABSOLUTE file cursor; the wstream translates regions. */
+    mp3_wstream_t ws;
+    mp3_wstream_init(&ws, g_app.mp3_src, g_app.mp3_strm, g_app.mp3_strm_off);
+    ws.eof = g_app.mp3_strm_eof;
     while (g_app.audio_ring_filled < need) {
         /* never write over data the reader has not consumed yet */
         if (g_app.audio_ring_filled - (int64_t)g_app.current_sample
@@ -9510,9 +13299,8 @@ static void mp3_stream_fill(int64_t need) {
             break;
         int16_t tmp[2304];
         int got_ch = 0, got_sr = 0;
-        int got = z_mp3dec_decode_stream(g_app.mp3_strm, g_app.mp3_strm_data,
-                                         g_app.mp3_strm_size, &g_app.mp3_strm_off,
-                                         tmp, 2304, &got_ch, &got_sr);
+        int got = mp3_wstream_next(&ws, tmp, 2304, &got_ch, &got_sr, NULL);
+        g_app.mp3_strm_off = ws.off;
         if (got < 0) break;
         if (got == 0) {
             /*             * order): NO toast on this path.  This fill is demand-paced
@@ -9585,10 +13373,100 @@ static void mp3_stream_sync(void) {
     int64_t floor = ring_valid_floor();
     if (cur >= floor && cur <= filled + (int64_t)ring)
         return;   /* inside the VALID window (or ahead: sequential fill) */
+    ZLOG("mp3_stream: seek %lld -> %lld (ring reset; epoch floor %lld)",
+         (long long)filled, (long long)cur, (long long)floor);
     if (cur < 0) cur = 0;
     z_mp3dec_reset(g_app.mp3_strm);
-    g_app.mp3_strm_off = z_mp3dec_seek_to_sample(
-        g_app.mp3_strm, g_app.mp3_strm_data, g_app.mp3_strm_size, (int)cur);
+    /* v1.0.5: the windowed seek walk (same engine walk, pin-driven).
+     * v1.0.5 ROUND 2: through the SESSION CHECKPOINT MAP -- the walk
+     * starts at the last checkpoint at/below the target instead of
+     * byte 0.  This is the backward-seek fix: the old from-0 walk was
+     * O(whole file) parse work on this TIME_CRITICAL thread, so a
+     * held seek-back key (every repeat past the ring floor) pegged a
+     * core and starved waveOut (the "cuts audio + CPU spike" report).
+     * A map seek parses <= 256 headers (~sub-millisecond) wherever
+     * the target is; no map (VFS fallback lanes, alloc failure) keeps
+     * the plain walk -- exact either way, only the work differs. */
+    size_t strm_off = 0;
+    {
+        LARGE_INTEGER sqf, sq0, sq1;
+        QueryPerformanceFrequency(&sqf);
+        QueryPerformanceCounter(&sq0);
+        strm_off = z_mp3dec_seek_to_sample_map(
+            g_app.mp3_strm, g_app.mp3_src, g_app.mp3_strm_size, (int)cur,
+            mp3_src_pin_fn, &g_mp3_seekmap);
+        QueryPerformanceCounter(&sq1);
+        double walk_ms = (double)(sq1.QuadPart - sq0.QuadPart) * 1000.0 /
+                         (double)sqf.QuadPart;
+        ZLOG("mp3_stream: anchor walk %.2fms (%d ckpts) -> off %zu",
+             walk_ms, g_mp3_seekmap.n, strm_off);
+    }
+    /* v1.0.5 ROUND 3 -- the residual backward-seek cut.  Round 2 made
+     * the re-anchor WALK cheap; what remained was the AUDIO.  The walk
+     * lands on the target frame with a freshly reset decoder, but an
+     * MP3 frame's main data usually begins up to 511 bytes EARLIER
+     * (the bit reservoir: main_data_begin bytes carried in from the
+     * preceding frames).  A reset decoder zero-pads that prefix, so
+     * the anchor frame decoded garbled/concealed -- a frame or two of
+     * wrong audio (~26-52 ms) after every re-anchored seek.  Forward
+     * arrow-holds almost never re-anchor (the ring already holds the
+     * audio ahead of the cursor and sync returns inside-window),
+     * which is exactly why only BACKWARD holds "still cut audio for
+     * a few milliseconds" (the round-3 field report) while seeking
+     * forward played clean.  The fix is the scan shards' warm-start
+     * recipe verbatim, through the public API only: seek
+     * MP3_SCAN_WARM_SAMPLES (24 MPEG-1 frames) back, decode forward
+     * with the PCM DISCARDED until the cursor reaches the anchor
+     * frame, then let the fill decode from there.  The warm frames
+     * rebuild every state the anchor frame reads -- the bit reservoir
+     * (last 511 main-data bytes), the synthesis rings (2 frames of G
+     * vectors), the IMDCT overlap (1 granule) and the scalefactor
+     * history -- so the anchor frame decodes BIT-IDENTICALLY to
+     * continuous playback (the warmseek bench gate proves it on the
+     * corpus, tagged VBR included).  A starved frame at the warm
+     * START can only contaminate the next 2 frames' synthesis rings,
+     * and the 24-frame window evicts that long before the anchor's
+     * last 3 frames at every legal bitrate >= 8 kbps (the chunked
+     * engine's warmup recipe, already proven by the whole-vs-chunked
+     * A/B).  Cost: one more bounded map walk (the warm seek) plus
+     * ~24 frame decodes (~0.3 ms at the measured ~1200x realtime) --
+     * the whole re-anchor stays ~sub-2ms, nothing like the from-0
+     * walk round 2 removed.  warm_off == strm_off means the anchor IS
+     * the file's first frame (a seek into the first ~24 frames): a
+     * reset decoder there already IS the continuous-from-file-start
+     * state, so no warmup runs. */
+    if (strm_off > 0) {
+        LARGE_INTEGER wqf, wq0, wq1;
+        QueryPerformanceFrequency(&wqf);
+        QueryPerformanceCounter(&wq0);
+        int64_t warm = cur - (int64_t)MP3_SCAN_WARM_SAMPLES;
+        if (warm < 0) warm = 0;
+        /* the warm seek re-resets the decoder at the warm frame (the
+         * walk's own contract) -- exactly the state the discard-decode
+         * below wants to start from */
+        size_t warm_off = z_mp3dec_seek_to_sample_map(
+            g_app.mp3_strm, g_app.mp3_src, g_app.mp3_strm_size, (int)warm,
+            mp3_src_pin_fn, &g_mp3_seekmap);
+        int warm_frames = 0;
+        if (warm_off < strm_off) {
+            mp3_wstream_t wws;
+            mp3_wstream_init(&wws, g_app.mp3_src, g_app.mp3_strm, warm_off);
+            int16_t wscratch[2304];
+            int guard = 128;   /* 24 MPEG-1 / 48 MPEG-2 frames + slack */
+            while (wws.off < strm_off && guard-- > 0) {
+                if (mp3_wstream_next(&wws, wscratch, 2304,
+                                     NULL, NULL, NULL) <= 0)
+                    break;
+                warm_frames++;
+            }
+        }
+        QueryPerformanceCounter(&wq1);
+        double warm_ms = (double)(wq1.QuadPart - wq0.QuadPart) * 1000.0 /
+                         (double)wqf.QuadPart;
+        ZLOG("mp3_stream: warm %d frames in %.2fms (warm off %zu)",
+             warm_frames, warm_ms, warm_off);
+    }
+    g_app.mp3_strm_off = strm_off;
     g_app.mp3_strm_eof = 0;
     g_app.audio_ring_filled = cur;
     g_app.audio_ring_anchor = cur;   /* the new epoch starts here */
@@ -9911,6 +13789,14 @@ static void waveform_update(void) {
             DWORD wf_now = GetTickCount();
             if (wf_now - wf_last >= 500) {
                 wf_last = wf_now;
+                ZLOG("WF: type=%d pb=%d sc=%d ring=%d rf=%lld "
+                     "win=[%d..%d) bands=%.2f/%.2f/%.2f/%.2f/%.2f",
+                     (int)g_app.type, g_app.playback_sample,
+                     g_app.audio_sample_count, g_app.audio_ring,
+                     (long long)g_app.audio_ring_filled, start, end,
+                     g_app.waveform.targets[0], g_app.waveform.targets[1],
+                     g_app.waveform.targets[2], g_app.waveform.targets[3],
+                     g_app.waveform.targets[4]);
             }
         }
     }
@@ -9994,6 +13880,8 @@ static void ui_drain_tick(int64_t clamp_hi, int wf) {
         DWORD now = GetTickCount();
         if (!s128_last || now - s128_last >= 500) {
             s128_last = now;
+            ZLOG("drain tick: pos=%d / %lld", g_app.playback_sample,
+                 (long long)clamp_hi);
         }
     }
     /* the spectrum is sampled by the UI tick (which reads
@@ -10089,6 +13977,10 @@ static void s_ready_stamp(int slot) {
 }
 static void s_ready_emit(int slot10) {
     if (s_boot_t0 < 0.0) return;
+    stat_emit("READY total=%.1fms (loader=%.1f apply=%.1f ready=%.1f) "
+              "file=%.1fKB",
+              s_boot_ms_v[10], s_boot_ms_v[8], s_boot_ms_v[9],
+              s_boot_ms_v[10], (double)slot10 / 1024.0);
 }
 static int g_boot_sync = 0;       /* BRAN_BOOTSYNC=1
  * restores the synchronous boot order (the baseline A/B
@@ -10257,6 +14149,11 @@ static DWORD WINAPI d2d_prewarm_thread(LPVOID param) {
     QueryPerformanceCounter(&t1);
     double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0
                 / (double)fq.QuadPart;
+    stat_emit("PREWARM d2d %s (%.1fms, warm-stack: factories+rt+"
+              "brush+present on a hidden 1x1; phases: d2d1 %.1f "
+              "dwrite %.1f rt %.1f brush %.1f present %.1f)",
+              ok ? "OK" : "FAILED", ms, ph[0], ph[1], ph[2], ph[3],
+              ph[4]);
     InterlockedExchange(&g_d2d_prewarm, ok ? 1 : -1);
     /* the PREWARM ANSWER LANE. While the prewarm was
      * pending, the anim-timer and WM_VIDEO_FRAME invalidators were
@@ -10347,6 +14244,8 @@ static void s_boot_emit(void) {
         n += _snprintf(b + n, sizeof b - n, "%s=%.1f%s",
                        s_boot_name[i], s_boot_ms_v[i],
                        i < 7 ? " " : "");
+    stat_emit("BOOT total=%.1fms | %s",
+              s_boot_ms_v[7], b);
 }
 
 static DWORD WINAPI AudioThreadProc(LPVOID param) {
@@ -10380,18 +14279,31 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
     slp_reset();
     stx_reset(&g_stx);
     g_stx_prev_end = -1;
-    if(g_app.video_track) ;
+    ZLOG("=== AudioThreadProc START ===");
+    ZLOG("  type=%d audio_supported=%d", g_app.type, g_app.audio_supported);
+    ZLOG("  audio_samples=%p count=%d rate=%d ch=%d",
+         (void*)g_app.audio_samples, g_app.audio_sample_count,
+         g_app.audio_sample_rate, g_app.audio_channels);
+    ZLOG("  video_supported=%d video_track=%p",
+         g_app.video_supported, (void*)g_app.video_track);
+    if(g_app.video_track) ZLOG("  video_track: %dx%d samples=%u fourcc=%s",
+         g_app.video_width, g_app.video_height,
+         g_app.video_track->sample_count, g_app.video_track->codec_fourcc);
 
     int has_audio=(g_app.audio_sample_rate>0 && g_app.audio_samples &&
                    (g_app.audio_sample_count>0 || g_app.total_samples>0));
     if(g_app.type==MEDIA_MP4&&!g_app.audio_supported) has_audio=0;
     /* Defensive: refuse to play with no channels (would divide by zero) */
     if(has_audio&&g_app.audio_channels<=0) has_audio=0;
+    ZLOG("  has_audio=%d", has_audio);
 
     if(has_audio) {
         WAVEFORMATEX wfx={0}; wfx.wFormatTag=WAVE_FORMAT_PCM; wfx.nChannels=g_app.audio_channels?g_app.audio_channels:1;
         wfx.nSamplesPerSec=g_app.audio_sample_rate?g_app.audio_sample_rate:44100; wfx.wBitsPerSample=16;
         wfx.nBlockAlign=wfx.nChannels*2; wfx.nAvgBytesPerSec=wfx.nSamplesPerSec*wfx.nBlockAlign;
+        ZLOG("  waveOutOpen: rate=%d ch=%d bps=%d blockalign=%d avgbps=%d",
+             wfx.nSamplesPerSec, wfx.nChannels, wfx.wBitsPerSample,
+             wfx.nBlockAlign, wfx.nAvgBytesPerSec);
         MMRESULT rc_wo;
         int adopted = 0;
         if (g_parked_hwave && g_parked_rate == (int)wfx.nSamplesPerSec
@@ -10416,12 +14328,18 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                 g_parked_hwave = NULL;
                 adopted = 1;
                 rc_wo = MMSYSERR_NOERROR;
+                ZLOG("  waveOut ADOPTED parked device (rate=%d ch=%d) "
+                     "- zero open latency", g_parked_rate, g_parked_ch);
             } else {
                 waveOutClose(g_parked_hwave);
                 g_parked_hwave = NULL;
+                ZLOG("  parked device dead - opening fresh");
                 rc_wo = MMSYSERR_NODRIVER;
             }
         } else if (g_parked_hwave) {
+            ZLOG("  parked device format mismatch (%d/%d vs %d/%d) "
+                 "- reopening", g_parked_rate, g_parked_ch,
+                 (int)wfx.nSamplesPerSec, (int)wfx.nChannels);
             waveOutClose(g_parked_hwave);
             g_parked_hwave = NULL;
             rc_wo = MMSYSERR_NODRIVER;
@@ -10437,7 +14355,11 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
          * SetVolume keep it at during playback. */
         if (rc_wo == MMSYSERR_NOERROR && g_app.muted) {
             waveOutSetVolume(g_app.hwave, 0u);
+            ZLOG("  waveOut opened while muted - device level forced "
+                 "to 0");
         }
+        ZLOG("  waveOutOpen returned %d, hwave=%p (adopted=%d)",
+             rc_wo, (void*)g_app.hwave, adopted);
         if (rc_wo == MMSYSERR_NOERROR)
             wguard_relatch();   /* arm the word guard for the
                                  * session (fresh device, word ~0) */
@@ -10451,6 +14373,8 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
              * the MP4-no-audio branch (30fps net-of-decode pacing). */
             g_app.hwave = NULL;
             has_audio = 0;
+            ZLOG("  waveOutOpen FAILED (%d): falling back to silent "
+                 "video pacing", rc_wo);
             if (!(g_app.type == MEDIA_MP4 && g_app.video_supported
                   && g_app.video_track)) {
                 /* audio-only media with no device: nothing to play */
@@ -10471,10 +14395,14 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
          * buffer seam clicks audibly on WASAPI-emulated waveOut (8 pops/sec).
          * Round down to a whole number of frames. */
         g_app.wave_buf_size-=g_app.wave_buf_size%wfx.nBlockAlign;
+        ZLOG("  wave_buf_size=%d (%.0fms, blockalign=%d, aligned)",
+             g_app.wave_buf_size,
+             1000.0*g_app.wave_buf_size/wfx.nAvgBytesPerSec, wfx.nBlockAlign);
         for(int i=0;i<16;i++) {  /* 16 buffers x 125ms = 2 sec headroom */
             memset(&g_app.wave_hdr[i],0,sizeof(WAVEHDR));
             g_app.wave_hdr[i].lpData=malloc(g_app.wave_buf_size);
-            if(!g_app.wave_hdr[i].lpData) { PostMessage(g_app.hwnd_main,WM_PLAYBACK_END,0,(LPARAM)my_gen); return 1; }
+            ZLOG("  wave_buf[%d] = %p", i, (void*)g_app.wave_hdr[i].lpData);
+            if(!g_app.wave_hdr[i].lpData) { ZLOG("!!! malloc failed for wave_buf[%d]", i); PostMessage(g_app.hwnd_main,WM_PLAYBACK_END,0,(LPARAM)my_gen); return 1; }
             g_app.wave_hdr[i].dwBufferLength=g_app.wave_buf_size;
             g_app.wave_hdr[i].dwFlags=WHDR_DONE;
         }
@@ -10484,6 +14412,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
         DWORD vol = g_app.muted
             ? 0u : ((g_app.volume*0xFFFF)/100);
         waveOutSetVolume(g_app.hwave,vol|(vol<<16));
+        ZLOG("  volume=%d (muted=%d)", vol, g_app.muted);
         }
     }
     /* Video decode runs on its own thread for smooth frame pacing */
@@ -10553,11 +14482,24 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         && (LONG)g_app.seek_gen == s236w_gen
                         && !g_app.is_paused
                         && !g_app.audio_thread_quit) {
-                                                if (s236w == s236w_prev && s236q > 0
+                        if (s236w < s236w_prev)
+                            ZLOG("WORD BACKWARD %lld -> %lld"
+                                 "(d=%lld) pb=%d q=%d",
+                                 (long long)s236w_prev,
+                                 (long long)s236w,
+                                 (long long)(s236w_prev - s236w),
+                                 g_app.playback_sample, s236q);
+                        if (s236w == s236w_prev && s236q > 0
                             && s236w > 0) {
                             if (!s236w_frozen) {
                                 s236w_frozen = s_now;
                             } else if (s_now - s236w_frozen >= 2000) {
+                                ZLOG("WORD FROZEN %lld for"
+                                     "%ums (q=%d) -- completion "
+                                     "break class",
+                                     (long long)s236w,
+                                     (unsigned)(s_now - s236w_frozen),
+                                     s236q);
                             }
                         } else {
                             s236w_frozen = 0;
@@ -10568,21 +14510,38 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         s236w_gen = (LONG)g_app.seek_gen;
                     }
                 }
+                ZLOG("AUD: alive tid=%lu cur=%d sc=%d done=%d hold=%d "
+                     "paused=%d gen=%d word=%lld q=%d",
+                     (unsigned long)GetCurrentThreadId(),
+                     g_app.current_sample, g_app.audio_sample_count,
+                     (int)g_app.decode_done,
+                     (int)g_app.clock_hold_active,
+                     (int)g_app.is_paused, (int)g_app.seek_gen,
+                     (long long)s236w, s236q);
                 if (g_app.type == MEDIA_MP4 && g_app.av1_dec) {
                     extern int av1ff_dbg_state(char *buf, int cap);
                     char sb[2048];
-                                        /* the video thread's coarse pass
+                    if (av1ff_dbg_state(sb, sizeof sb) > 0)
+                        ZLOG("FFSTATE: %s", sb);
+                    /* the video thread's coarse pass
                      * phase, read cross-thread -- the frozen-FFSTATE
                      * post-mortem needs to know WHERE the video
  * thread sits ( repro6: no VID probes for
                      * 60+s = blocked inside one pass). Racy by
                      * design; diagnostic only. */
                     extern const char *vid_phase_name(int);
+                    ZLOG("VPHASE: %d (%s)", g_vid_phase,
+                         vid_phase_name(g_vid_phase));
                 }
                 /* diag: the same phase probe for the H.264
                  * path (the B-frame reorder hang post-mortem). */
                 if (g_app.type == MEDIA_MP4 && g_app.h264_dec) {
                     extern const char *vid_phase_name(int);
+                    ZLOG("VPHASE: %d (%s) decode_idx=%d disp=%d "
+                         "ring=%d", g_vid_phase,
+                         vid_phase_name(g_vid_phase),
+                         (int)g_vt_decode_idx, (int)g_vt_disp,
+                         (int)vq_count);
                 }
             }
         }
@@ -10691,6 +14650,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                 for (int qi = 0; qi < 16; qi++)
                     if (!(g_app.wave_hdr[qi].dwFlags & WHDR_DONE))
                         qburn++;
+                ZLOG("WHDR_DONE cap burned (buf=%d q=%d"
+                     "qs2=%d) -- completion-break class",
+                     buf_idx, qburn, qs2_burn_mask ? 1 : 0);
                 /* recovery (see the block comment above): two
                  * consecutive burns = a stalled driver. */
                 if (!g_app.is_paused &&
@@ -10730,6 +14692,14 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                     g_app.wave_clock_base = rec_pos;
                     g_app.current_sample = (int)rec_pos;
                     LeaveCriticalSection(&g_fill_cs);
+                    stat_emit("[ ] driver stall: device axis"
+                              "rebooted at sample %lld (consecutive "
+                              "cap burns; queue re-anchored, audible "
+                              "position preserved)",
+                              (long long)rec_pos);
+                    ZLOG("STALL RECOVERY at sample %lld"
+                         "(device reset + re-anchor)",
+                         (long long)rec_pos);
                     /* the reset completed every queued header
                      * (WAVEHDR semantics); the next pass re-enters
                      * the staged wait cleanly and refills from the
@@ -10740,7 +14710,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                 /* a healthy completion ends any burn streak */
                 InterlockedExchange(&s254_burns, 0);
             }
-            if(g_app.audio_thread_quit) { break; }
+            if(g_app.audio_thread_quit) { ZLOG("  quit signal during wait, breaking"); break; }
             if(hdr->dwFlags&WHDR_PREPARED) waveOutUnprepareHeader(g_app.hwave,hdr,sizeof(WAVEHDR));
             waveOutPrepareHeader(g_app.hwave,hdr,sizeof(WAVEHDR));
         }
@@ -10782,6 +14752,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
              * hold and released it before any landing paint (the hold
  * never held; the / budgets were dead code). */
             clock_hold_release();
+            stat_emit("seek: audio-side hold release (painted %d, "
+                      "land target %d)",
+                      (int)g_vt_painted, (int)vq_seek_land_smp);
         }
         if(g_app.clock_hold_active &&
            g_app.type == MEDIA_MP4 && g_app.video_supported &&
@@ -10839,6 +14812,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
             g_app.seek_gen == vq_seek_land_gen &&
             g_app.seek_gen == g_app.clock_hold_gen) {
             InterlockedExchange(&g_hold_expired_gen, (LONG)g_app.seek_gen);
+            stat_emit("seek: hold expired -- grind previews ON "
+                      "(audio + visible progress to target %d)",
+                      (int)vq_seek_land_smp);
         }
         /* leaving the hold = no longer quiet (we may fill+write
          * on this pass). Also: if the UI thread deferred a device
@@ -10873,6 +14849,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
             if(!g_app.audio_samples || g_app.audio_channels <= 0 ||
                (g_app.audio_sample_count <= 0 &&
                 (g_app.decode_done || g_app.total_samples <= 0))) {
+                ZLOG("!!! audio data not ready, ending playback");
                 end_of_playback = 1; break;
             }
             if(g_app.audio_sample_count <= 0 && !g_app.decode_done) {
@@ -10928,8 +14905,13 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                     g_app.audio_sample_count = (int)bfr;
             }
             int left=g_app.audio_sample_count-g_app.current_sample;
+            ZLOG_IF(iter_count<=5 || iter_count%100==0,
+                    "iter=%d buf_idx=%d current=%d/%d spb=%d left=%d",
+                    iter_count, buf_idx, g_app.current_sample,
+                    g_app.audio_sample_count, spb, left);
             if(left<=0) {
                 if(g_app.decode_done) {
+                    ZLOG("  left<=0 and decode_done, end of playback");
                     /* the seek-straddle mark, placed at
                      * EOF-block ENTRY so it covers every downstream path.
                      * The pass that reached this block already PREPARED
@@ -11055,6 +15037,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                             /* (the header was already marked DONE at
  * EOF-block entry -- - so the next
                              * pass's staged wait re-enters instantly) */
+                            ZLOG("  EOF drain: abandoned (seek gen %ld -> "
+                                 "%d) - re-entering fill at the new target",
+                                 (long)tail_gen, (int)g_app.seek_gen);
                             continue;
                         }
                     }
@@ -11088,6 +15073,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                                             (LONG)g_app.current_sample);
                         MemoryBarrier();
                         InterlockedExchange(&g_app.audio_tail, 1);
+                        ZLOG("  audio tail: draining video remainder");
                         int w = 0, stall = 0;
                         int last_idx = g_app.video_decoded_idx;
                         int end_why = 0;   /* 0 done 1 stall 2 cap */
@@ -11132,8 +15118,15 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
  * DONE at EOF-block entry --) */
                             InterlockedExchange(&g_app.audio_tail, 0);
                             InterlockedExchange(&g_app.audio_tail_base, 0);
+                            ZLOG("  audio tail: abandoned (seek gen %ld -> "
+                                 "%d)", (long)tail_gen, (int)g_app.seek_gen);
                             continue;
                         }
+                        ZLOG("  audio tail: done (video_done=%d, waited %dms, "
+                             "why=%s)",
+                             (int)g_app.video_done, w,
+                             end_why == 1 ? "frontier-stall" :
+                             end_why == 2 ? "cap" : "complete");
                     }
                     end_of_playback=1; break;
                 } else if (g_app.mp3_progressive && g_app.mp3_bg) {
@@ -11272,6 +15265,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                     if (g_app.mp3_bg->failed ||
                         (g_app.decode_done &&
                          (int64_t)g_app.audio_sample_count <= g_app.current_sample)) {
+                        ZLOG("  progressive: decode failed/EOF past reader, ending");
                         end_of_playback = 1; break;
                     }
                     /* decoder stalled: same no-silence rule as the
@@ -11293,8 +15287,23 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
             /* Bounds check using 64-bit math to avoid overflow on long files. */
             { int64_t off=(int64_t)g_app.current_sample*g_app.audio_channels;
               int64_t total_samples_bytes=(int64_t)g_app.audio_sample_count*g_app.audio_channels;
-              if(off<0||off>=total_samples_bytes) { end_of_playback=1; break; }
+              if(off<0||off>=total_samples_bytes) { ZLOG("!!! BOUNDS CHECK FAILED: off=%lld total=%lld", (long long)off, (long long)total_samples_bytes); end_of_playback=1; break; }
               if(hdr->lpData) {
+#ifdef Z_DEBUG
+                /* S1150 probe: flag OUT-OF-WINDOW ring reads (the audio
+                 * content would be stale wrapped data from another
+                 * position = the "audio minutes ahead" bug). */
+                if (g_app.audio_ring) {
+                    int64_t wfloor = ring_valid_floor();   
+                    if ((int64_t)g_app.current_sample < wfloor)
+                        ZLOG("FILLGARBAGE: con_a=%d window=[%lld..%lld) "
+                             "gen=%d",
+                             g_app.current_sample,
+                             (long long)wfloor,
+                             (long long)g_app.audio_ring_filled,
+                             (int)g_app.seek_gen);
+                }
+#endif
                   /* Zero-fill the buffer first (EOF/clamp tails stay silent,
                   * the stx_produce contract) */
                   memset(hdr->lpData, 0, g_app.wave_buf_size);
@@ -11335,10 +15344,14 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                               h ^= b[qi];
                               h *= 1099511628211ULL;
                           }
+                          ZLOG("AUDHASH: pos=%lld n=%d ch=%d h=%016llx",
+                               (long long)g_app.current_sample, n,
+                               g_app.audio_channels,
+                               (unsigned long long)h);
                       }
                   }
               }
-              else { end_of_playback=1; break; }
+              else { ZLOG("!!! hdr->lpData NULL at buf_idx=%d", buf_idx); end_of_playback=1; break; }
             }
             /* ( the in-place enhancement pass on the outgoing
              * buffer is retired with the chain - 1x buffers reach
@@ -11392,6 +15405,11 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         }
                         Sleep(4);
                     }
+                    stat_emit("[ ] warm-start: audio joined after"
+                              "%dms (warm=%d, target %d, bound %dms)",
+                              (int)(GetTickCount() - t0w),
+                              (int)g_app.vq_warm_ok,
+                              g_app.vq_warm_target, vq_warm_ms());
                 }
             }
             /* the [gen check -> write -> ledger submit -> cursor
@@ -11407,6 +15425,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
             if (g_app.audio_thread_quit) {
                 LeaveCriticalSection(&g_fill_cs);
                 hdr->dwFlags |= WHDR_DONE;
+                ZLOG("  quit signal at submit, breaking");
                 break;
             }
             if (g_app.seek_gen != fill_gen) {
@@ -11419,6 +15438,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
             }
             hdr->dwFlags &= ~WHDR_DONE;
             MMRESULT rc_w=waveOutWrite(g_app.hwave,hdr,sizeof(WAVEHDR));
+            ZLOG_IF(iter_count<=5 || iter_count%100==0,
+                    "  waveOutWrite=%d buf_idx=%d",
+                    rc_w, buf_idx);
             if (rc_w == MMSYSERR_NOERROR) {
                 s_ready_stamp(10);   /* SOUND begins */
                 if (s_boot_ms_v[10] && !s_ready_printed) {
@@ -11500,6 +15522,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                       + (int64_t)((double)spb * spd) * 3;
                   if (pok && ppos >= 0 &&
                       (ppos > est + slack || ppos < est - slack)) {
+                      ZLOG("music clock masked (raw %lld vs est"
+                           "%lld, queued=%d) -- using estimate",
+                           (long long)ppos, (long long)est, queued);
                       ppos = -1;   /* fall to the estimate below */
                   }
               }
@@ -11541,7 +15566,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         Sleep(dn);
                     }
                 }
-                end_of_playback=1; break;
+                end_of_playback=1; fh_report(); break;
             }
             LARGE_INTEGER dec_t0;
             QueryPerformanceCounter(&dec_t0);
@@ -11566,6 +15591,9 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         QueryPerformanceCounter(&fh1);
                         double dec2_ms=(double)(fh1.QuadPart - fh0.QuadPart) *
                                         1000.0 / (double)fh_fq2.QuadPart;
+                        fh_record(g_app.current_sample, dec2_ms);
+                        declog_frame(g_app.current_sample, dec2_ms,
+                                     av1dec_last_frames(g_app.av1_dec));
                         if(av1rc==0||av1rc==-2) got_frame=1;
                     }
                     g_app.video_frame_serial++;
@@ -11623,7 +15651,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                 }
             }
         } else { end_of_playback=1; break; }
-        /* Update waveform visualizer - much more dynamic.
+        /* Update waveform visualizer — much more dynamic.
          * Uses smaller window (1024 samples = ~23ms at 44.1kHz) for fast
          * response, plus per-bar variation for a lively bouncing effect.
  * body factored into waveform_update() (shared with the
@@ -11637,6 +15665,8 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
         {
             if (g_app.current_sample < rst_last &&
                 (LONG)g_app.seek_gen == rst_gen) {
+                ZLOG("RESTART: current %d -> %d (gen %d, no seek!)",
+                     rst_last, g_app.current_sample, (int)g_app.seek_gen);
             }
             rst_last = g_app.current_sample;
             rst_gen = (LONG)g_app.seek_gen;
@@ -11711,11 +15741,14 @@ static void wave_device_park(void) {
     g_parked_rate = g_app.audio_sample_rate;
     g_parked_ch = g_app.audio_channels;
     g_app.hwave = NULL;
+    ZLOG("  waveOut PARKED (rate=%d ch=%d) - kept open for the next "
+         "session", g_parked_rate, g_parked_ch);
 }
 static void wave_device_park_close(void) {
     if (g_parked_hwave) {
         waveOutClose(g_parked_hwave);
         g_parked_hwave = NULL;
+        ZLOG("  waveOut parked device closed (process teardown)");
     }
     g_parked_rate = g_parked_ch = 0;
 }
@@ -11769,6 +15802,9 @@ static void join_thread_hard(HANDLE *ph, const char *who) {
         DWORD rc = WaitForSingleObject(*ph, steps[si]);
         if (rc == WAIT_OBJECT_0) break;
         total += steps[si];
+        ZLOG("!!! join-stall: %s still alive after %ums"
+             "(heavy decode pass or slow driver -- waiting it out)",
+             who, total);
         if (si < 4) si++;
     }
     CloseHandle(*ph);
@@ -12082,6 +16118,9 @@ static DWORD WINAPI VideoThumbThreadProc(LPVOID param) {
             kfs[nkf++] = si;
         }
     }
+    ZLOG("thumb: gen=%ld keyframe hunt: %d candidates of %u sync / "
+         "%u samples", (long)gen, nkf,
+         (vt->sync_samples ? vt->sync_sample_count : 0), count);
 
     /* Early-stop gate: only a frame that actually looks CONTENT-FILLED
      * ends the hunt (>=150 score: high lit-coverage + real structure).
@@ -12125,6 +16164,10 @@ static DWORD WINAPI VideoThumbThreadProc(LPVOID param) {
             got = 1;                 /* first output = the keyframe picture */
             thumb_stats_t st;
             thumb_frame_stats(frame, W, H, &st);
+            ZLOG("thumb: gen=%ld kfcand#%d kf=%u/%u luma=%d cover=%d%% "
+                 "detail=%d score=%d",
+                 (long)gen, ci, k, count - 1, st.luma, st.cover100,
+                 st.detail, st.score);
             if (st.score > best_score) {
                 memcpy(best, frame, (size_t)W * H * 3);
                 best_score = st.score;
@@ -12134,7 +16177,10 @@ static DWORD WINAPI VideoThumbThreadProc(LPVOID param) {
                 best_idx = k;
             }
         }
-                if (hd) h264dec_destroy(hd);
+        if (!got)
+            ZLOG("thumb: gen=%ld kfcand#%d kf=%u: no output (decode fail "
+                 "or unflushed reorder)", (long)gen, ci, k);
+        if (hd) h264dec_destroy(hd);
         if (ad) av1dec_destroy(ad);
     }
 
@@ -12149,6 +16195,9 @@ static DWORD WINAPI VideoThumbThreadProc(LPVOID param) {
         /* every candidate was a black/impact/flash frame (or the
          * session died): a content-free thumbnail is useless -- keep
          * the icon. */
+        ZLOG("thumb: no good keyframe (best score=%d luma=%d cover=%d%% "
+             "detail=%d, quit=%d) -- icon stays", best_score, best_luma,
+             best_cover, best_detail, (int)g_thumb_quit);
         free(frame); free(best);
         return 0;
     }
@@ -12156,6 +16205,12 @@ static DWORD WINAPI VideoThumbThreadProc(LPVOID param) {
     uint8_t *rgba = thumb_downscale_rgba(best, W, H, &tw, &th);
     free(frame); free(best);
     if (!rgba) return 0;
+    ZLOG("thumb: gen=%ld posting KEYFRAME sample %u (score=%d luma=%d "
+         "cover=%d%% detail=%d) as %dx%d RGBA",
+         (long)gen, best_idx, best_score, best_luma, best_cover,
+         best_detail, tw, th);
+    ZLOG("thumb: ship-check keyframe=%d",
+         mp4_is_keyframe(mp4, vt, (int)best_idx));
     g_thumb_rgba = rgba; g_thumb_w = tw; g_thumb_h = th;
     if (g_app.hwnd_main)
         PostMessage(g_app.hwnd_main, WM_SMTC_THUMB, 0, (LPARAM)gen);
@@ -12209,6 +16264,8 @@ static void video_thumb_stop(void) {
 }
 
 static void StopPlayback(int reset) {
+    ZLOG("StopPlayback(reset=%d) called", reset);
+    ZLOG("  is_playing=%d is_paused=%d", g_app.is_playing, g_app.is_paused);
     /* disarm the video-thread clock guard BEFORE any
      * device operation -- the stop's own waveOutReset zeroes the word
      * while the video thread is still running (it joins later), and
@@ -12255,6 +16312,7 @@ static void StopPlayback(int reset) {
      * and wait before freeing audio_samples. Without this, VirtualFree would
      * race with the decoder writing to the buffer. */
     if(g_load_thread) {
+        ZLOG("  signaling load thread to quit");
         InterlockedExchange(&g_app.load_thread_quit, 1);
         SetEvent(g_app.load_done_event);  /* unblock if waiting on event */
         join_thread_hard(&g_load_thread, "load thread");
@@ -12266,11 +16324,13 @@ static void StopPlayback(int reset) {
      * after load_result_t; forward-declared above StopPlayback.) */
     if (g_preload_active) preload_stash_discard();
     if(g_app.aac_bg_thread) {
+        ZLOG("  stopping background AAC decode thread");
         InterlockedExchange(&g_app.aac_bg_quit, 1);
         join_thread_hard(&g_app.aac_bg_thread, "aac bg thread");
         InterlockedExchange(&g_app.aac_bg_quit, 0);
     }
     if(g_app.audio_thread) {
+        ZLOG("  signaling audio thread quit");
         EnterCriticalSection(&g_fill_cs);
         /* the QUIT FLAG FIRST, then the device reset --
          * the video thread (joined later) reads the clock until its
@@ -12319,7 +16379,12 @@ static void StopPlayback(int reset) {
      * Runs for reset=0 stops too: the trackers belong to the DEAD
      * session either way. The video thread's own entry fence
      * (VideoThreadProc) is the second layer. */
-        vc_gen = -1;
+    if (vc_gen >= 0 || vc_last_good >= 0 || vc2_gen >= 0
+        || vq_seek_land_smp >= 0 || sc_seek_paint_smp >= 0
+        || g_s234_gen >= 0)
+        stat_emit("session fence wiped stale clock/seek"
+                  "trackers (position-skip class blocked)");
+    vc_gen = -1;
     vc_last_good = -1;
     vc2_gen = -1;
     vc2_word = -1;
@@ -12330,6 +16395,10 @@ static void StopPlayback(int reset) {
     vq_seek_land_smp = -1;         /* the land latch dies */
     vq_seek_land_rank = -1;        
     vq_seek_land_gen = -1;
+    sp_on = 0;                     /* v1.0.5: the seek-decode overlay
+                                    * dies with the session */
+    sp_gen = -1;
+    InterlockedExchange(&sp_front, -1);
     sc_seek_paint_smp = -1;        /* the instant paint latch */
     sc_seek_paint_gen = -1;
     g_s234_gen = -1;               /* the kf-paint latch */
@@ -12342,7 +16411,7 @@ static void StopPlayback(int reset) {
      * playlist track, seek-restart) adopts the device when the format
      * matches and skips the 100s-of-ms WASAPI open/close cycle the
      * empty queue (reset above flushes it) and no prepared headers. */
-    if(g_app.hwave) { wave_device_park(); }
+    if(g_app.hwave) { ZLOG("  parking waveOut (stop)"); wave_device_park(); }
     wguard_disarm();   /* the session's device axis is gone */
     if(g_app.wave_event) { CloseHandle(g_app.wave_event); g_app.wave_event=NULL; }
     g_app.is_playing=0; g_app.is_paused=0;
@@ -12370,7 +16439,7 @@ static void StopPlayback(int reset) {
     g_app.playback_sample = 0;
     /* Set SMTC to Closed so Action Center knows nothing is playing. */
     if (g_smtc) g_smtc->lpVtbl->put_PlaybackStatus(g_smtc, 0); /* 0 = Closed */
-    if(reset) {
+    if(reset) { ZLOG("  resetting all state");
         /* SPILL + RAM: whether this reset actually tears a loaded
          * session down (type is set to MEDIA_NONE only at the block's
          * tail; the boot-open and the double-stop paths reach here
@@ -12392,11 +16461,16 @@ static void StopPlayback(int reset) {
         /* streaming Opus -- same rule (the bg writes the
          * ring and owns the packet copies + decoder). */
         if (g_opus_bg) { opus_bg_stop(g_opus_bg); g_opus_bg = NULL; }
-        /* the ring-path eager scan borrows mp3_strm_data --
-         * join it BEFORE the image is freed below. */
+        /* the ring-path eager scan joins here (v1.0.5: it reads
+         * through its OWN sources, but the join discipline stays --
+         * nothing outlives the session teardown). */
         mp3_scan_stop();
+        /* v1.0.5 round 2: the session seek map dies with the session,
+         * AFTER the audio thread (joined far above) and the scan are
+         * both dead -- its two readers can never see the free. */
+        z_mp3dec_seekmap_free(&g_mp3_seekmap);
         g_app.current_sample=0; g_app.wave_clock_base=0; g_app.audio_sample_count=0; g_app.audio_sample_rate=0; g_app.audio_channels=0; g_app.video_supported=0; g_app.audio_supported=0; g_app.video_cur_idx=-1; g_app.video_decoded_idx=-1; g_app.clock_ms=0; g_app.av_sync_enabled=0; g_app.playback_start_tick=0; InterlockedExchange(&g_app.decode_done, 0); ResetEvent(g_app.load_done_event);
-        if(g_app.audio_virtalloc) VirtualFree(g_app.audio_samples,0,MEM_RELEASE); else free(g_app.audio_samples); g_app.audio_samples=NULL; g_app.audio_virtalloc=0; if(g_app.aac_dec) { aacdec_destroy(g_app.aac_dec); g_app.aac_dec=NULL; } if(g_app.mp3_strm) { z_mp3dec_destroy(g_app.mp3_strm); g_app.mp3_strm=NULL; } if(!g_app.mp3_strm_borrowed) free(g_app.mp3_strm_data); g_app.mp3_strm_data=NULL; g_app.mp3_strm_borrowed=0; g_app.mp3_streaming=0; g_app.mp3_strm_size=0; g_app.mp3_strm_off=0; g_app.mp3_strm_eof=0; g_app.audio_ring=0; g_app.audio_ring_mask=0; g_app.audio_ring_filled=0; g_app.audio_ring_anchor=0; g_app.audio_ring_read=0; g_app.audio_retain=0; g_app.audio_retain_pure=0; g_app.aac_bg_capacity=0; if(g_app.h264_dec) { h264dec_destroy(g_app.h264_dec); g_app.h264_dec=NULL; } vq_holds_release_all(); /* holds die with the pool */ seekscan_shutdown(); /* planner scanners die with the session */ if(g_app.av1_dec) { av1dec_destroy(g_app.av1_dec); g_app.av1_dec=NULL; } g_app.video_is_aac=0; g_app.aac_priming=0; if(g_app.mp4) { mp4_close(g_app.mp4); g_app.mp4=NULL; } /* mp4_close drops the m->data pointer; NOW it's safe to release the file mapping ( a borrowed branpl VFS view is the mount's -- neither branch touches it) */ if(g_app.mp4_data_borrowed) { g_app.mp4_data=NULL; g_app.mp4_data_borrowed=0; } else if(g_app.mp4_mapped) { unmap_file(g_app.mp4_data); g_app.mp4_data=NULL; } else { free(g_app.mp4_data); g_app.mp4_data=NULL; } free(g_app.video_frame_rgb); g_app.video_frame_rgb=NULL;
+        if(g_app.audio_virtalloc) VirtualFree(g_app.audio_samples,0,MEM_RELEASE); else free(g_app.audio_samples); g_app.audio_samples=NULL; g_app.audio_virtalloc=0; if(g_app.aac_dec) { aacdec_destroy(g_app.aac_dec); g_app.aac_dec=NULL; } if(g_app.mp3_strm) { z_mp3dec_destroy(g_app.mp3_strm); g_app.mp3_strm=NULL; } if(g_app.mp3_src) { mp3_src_close(g_app.mp3_src); free(g_app.mp3_src); g_app.mp3_src=NULL; } g_app.mp3_streaming=0; g_app.mp3_strm_size=0; g_app.mp3_strm_off=0; g_app.mp3_strm_eof=0; g_app.audio_ring=0; g_app.audio_ring_mask=0; g_app.audio_ring_filled=0; g_app.audio_ring_anchor=0; g_app.audio_ring_read=0; g_app.audio_retain=0; g_app.audio_retain_pure=0; g_app.aac_bg_capacity=0; if(g_app.h264_dec) { h264dec_destroy(g_app.h264_dec); g_app.h264_dec=NULL; } vq_holds_release_all(); /* holds die with the pool */ seekscan_shutdown(); /* planner scanners die with the session */ if(g_app.av1_dec) { av1dec_destroy(g_app.av1_dec); g_app.av1_dec=NULL; } g_app.video_is_aac=0; g_app.aac_priming=0; if(g_app.mp4) { mp4_close(g_app.mp4); g_app.mp4=NULL; } /* mp4_close drops the m->data pointer; NOW it's safe to release the file mapping ( a borrowed branpl VFS view is the mount's -- neither branch touches it) */ if(g_app.mp4_data_borrowed) { g_app.mp4_data=NULL; g_app.mp4_data_borrowed=0; } else if(g_app.mp4_mapped) { unmap_file(g_app.mp4_data); g_app.mp4_data=NULL; } else { free(g_app.mp4_data); g_app.mp4_data=NULL; } free(g_app.video_frame_rgb); g_app.video_frame_rgb=NULL;
         g_app.video_track=NULL; g_app.audio_track=NULL; g_app.video_width=0; g_app.video_height=0; g_app.type=MEDIA_NONE; g_app.total_samples=0;
         /* art is going away -- drop the D2D bitmap caches keyed on
          * the HBITMAP handles (handles get reused after DeleteObject) */
@@ -12445,6 +16519,7 @@ static void StopPlayback(int reset) {
              * first playback needs) and never on the soft stop. */
             SetProcessWorkingSetSize(GetCurrentProcess(),
                                      (SIZE_T)-1, (SIZE_T)-1);
+            ZLOG("  session boundary: idle repaint + working-set trim");
         } }
     sub_free_all();   /* tracks die with the session */
     /* with every worker joined above, any queued WM_PLAYBACK_END /
@@ -12472,6 +16547,7 @@ static void StopPlayback(int reset) {
      * by now, so RETIRED branpl mounts can finally be freed.  The
      * ACTIVE mount survives: its session keeps playing entries. */
     bp_vfs_reap();
+    ZLOG("StopPlayback done");
 }
 
 /* ---- Background file loader (prevents UI freeze on next/prev) ---- */
@@ -12485,10 +16561,15 @@ typedef struct {
     int estimated_total;  /* estimated total samples (for duration display) */
     /* streaming (bounded-ring) MP3: ownership transferred on success */
     z_mp3dec_t *strm_dec;
-    uint8_t *strm_data;   /* whole file bytes (owned, or a borrowed
- * VFS view when strm_borrowed) */
+    struct mp3_src_s *strm_src;  /* v1.0.5: the streaming source (VFS
+                                  * view or sliding window over the file
+                                  * mapping; replaces the whole-file byte
+                                  * image the ring path used to keep) */
+    z_mp3_seekmap_t strm_map;    /* v1.0.5r2: the ring path's checkpoint
+                                  * map (built by the loader's exact-
+                                  * duration walk at zero extra cost;
+                                  * ownership -> g_mp3_seekmap on apply) */
     size_t strm_size;
-    int strm_borrowed;    /* 1 = strm_data is a mount-owned view */
     size_t strm_off;      /* decode cursor */
     int ring_bits;        /* ring size = 1 << ring_bits samples */
     int exact_total;      /* 1 = estimated_total is the exact scan total */
@@ -12550,8 +16631,10 @@ static void load_post_done(load_result_t *r) {
             /* broken next file: no stash, no apply -- the classic SkipTo
              * path resurfaces the failure with the proper status line */
             g_preload_active = 0;
+            ZLOG("  preload: FAILED - falling back to the classic path");
         } else {
             InterlockedExchange(&g_preload_ready, 1);
+            ZLOG("  preload: result stashed (ready for the END swap)");
         }
         return;
     }
@@ -12567,13 +16650,14 @@ static void preload_stash_discard(void) {
     if (pr->bg) { mp3_bg_stop(pr->bg); pr->bg = NULL; }
     if (pr->obg) { opus_bg_stop((opus_bg_t *)pr->obg); pr->obg = NULL; }
     if (pr->strm_dec) { z_mp3dec_destroy(pr->strm_dec); pr->strm_dec = NULL; }
-    if (!pr->strm_borrowed) free(pr->strm_data);   /* VFS views are mount-owned */
-    pr->strm_data = NULL; pr->strm_borrowed = 0;
+    if (pr->strm_src) { mp3_src_close(pr->strm_src); free(pr->strm_src); pr->strm_src = NULL; }
+    z_mp3dec_seekmap_free(&pr->strm_map);
     free(pr->samples); pr->samples = NULL;
     free(pr->meta.art_data); memset(&pr->meta, 0, sizeof(pr->meta));
     if (pr->hbm_art) { DeleteObject(pr->hbm_art); pr->hbm_art = NULL; }
     g_preload_active = 0;
     InterlockedExchange(&g_preload_ready, 0);
+    ZLOG("  preload stash discarded (never consumed)");
 }
 
 /* OpusTags comment block (RFC 7845 5.2): "OpusTags" magic,
@@ -12683,6 +16767,7 @@ typedef struct opus_bg_s {
     volatile LONG quit;
     volatile LONG live;          /* 1 = handed to g_app (publishes there) */
     HANDLE thread;
+    int toast_fired;             /* start toast once */
     int eof_published;
 } opus_bg_t;
 /* the player-owned instance (fwd-declared before ExportWav) */
@@ -12882,6 +16967,10 @@ static int64_t opus_bg_store(opus_bg_t *bg, const int16_t *src, int64_t nsamp)
         pos += chunk;
     }
     opus_bg_publish(bg, bg->filled + nsamp);
+    /* (v1.0.5 round 2) the "Decoding while playing" track-start card is
+     * removed with the rest of the decode toasts; toast_fired stays as
+     * the quiet once-latch so the struct layout is untouched. */
+    bg->toast_fired = 1;
     return nsamp;
 }
 
@@ -12961,6 +17050,7 @@ static int opus_bg_par_run(opus_bg_t *bg, LARGE_INTEGER fq)
     e = getenv("BRAN_OPUS_PAR");
     if (e && *e == '0') return 0;
 
+    ZLOG("opus_bg: engine run start (%d packets)", bg->npkt);
     QueryPerformanceCounter(&t0);
     c.bg = bg; c.pkts_sunk = 0; c.conceal_to = 0;
     r = opusdec_decode_all_auto(bg->dec, &bg->of.pkts[2], &bg->of.lens[2],
@@ -12971,6 +17061,8 @@ static int opus_bg_par_run(opus_bg_t *bg, LARGE_INTEGER fq)
                     (double)fq.QuadPart;
         g_strm_decode_ms += ms;
     }
+    ZLOG("opus_bg: engine run end (sunk %d/%d packets, wrote %lld)",
+         c.pkts_sunk, bg->npkt, (long long)r);
     if (r < 0) {
         /* misuse-level failure with nothing sunk: fall back to the
          * per-packet loop from where we are (fresh state untouched) */
@@ -13019,6 +17111,8 @@ static void opus_bg_anchor(opus_bg_t *bg, int64_t tgt) {
     InterlockedExchange(&g_app.decode_done, 0);
     bg->eof_published = 0;
     g_app.audio_retain_pure = 0;   /* no longer one continuous chain */
+    ZLOG("opus_bg: re-anchor at %lld (pkt %d, skip %lld)",
+         (long long)tgt, f, (long long)o);
 }
 
 static DWORD WINAPI opus_bg_thread(LPVOID param) {
@@ -13026,6 +17120,9 @@ static DWORD WINAPI opus_bg_thread(LPVOID param) {
     /* NORMAL (was BELOW_NORMAL) -- same starvation class as
      * the MP3 bg thread; see the note there. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    ZLOG("opus_bg: thread start (%d packets, %.1fs play total%s)",
+         bg->npkt, (double)bg->total / 48000.0,
+         bg->retain ? ", retained" : ", ring");
     LARGE_INTEGER fq;
     QueryPerformanceFrequency(&fq);
     while (!InterlockedAdd(&bg->quit, 0)) {
@@ -13100,6 +17197,8 @@ static DWORD WINAPI opus_bg_thread(LPVOID param) {
                     g_app.total_samples = (int)bg->total;
                     InterlockedExchange(&g_app.decode_done, 1);
                 }
+                ZLOG("opus_bg: EOF park (total=%lld)",
+                     (long long)bg->total);
             }
             /* FIX: keep republishing while parked. A retained
              * stream can reach EOF BEFORE OnLoadDone applies the
@@ -13152,6 +17251,7 @@ static DWORD WINAPI opus_bg_thread(LPVOID param) {
         bg->next_pkt++;
         if (bg->failed) break;
     }
+    ZLOG("opus_bg: thread exit");
     return 0;
 }
 
@@ -13434,6 +17534,8 @@ static int start_opus_track_bg(const uint8_t *fdata, size_t fsize) {
         if (ds > 0) {
             if (ds > total) ds = total;
             total -= ds;
+            ZLOG("  opus tail discard: %lldns (%lld samples trimmed)",
+                 (long long)trk->tail_discard_ns, (long long)ds);
         }
     }
     if (n_audio == 0 || total <= 0 || total > (int64_t)0x7fffff00) {
@@ -13498,6 +17600,9 @@ static int start_opus_track_bg(const uint8_t *fdata, size_t fsize) {
         return 0;
     }
     /* arm the classic-flow g_app state (the AAC-branch shape) */
+    ZLOG("  opus-in-container: %u packets, %.2fs play, %s, preskip=%lld",
+         n, (double)total / 48000.0, retain ? "retained" : "ring",
+         (long long)preskip);
     g_app.audio_samples = buf;
     g_app.audio_virtalloc = 0;
     g_app.audio_ring = retain ? 0 : 1;
@@ -13571,22 +17676,28 @@ static int load_opus(uint8_t *data, size_t size, load_result_t *r)
     LARGE_INTEGER fq, t0, t1;
 
     if (ogg_parse(data, size, &of) != 0) {
+        ZLOG("  opus: ogg parse failed");
         return -1;
     }
     if (of.npkts < 3) {
+        ZLOG("  opus: no audio packets (%d)", of.npkts);
         goto fail;
     }
     if (of.lens[0] < 19 || memcmp(of.pkts[0], "OpusHead", 8) != 0) {
+        ZLOG("  opus: packet 0 is not OpusHead (chained Vorbis/Theora .ogg?)");
         goto fail;
     }
     dec = opusdec_create(of.pkts[0], of.lens[0]);
     if (!dec) {
+        ZLOG("  opus: opusdec_create failed (family/channels)");
         goto fail;
     }
     ch = of.pkts[0][9];
     preskip = of.pkts[0][10] | (of.pkts[0][11] << 8);
     opus_parse_tags(of.npkts > 1 ? of.pkts[1] : NULL,
                     of.npkts > 1 ? of.lens[1] : 0, &r->meta);
+    ZLOG("  opus: ch=%d preskip=%d pkts=%d last_granule=%lld",
+         ch, preskip, of.npkts, (long long)of.last_granule);
 
     /* pass 1: exact buffer sizing from the packets' TOC frames */
     total = 0;
@@ -13602,10 +17713,13 @@ static int load_opus(uint8_t *data, size_t size, load_result_t *r)
         if (g < total) total = g;
     }
     if (n_audio == 0 || total <= 0 || total > (int64_t)0x7fffff00) {
+        ZLOG("  opus: bad total %lld (audio pkts %d)", (long long)total, n_audio);
         goto fail;
     }
     pcm = (int16_t *)malloc(((size_t)total * (size_t)ch) * sizeof(int16_t));
     if (!pcm) {
+        ZLOG("  opus: PCM alloc failed (%lld samples x %d ch)",
+             (long long)total, ch);
         goto fail;
     }
 
@@ -13665,6 +17779,7 @@ par_done:
     opusdec_destroy(dec);
     if (wrote <= 0) {
         free(pcm);
+        ZLOG("  opus: decode produced nothing");
         return -1;
     }
     r->samples = pcm;
@@ -13685,6 +17800,9 @@ par_done:
         g_decode_ms = dec_ms;
         g_decode_realtime = dec_ms > 1e-9 ? dur_s * 1000.0 / dec_ms : 0.0;
     }
+    ZLOG("  opus: decoded %lld samples (%.1fs) in %.0fms (%.0fx realtime)",
+         (long long)wrote, (double)wrote / 48000.0, g_decode_ms,
+         g_decode_realtime);
     return 0;
 
 fail:
@@ -13732,8 +17850,8 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
     size_t size = 0; uint8_t *data = NULL;
     int vborrow = 0;   /*
                         * view -- never freed by this loader (the
-                        * branch frees below and the strm_data/bg
-                        * handoffs carry the flag onward) */
+                        * branch frees below; the bg handoff and the
+                        * ring's src wrap carry the flag onward) */
     if (!is_video) {
         if (bp_vfs_is_virtual(path)) {
             /* the branpl VFS: the entry view straight out of the
@@ -13741,8 +17859,19 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
              * pagefile section (LZ) -- NO heap copy of the media */
             data = bp_vfs_view(path, &size, &vborrow);
             if (!data) {
+                ZLOG("  VFS view refused for '%s'", path);
                 r->success = 0; load_post_done(r); return 0;
             }
+            ZLOG("  VFS view %zu bytes (borrowed=%d)", size, vborrow);
+        } else if (!_stricmp(ext, "mp3")) {
+            /* v1.0.5 RAM fix: a real-file MP3 reads only its HEAD up
+             * front (tags + the Xing frame live at the start). The
+             * windowed mp3_src owns the real I/O from here -- a 100 MB
+             * track never slurps 100 MB of heap. Retained-path tracks
+             * (small files) read the full bytes later, bounded by the
+             * retention cap. */
+            data = read_file_head(path, &size, 2 * 1024 * 1024);
+            if (!data) { r->success = 0; load_post_done(r); return 0; }
         } else {
             data = read_file(path, &size);
             if(!data) { r->success = 0; load_post_done(r); return 0; }
@@ -13759,9 +17888,44 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
         r->is_mkv = (!_stricmp(ext,"mkv") || !_stricmp(ext,"webm"));
         size_t vsize = 0;
         int vborrow_v = 0;
-        uint8_t *vdata;
+        uint8_t *vdata = NULL;
+        int gate_adopted = 0;
+        /* v1.0.5 open-speed: for a real-file MP4 open, adopt the codec
+         * gate's parse when it matches this path -- the gate parsed the
+         * container on its own mapping moments ago; re-parsing the
+         * multi-MB stbl tables of a big high-bitrate file is pure
+         * duplicated open latency.  The gate's handles park in g_app
+         * exactly like map_file_ro parks them, so the StopPlayback
+         * session release unmaps + closes them with the normal
+         * discipline.  Miss (no gate run, a different file, or the
+         * entry was replaced by a newer open): the classic map + parse
+         * below, byte-for-byte the old behavior. */
+        if (!bp_vfs_is_virtual(path) && !r->is_mkv) {
+            mp4_t *gm = NULL;
+            uint8_t *gv = NULL;
+            HANDLE ghm = NULL, ghf = NULL;
+            size_t gsz = 0;
+            if (gate_handoff_take(path, &gm, &gv, &ghm, &ghf, &gsz)) {
+                g_app.mp4_hfile = ghf;
+                g_app.mp4_hmap = ghm;
+                g_app.mp4_mapped = 1;
+                g_app.mp4_map_size = gsz;
+                r->mp4 = gm;
+                r->mkv = NULL;
+                r->mp4_data = gv;
+                r->mp4_data_size = gsz;
+                r->mp4_data_borrowed = 0;
+                r->success = 1;
+                gate_adopted = 1;
+                vsize = gsz;
+                ZLOG("  video loader: adopted the gate's parse"
+                     " (%zu bytes, one parse per open)", gsz);
+            }
+        }
+        if (!gate_adopted) {
         if (bp_vfs_is_virtual(path)) {
             vdata = bp_vfs_view(path, &vsize, &vborrow_v);
+            if (vdata) ZLOG("  VFS view %zu bytes (borrowed)", vsize);
         } else {
             vdata = map_file_ro(path, &vsize);
         }
@@ -13776,7 +17940,17 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                      * exactness gate) */
                     {
                         const mkv_shard_info_t *si = mkv_shard_info();
-                                            }
+                        if (si->sharded || si->clusters)
+                            stat_emit("MKVSHARD %s k=%d clusters=%d "
+                                      "scan=%.1fms%s",
+                                      si->sharded ? "sharded" : "serial",
+                                      si->k, si->clusters, si->scan_ms,
+                                      si->check
+                                          ? (si->check > 0
+                                                 ? " check=MATCH"
+                                                 : " check=MISMATCH")
+                                          : "");
+                    }
                     r->mkv = mkv;
                     r->mp4_data = vdata;
                     r->mp4_data_size = vsize;
@@ -13795,13 +17969,53 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                 }
             }
         }
+        }   /* !gate_adopted */
         if (!r->success && vdata) {
             if (!vborrow_v) unmap_file(vdata);
             r->mp4_data = NULL;
         }
+        ZLOG("  video loader: %s open %s (%zu bytes mapped)",
+             r->is_mkv ? "MKV" : "MP4",
+             r->success ? "OK" : "FAILED", vsize);
         /* falls to the common tail: load_post_done (posted=0) stamps
          * slot 8 + posts WM_LOAD_DONE, then WM_LOAD_FINISHED joins */
     } else if(!_stricmp(ext, "mp3")) {
+        /* ---- v1.0.5 source lanes ------------------------------------
+         * VFS mounts: the borrowed whole-file view, verbatim history.
+         * Real files: `data` is the 2 MB HEAD READ (see the slurp
+         * branch above); the windowed mp3_src_t owns the real I/O
+         * (opened below, before anything needs the true file size).
+         * A ring-path (large) track NEVER holds its whole byte image
+         * in the heap. */
+        mp3_src_t *lsrc = NULL;      /* the ring source (owned by r) */
+        int mp3_file_lane = !vborrow;
+        size_t file_size = size;     /* the TRUE file size (both lanes) */
+        if (mp3_file_lane) {
+            lsrc = (mp3_src_t *)calloc(1, sizeof(*lsrc));
+            if (lsrc && mp3_src_open_file(lsrc, path) == 0) {
+                file_size = lsrc->size;
+                /* oversized-ID3 head extension: art can exceed 2 MB */
+                if (size >= 10 && data[0]=='I' && data[1]=='D' && data[2]=='3') {
+                    int id3_sz = ((data[6]&0x7f)<<21)|((data[7]&0x7f)<<14)|
+                                 ((data[8]&0x7f)<<7)|(data[9]&0x7f);
+                    size_t want = (size_t)id3_sz + 10 + 262144;
+                    if (want > size && want <= file_size) {
+                        free(data);
+                        data = read_file_head(path, &size, want);
+                        if (!data) { r->success = 0; load_post_done(r); return 0; }
+                    }
+                }
+            } else {
+                /* mapping unavailable (locked file, exotic FS): fall
+                 * back to the historical whole-file slurp lane */
+                free(lsrc); lsrc = NULL; mp3_file_lane = 0;
+                free(data);
+                data = read_file(path, &size);
+                if (!data) { r->success = 0; load_post_done(r); return 0; }
+                file_size = size;
+                ZLOG("  mp3: windowed source unavailable - slurp lane");
+            }
+        }
         parse_id3v2(data, size, &r->meta);
         if(!r->meta.title[0]) {
             const char *fn=strrchr(path,'\\'); if(!fn)fn=strrchr(path,'/'); if(fn)fn++; else fn=path;
@@ -13908,7 +18122,10 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                             }
                             /* If no Xing header, use bitrate estimate */
                             if(r->estimated_total == 0) {
-                                double dur_sec = (double)(size - xing_off) * 8.0 / (br * 1000.0);
+                                /* file_size: the head-read lane's `size`
+                                 * is just the head; duration math needs
+                                 * the whole file (v1.0.5) */
+                                double dur_sec = (double)(file_size - xing_off) * 8.0 / (br * 1000.0);
                                 r->estimated_total = (int)(dur_sec * sr);
                             }
                         }
@@ -13950,12 +18167,40 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
          * WM_APP+105 at load pace, exactly like a retained file. */
         {
             int sr = 0, chn = 0;
-            int64_t total = z_mp3dec_scan_info(data, size, &sr, &chn);
+            /* v1.0.5: the exact-duration walk runs through the windowed
+             * source on the file lane (the head bytes are NOT the whole
+             * file); the VFS lane keeps the contiguous walk over the
+             * mount's view.  v1.0.5 ROUND 2: the same walk RECORDS THE
+             * SEEK-MAP CHECKPOINTS (a frame boundary + cumulative
+             * samples every 256 frames, ~10 KB for a 100 MB track) --
+             * zero extra passes, and every later seek (the ring
+             * re-anchor, the scan plan, the shard warmups) resumes from
+             * a checkpoint instead of walking from byte 0. */
+            z_mp3_seekmap_t smap = { NULL, 0 };
+            int64_t total = mp3_file_lane
+                ? z_mp3dec_scan_info_src_map(lsrc, lsrc->size, &sr, &chn,
+                                            mp3_src_pin_fn, &smap)
+                : z_mp3dec_scan_info_map(data, size, &sr, &chn, &smap);
             /* int position tracking caps around 3.4h at 48k; clamp long
              * files (position math stays valid, seek bar saturates) */
             if (total > 2000000000) total = 2000000000;
             z_mp3dec_t *dec = (sr > 0 && chn > 0 && total > 0) ? z_mp3dec_create() : NULL;
             int retain = dec && (int64_t)total * (int64_t)chn * 2 <= BRAN_RETAIN_MAX_BYTES;
+            if (mp3_file_lane && retain) {
+                /* the retained path needs the WHOLE bytes for the bg
+                 * decode: read them now (bounded by the retention cap --
+                 * a retained track's file is small by construction) */
+                free(data);
+                data = read_file(path, &size);
+                if (!data) {
+                    if (dec) z_mp3dec_destroy(dec);
+                    mp3_src_close(lsrc); free(lsrc); lsrc = NULL;
+                    z_mp3dec_seekmap_free(&smap);
+                    r->success = 0;
+                    load_post_done(r);
+                    return 0;
+                }
+            }
             if (retain) {
                 int handed_off = 0;
                 /* ---- retained PROGRESSIVE: decode while playing ---- */
@@ -14100,23 +18345,40 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                     LARGE_INTEGER pfq, pt0, pt1;
                     QueryPerformanceFrequency(&pfq);
                     QueryPerformanceCounter(&pt0);
-                    while (mp3_off < size && filled < preroll) {
-                        if (g_app.load_thread_quit) break;
-                        int16_t tmp[2304];
-                        int got_ch = 0, got_sr = 0;
-                        int got = z_mp3dec_decode_stream(dec, data, size, &mp3_off,
-                                                         tmp, 2304, &got_ch, &got_sr);
-                        if (got <= 0) break;
-                        int nch = got_ch ? got_ch : chn;
-                        int nsamp = got / nch;
-                        int64_t wpos = filled & (ring_samples - 1);
-                        int contiguous = ring_samples - (int)wpos;
-                        int c1 = nsamp < contiguous ? nsamp : contiguous;
-                        memcpy(all + wpos * nch, tmp, (size_t)c1 * nch * sizeof(int16_t));
-                        if (nsamp > c1)
-                            memcpy(all, tmp + c1 * nch,
-                                   (size_t)(nsamp - c1) * nch * sizeof(int16_t));
-                        filled += nsamp;
+                    /* v1.0.5: the preroll decodes through the SOURCE --
+                     * the windowed wstream on the file lane, the
+                     * contiguous view on the VFS lane (one code path:
+                     * both lanes are mp3_src_t now). */
+                    {
+                        mp3_src_t preroll_src;
+                        mp3_src_t *ps;
+                        if (mp3_file_lane) {
+                            ps = lsrc;
+                        } else {
+                            mp3_src_wrap_vfs(&preroll_src, data, size);
+                            ps = &preroll_src;
+                        }
+                        mp3_wstream_t ws;
+                        mp3_wstream_init(&ws, ps, dec, 0);
+                        while (!ws.eof && filled < preroll) {
+                            if (g_app.load_thread_quit) break;
+                            int16_t tmp[2304];
+                            int got_ch = 0, got_sr = 0;
+                            int got = mp3_wstream_next(&ws, tmp, 2304,
+                                                       &got_ch, &got_sr, NULL);
+                            if (got <= 0) break;
+                            int nch = got_ch ? got_ch : chn;
+                            int nsamp = got / nch;
+                            int64_t wpos = filled & (ring_samples - 1);
+                            int contiguous = ring_samples - (int)wpos;
+                            int c1 = nsamp < contiguous ? nsamp : contiguous;
+                            memcpy(all + wpos * nch, tmp, (size_t)c1 * nch * sizeof(int16_t));
+                            if (nsamp > c1)
+                                memcpy(all, tmp + c1 * nch,
+                                       (size_t)(nsamp - c1) * nch * sizeof(int16_t));
+                            filled += nsamp;
+                        }
+                        mp3_off = ws.off;
                     }
                     /* the preroll is real decoding too: count it toward the
                      * whole-file decode time reported at stream EOF */
@@ -14124,6 +18386,30 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                     g_strm_decode_ms += (double)(pt1.QuadPart - pt0.QuadPart) *
                                         1000.0 / (double)pfq.QuadPart;
                     if (filled > 0) {
+                        /* v1.0.5: the ring hands the SOURCE to g_app.
+                         * File lane: lsrc (the mapping + sliding window;
+                         * the head bytes die here). VFS lane: a src
+                         * wrapping the mount's borrowed view. Either
+                         * way the session holds NO whole-file heap
+                         * image for a large MP3. */
+                        mp3_src_t *hand = NULL;
+                        if (mp3_file_lane) {
+                            hand = lsrc; lsrc = NULL;   /* ownership moves */
+                            free(data); data = NULL;    /* the head read's work is done */
+                        } else {
+                            hand = (mp3_src_t *)calloc(1, sizeof(*hand));
+                            if (hand) {
+                                mp3_src_wrap_vfs(hand, data, size);
+                                /* a NON-borrowed VFS view is a heap copy
+                                 * the loader owns -- the src takes it over
+                                 * (close frees it). A borrowed view stays
+                                 * the mount's, forever. */
+                                if (!vborrow) hand->heap = data;
+                            }
+                            data = NULL;   /* borrowed: the mount owns it;
+                                              owned: the src owns it */
+                        }
+                        if (hand) {
                         r->samples = all;
                         r->sample_count = (int)filled;
                         r->sample_rate = sr;
@@ -14132,10 +18418,14 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                         r->estimated_total = (int)total;
                         r->exact_total = 1;
                         r->strm_dec = dec;
-                        r->strm_data = data; data = NULL;  /* ownership moves to g_app ( a borrowed
-                                                              VFS view rides strm_borrowed; the mount owns it) */
-                        r->strm_borrowed = vborrow;
-                        r->strm_size = size;
+                        r->strm_src = hand;
+                        r->strm_map = smap;   /* v1.0.5r2: the checkpoint
+                                               * map rides the result;
+                                               * ownership moves at the
+                                               * apply (g_mp3_seekmap) */
+                        smap.ck = NULL;
+                        smap.n = 0;
+                        r->strm_size = hand->size;
                         r->strm_off = mp3_off;
                         r->ring_bits = RING_BITS;
                         r->success = 1;
@@ -14163,6 +18453,11 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                              * bg EOF + retained inline, both at track
                              * start).  WM_APP+106 is AAC/Opus only. */
                         }
+                        } else {
+                            free(all);
+                            z_mp3dec_destroy(dec);
+                            r->success = 0;
+                        }
                     } else {
                         free(all);
                         z_mp3dec_destroy(dec);
@@ -14175,6 +18470,13 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
             } else {
                 r->success = 0;
             }
+            /* the file-lane source is done unless the ring handoff took
+             * it (a retained track reads the full bytes; a failed load
+             * leaves nothing). Close and free it here in every other
+             * case -- and the map with it (a retained track seeks its
+             * linear buffer; a failed load seeks nothing). */
+            if (lsrc) { mp3_src_close(lsrc); free(lsrc); lsrc = NULL; }
+            z_mp3dec_seekmap_free(&smap);   /* no-op after the handoff */
         }
     } else if(!_stricmp(ext, "opus")||!_stricmp(ext, "ogg")) {
         /* STREAMING first (the default): decode while playing,
@@ -14215,7 +18517,7 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
         } else r->success=0;
     }
     /*     * (the reap owns its lifetime, readers-joined).  Every branch that
-     * kept the bytes (the ring strm_data / the progressive bg) already
+     * kept the bytes (the ring's src / the progressive bg) already
      * carried the flag onward and nulled its local. */
     if (!vborrow) free(data);
     /* Post WM_LOAD_DONE whenever the MP3 branch did not already post it
@@ -14282,22 +18584,13 @@ static void ApplyLoadResult(load_result_t *r) {
      * so the preview never shows the previous file's pixels. */
     g_app.video_frame_serial++;
 
-    /* * near-end toast survived): A PRELOADED track NEVER shows
- * a decode toast. The auto-advance stash was decoded in
-     * the background during the PREVIOUS track's final ~2s drain; its
-     * deferred EOF publish fires HERE, at the swap-in -- the previous
-     * track's LAST moment of playback -- and the completion card read
-     * as "the mp3 toast appears near the end of the file playback"
- * ( removed the ring-path stream-EOF poster, the OTHER
-     * near-end emitter; this one is the drain-time-preload twin and
-     * fires at every folder-playlist transition to a retained track).
-     * Eating the one-shot latch here silences the deferred publish
-     * AND any still-running bg that finishes moments after the swap-in
-     * -- the decode EOF STATE (exact end, scan-total fix, decode_done,
-     * honest stats) is untouched below; only the card is gone.  A
-     * fallback's classic SkipTo) has r->preload == 0 and keeps its
- * load-pace completion toast exactly as ordered in */
-    if (r->preload)
+    /* (history, v1.0.5 round 2: the decode toast itself is REMOVED --
+     * "completely remove the decoding toast, exactly like you have it
+     * for the github release".  This used to pre-eat the one-shot
+     * latch for preloaded tracks so the deferred EOF publish at the
+     * swap-in stayed silent; with the card gone the whole gate is
+     * moot and only the EOF STATE publish (exact end, scan-total fix,
+     * decode_done, honest stats) remains, below.) */
 
     /* Apply results to g_app */
     free_id3_meta(&g_app.meta);
@@ -14327,11 +18620,25 @@ static void ApplyLoadResult(load_result_t *r) {
     g_app.audio_ring_read = 0;
     g_app.mp3_streaming = r->strm_dec ? 1 : 0;
     g_app.mp3_strm = r->strm_dec;
-    g_app.mp3_strm_data = r->strm_data;
+    g_app.mp3_src = r->strm_src;   /* v1.0.5: the streaming source
+                                    * (VFS view or the sliding window;
+                                    * StopPlayback closes it AFTER the
+                                    * scan joins) */
     g_app.mp3_strm_size = r->strm_size;
-    g_app.mp3_strm_borrowed = r->strm_borrowed;   /* VFS views
-                                   * are mount-owned, never freed */
     g_app.mp3_strm_off = r->strm_off;
+    /* v1.0.5 round 2: the session seek map moves in BEFORE the audio
+     * thread starts (this whole apply runs on the UI thread ahead of
+     * the CreateThread below) and before mp3_scan_start copies it --
+     * the audio thread's re-anchor seeks and the scan's plan/warmup
+     * walks both resume from checkpoints from the first moment of
+     * playback.  A defensive free covers any unclaimed predecessor
+     * (nothing should be left: StopPlayback tears the map down with
+     * the session).  Non-ring sessions (retained/WAV/Opus/video) keep
+     * an empty map -- mp3_streaming gates its every use. */
+    z_mp3dec_seekmap_free(&g_mp3_seekmap);
+    g_mp3_seekmap = r->strm_map;
+    r->strm_map.ck = NULL;
+    r->strm_map.n = 0;
     g_app.mp3_strm_eof = 0;
     /* * back to the previous version" -- the removal is
      * reverted; the scan was never the boot complaint).  The real
@@ -14342,12 +18649,17 @@ static void ApplyLoadResult(load_result_t *r) {
      * the track is live NOW: start the eager whole-file decode scan.
      * Its EOF fires the completion card at load pace ("Decoded in
      * Xms. Nx real-time."), the same moment a retained file shows
-     * it.  The scan borrows g_app.mp3_strm_data; StopPlayback joins
-     * it (mp3_scan_stop) BEFORE freeing the image.  A preloaded ring
-     * track had the one-shot latch pre-eaten above, so its scan
-     * publishes stats only -- the same silence as retained. */
-    if (g_app.mp3_streaming && g_app.mp3_strm_data)
-        mp3_scan_start(g_app.mp3_strm_data, g_app.mp3_strm_size);
+     * it.  v1.0.5: the scan reads through its OWN sources -- VFS
+     * tracks borrow the mount view, file tracks open the path
+     * independently -- so it no longer borrows the session's bytes
+     * at all (StopPlayback still joins it before the teardown, the
+     * same lifecycle discipline).  A preloaded ring track's scan also
+     * publishes stats only (v1.0.5 round 2: the toast is gone
+     * entirely). */
+    if (g_app.mp3_streaming && g_app.mp3_src)
+        mp3_scan_start(r->path, g_app.mp3_src, g_app.mp3_strm_size,
+                       &g_mp3_seekmap,
+                       r->exact_total ? (int64_t)r->estimated_total : 0);
     /* Progressive MP3: the background decode state (thread + file bytes)
      * moves to g_app here; StopPlayback tears it down. Defensive: if a
      * previous track's bg is somehow still alive, stop it now. */
@@ -14379,7 +18691,7 @@ static void ApplyLoadResult(load_result_t *r) {
     if (g_opus_bg) InterlockedExchange(&g_opus_bg->live, 1);
     g_app.audio_retain = (r->strm_retain || r->progressive) ? 1 : 0;
     g_app.audio_retain_pure = g_app.audio_retain ? 1 : 0;
-    r->strm_dec = NULL; r->strm_data = NULL;  /* ownership transferred */
+    r->strm_dec = NULL; r->strm_src = NULL;  /* ownership transferred */
     /* Retained MP3 and WAV are fully decoded the moment they are loaded:
      * mark decode_done so end-of-playback detection works (the reader's
      * left<=0 branch ends instead of feeding silence forever). Ring-mode
@@ -14416,6 +18728,8 @@ static void ApplyLoadResult(load_result_t *r) {
         g_app.audio_sample_count = (int)g_opus_bg->total;
         g_app.total_samples = (int)g_opus_bg->total;
         InterlockedExchange(&g_app.decode_done, 1);
+        ZLOG("preloaded opus bg fully decoded at swap-in"
+             "(total=%lld)", (long long)g_opus_bg->total);
     }
 
     /* Start playback */
@@ -14437,13 +18751,11 @@ static void ApplyLoadResult(load_result_t *r) {
      * GDI-forced sessions keep the immediate invalidate). */
     if (!bp_pw_pending())
         InvalidateRect(g_app.hwnd_main, NULL, FALSE);
-    /* Retained MP3 (inline fallback path) / retained Opus: the whole
-     * file just finished decoding in the loader - show the completion
- * toast right as the track starts ( wording, same as
- * WM_APP+105). gated on the one-shot latch -- a track
-     * arriving as an auto-advance PRELOAD had the latch eaten at entry
-     * (this very publish moment is the previous track's last second,
-     * the round-3 report), so the card stays down there too. */
+    /* (v1.0.5 round 2) the retained-path completion toast is REMOVED
+     * with every other decode card -- the field ask, verbatim: the
+     * github-release build never showed one and now neither does the
+     * rig.  g_decode_ms / g_decode_realtime are still published above
+     * for the diagnostics logs. */
     /* Enable SMTC buttons and set playback status now that media is loaded. */
     /* session lift-off extracted to SMTc_SessionBegin()
      * (shared with the VIDEO open path); the audio-only parts stay
@@ -14532,6 +18844,7 @@ static void bp_open_refused_lift(void) {
  * reader only reads indices below audio_sample_count. */
 static DWORD WINAPI AacBgDecodeThreadProc(LPVOID param) {
     (void)param;
+    ZLOG("AacBgDecode: start (%u frames)", g_app.audio_track ? g_app.audio_track->sample_count : 0);
     /* NORMAL (was BELOW_NORMAL) -- same starvation class as
      * the MP3 bg thread; see the note there. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
@@ -14547,6 +18860,7 @@ static DWORD WINAPI AacBgDecodeThreadProc(LPVOID param) {
     uint32_t i = 0;
     int ring = g_app.audio_ring_mask + 1;
     int eof_published = 0;   /* fix: EOF-park publish-once latch */
+    int toast_fired = 0;     /* start toast fired this track */
     LARGE_INTEGER aqf; QueryPerformanceFrequency(&aqf);   /* ms conversion */
     while (!g_app.aac_bg_quit) {
         if (!g_app.mp4 || !g_app.audio_track || !g_app.aac_dec) break;
@@ -14589,6 +18903,10 @@ static DWORD WINAPI AacBgDecodeThreadProc(LPVOID param) {
             if (start < 0) { o += start; start = 0; }
             if (o < 0) o = 0;
             if (start > tgt) start = tgt;
+            ZLOG("AacBgDecode: seek re-anchor %lld -> %lld (frame %u, "
+                 "skip %lld priming %lld)",
+                 (long long)total, (long long)start, f,
+                 (long long)o, (long long)g_app.aac_priming);
             aacdec_destroy(g_app.aac_dec);
             g_app.aac_dec = aacdec_create(g_app.audio_track->codec_config,
                                           g_app.audio_track->codec_config_size);
@@ -14648,8 +18966,15 @@ static DWORD WINAPI AacBgDecodeThreadProc(LPVOID param) {
                     double dec_ms = g_strm_decode_ms;
                     g_decode_ms = dec_ms;
                     g_decode_realtime = dec_ms > 1e-9 ? dur_s * 1000.0 / dec_ms : 0.0;
+                    /* (v1.0.5 round 2) the completion card is removed
+                     * with every other decode toast; the honest stats
+                     * stay for the diagnostics. */
                 }
                 InterlockedExchange(&g_app.decode_done, 1);
+                ZLOG("AacBgDecode: EOF park (total=%lld, window=[%lld..%lld))",
+                     (long long)total,
+                     (long long)(total - (g_app.audio_ring ? (int64_t)ring : 0)),
+                     (long long)total);
             }
             Sleep(50);
             continue;
@@ -14729,11 +19054,14 @@ static DWORD WINAPI AacBgDecodeThreadProc(LPVOID param) {
                     /* publish AFTER the memcpy (ordering contract above) */
                     g_app.audio_ring_filled = total;
                     g_app.audio_sample_count = (int)total;
-                    /* the track-start decode toast fires on
-                     * the FIRST decoded audio (the honest preroll rate
-                     * is measurable by then), once per track. The old
-                     * behavior toasting at decode EOF made it pop near
-                     * the END of ring-throttled tracks. */
+                    /* (v1.0.5 round 2) the track-start decode toast is
+                     * removed with every other decode card (the field
+                     * ask: completely, exactly like the github release);
+                     * the once-latch assignment keeps the local's shape
+                     * honest without posting anything. */
+                    if (!toast_fired && nsamp > 0) {
+                        toast_fired = 1;
+                    }
                 }
             }
         }
@@ -14747,6 +19075,7 @@ static DWORD WINAPI AacBgDecodeThreadProc(LPVOID param) {
         g_app.audio_sample_count = (int)total;
         InterlockedExchange(&g_app.decode_done, 1);
     }
+    ZLOG("AacBgDecode: done total=%lld ch=%d failures=%d", (long long)total, ch, failures);
     SetStatus("Ready");
     return 0;
 }
@@ -14793,11 +19122,11 @@ static int bp_ext_ok(const char *ext) {
 }
 
 /* fwd: the shared refusal dialog (defined below with the dialog
- * module); the gate sits with the extension helpers above it.
- * the 4th arg crash_mode marks the crash-path entry
+ * module) -- the gate sits with the extension helpers above it.
+ * the 4th arg crash_mode -- the crash-path entry
  * (owner = the main hwnd, fatal = 1, crash_mode = 1): ownerless
  * create + show FIRST, then shield + attach + disable from the LIVE
- * dialog thread.  The refusal
+ * dialog thread (every step raw-WriteFile logged).  The refusal
  * callers pass 0 and keep the contract verbatim. */
 static void bp_error_dialog2(HWND owner, const char *text_u8,
                              int fatal, int crash_mode);
@@ -14992,7 +19321,28 @@ static HWND     g_bp_dlg_main;          /* the frozen main window (ditto) */
  *      SetWindowPos(dlg, HWND_TOP) -- owned-window rules then lift
  *      the shield with it -- plus FlashWindow to re-announce.
  *      Reads only; zero sends to the dead thread. */
-static volatile LONG g_bp_dlg_watch_on; /* 1 while the watcher runs */static COLORREF bp_lerp_cr(COLORREF a, COLORREF b, float t) {
+static volatile LONG g_bp_dlg_watch_on; /* 1 while the watcher runs */
+/* fwd (the dialog wndproc's WM_NCACTIVATE flash-rig log sits above
+ * the dlglog definition) */
+static void bp_dlglog(const char *line);
+
+/* the crash-dialog DIAGNOSTICS channel --
+ * branplayer_dlg.log next to the exe, RAW WriteFile only (the crash
+ * dialog thread must never touch the CRT heap or stdio locks: the
+ * crashed thread may hold them; that was the field
+ * regression's prime suspect -- stat_emit (fopen/malloc/fprintf +
+ * the stats FILE lock) on the fresh thread before ShowWindow
+ * deadlocked when the crash happened inside malloc or a stats write;
+ * the window never came up; the 60s watchdog silently killed the
+ * process.  The rig passed because wine's timing never had the UI
+ * thread holding those locks at fault time).  Milestones: spawned /
+ * create / show / attach / disable / loop / closed -- if the window
+ * ever fails to appear on a real machine again, this log names the
+ * exact step.  The handle is opened once, WriteFile + Flush is
+ * lock-free and allocation-free. */
+static HANDLE   g_bp_dlglog_h = INVALID_HANDLE_VALUE; /* open only */
+
+static COLORREF bp_lerp_cr(COLORREF a, COLORREF b, float t) {
     if (t < 0) t = 0; if (t > 1) t = 1;
     int ar = GetRValue(a), ag = GetGValue(a), ab = GetBValue(a);
     int br = GetRValue(b), bg = GetGValue(b), bb = GetBValue(b);
@@ -15230,6 +19580,8 @@ static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     COLORREF cap = RGB(28, 28, 32);
                     p(h, 35 /* DWMWA_CAPTION_COLOR (Win11+; E_INVALIDARG
                              * below Win11 -- ignored) */, &cap, 4);
+                    ZLOG("dialog DWM dark caption hr_dark=0x%08lX",
+                         (unsigned long)hr);
                 }
             }
             SetWindowPos(h, NULL, 0, 0, 0, 0,
@@ -15305,14 +19657,28 @@ static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_LBUTTONDOWN:
-                break;
+        /* rig: the CLICKABLE PROOF. 's field
+         * failure was "I cannot click on the error window" -- the
+         * shield sat on top of the dialog and ate every click.  The
+         * owned-above-owner z-order invariant fixes that by
+         * construction; this line is the proof a real click on the
+         * dialog BODY arrives here.  (The button gets its own
+         * WM_COMMAND; body clicks just log.) */
+        if (g_bp_dlg_fatal)
+            bp_dlglog("dlg_ldown: the error window RECEIVED the click "
+                      "(clickable -- above the shield)");
+        break;
     case WM_NCACTIVATE:
         /* rig: the SYSTEM flash observation. No app
  * code flashes this window anymore (the forced
-         * FlashWindow is deleted); any ncactivate bounce beyond the
+         * FlashWindow is deleted) -- any ncactivate bounce beyond the
          * show-time TRUE is the SYSTEM's disabled-owner flash doing
          * its native dance, exactly what the "not supported file
-         * format" refusal produces. */
+         * format" refusal produces.  The rig greps this line; the
+         * field log tells us whether real Windows bounced it. */
+        if (g_bp_dlg_fatal)
+            bp_dlglog(w ? "ncactivate: TRUE (system/flash bounce seen)"
+                       : "ncactivate: FALSE (system/flash bounce seen)");
         break;
     case WM_CLOSE:
         /* the caption X terminates too in fatal mode (every
@@ -15347,7 +19713,103 @@ static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
-}/* the SHIELD wndproc -- a STUB by design. The
+}
+
+/* rig support thread: sleeps, then posts the key pair to the
+ * dialog (see BRAN_AT_DLGAUTO above). Frees its arg. */
+static DWORD WINAPI bp_dlg_autokey_thread(void *p) {
+    struct { HWND d; int key; int ms; } *a = p;
+    Sleep((DWORD)a->ms);
+    ZLOG("S293rig: autokey 0x%X -> dialog %p", a->key, (void *)a->d);
+    if (IsWindow(a->d)) {
+        PostMessageW(a->d, WM_KEYDOWN, (WPARAM)a->key, 0);
+        PostMessageW(a->d, WM_KEYUP, (WPARAM)a->key, 0);
+    }
+    /* NO free -- the arg is the caller's static
+     * storage now (the crash dialog thread must not malloc). */
+    return 0;
+}
+
+/* rig: BRAN_AT_DLGMCLICK=<screen_x>,<screen_y>,<ms> --
+ * a REAL synthetic mouse click (mouse_event, genuine hardware-queue
+ * input, not a posted message) at absolute screen coordinates after
+ * the delay. the RIG TARGET mode --
+ * BRAN_AT_DLGMCLICK=t:<x>,<y>,<ms> resolves the target LIVE (the
+ * coords ride relative to a window):
+ *   t:dlg  = the error window's client center (the clickable proof)
+ *   t:main = the main window's center minus the dialog rect (the
+ *            disabled-shield lockout proof -- a point on the frozen
+ *            main window NOT covered by the dialog)
+ *   t:btn  = the Okay button (the terminate proof)
+ * Raw x,y,ms keeps the semantics for lane scripts. */
+static DWORD WINAPI bp_dlg_mclick_thread(void *p) {
+    struct { int x, y, ms; char mode; } *a = p;
+    Sleep((DWORD)a->ms);
+    int x = a->x, y = a->y;
+    if (a->mode) {
+        HWND d = g_bp_dlg_hwnd;
+        HWND m = g_bp_dlg_main;
+        if (!d || !IsWindow(d)) return 0;
+        RECT dr; GetWindowRect(d, &dr);
+        if (a->mode == 'B') {           /* the Okay button */
+            x = dr.right - 12 - 46; y = dr.bottom - 12 - 14;
+        } else if (a->mode == 'D') {    /* the dialog body */
+            x = (dr.left + dr.right) / 2; y = (dr.top + dr.bottom) / 2;
+        } else if (a->mode == 'M' && m && IsWindow(m)) {
+            /* a point on the main window OUTSIDE the dialog rect:
+             * start at the main center and walk left until clear of
+             * the dialog (the disabled shield covers it there) */
+            RECT mr; GetWindowRect(m, &mr);
+            x = (mr.left + mr.right) / 2; y = (mr.top + mr.bottom) / 2;
+            for (int i = 0; i < 400 && x > mr.left + 8; i++, x -= 16)
+                if (x < dr.left || x > dr.right
+                    || y < dr.top || y > dr.bottom) break;
+        } else return 0;
+    }
+    ZLOG("S108brig: mclick at (%d,%d)", x, y);
+    bp_dlglog("mclick: firing at screen point");
+    SetCursorPos(x, y);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    return 0;
+}
+
+/* raw-WriteFile dlglog. Opened lazily by the
+ * crash dialog thread only; every line is one WriteFile + one flush.
+ * No CRT, no locks, no allocations -- callable from any thread
+ * state.  The buffer is the caller's stack. */
+static void bp_dlglog(const char *line) {
+    if (g_bp_dlglog_h == INVALID_HANDLE_VALUE) return;
+    DWORD n = 0;
+    WriteFile(g_bp_dlglog_h, line, (DWORD)lstrlenA(line), &n, NULL);
+    WriteFile(g_bp_dlglog_h, "\r\n", 2, &n, NULL);
+    FlushFileBuffers(g_bp_dlglog_h);
+}
+static void bp_dlglog_open(void) {
+    if (g_bp_dlglog_h != INVALID_HANDLE_VALUE) return;
+    wchar_t wexe[MAX_PATH]; DWORD ne = GetModuleFileNameW(
+        NULL, wexe, MAX_PATH);
+    if (!ne || ne >= MAX_PATH) return;
+    wchar_t wlog[MAX_PATH + 32];
+    int k = ne - 1;
+    while (k >= 0 && wexe[k] != L'\\' && wexe[k] != L'/') k--;
+    if (k < 0) return;
+    lstrcpynW(wlog, wexe, k + 2);   /* dir + slash (fits: k<ne) */
+    lstrcpynW(wlog + k + 1, L"branplayer_dlg.log",
+              (int)((sizeof wlog / sizeof *wlog) - k - 1));
+    g_bp_dlglog_h = CreateFileW(wlog, GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_bp_dlglog_h == INVALID_HANDLE_VALUE) return;
+    /* a tiny inline preamble, no printf machinery */
+    const char *pre =
+        "=== BranPlayer crash-dialog milestones ===\r\n";
+    DWORD n = 0;
+    WriteFile(g_bp_dlglog_h, pre, (DWORD)lstrlenA(pre), &n, NULL);
+    FlushFileBuffers(g_bp_dlglog_h);
+}
+
+/* the SHIELD wndproc -- a STUB by design. The
  * shield is created WS_DISABLED: the system discards every mouse
  * message aimed at it BEFORE dispatch (the sysflash probe: a real
  * click on the disabled window reaches NO wndproc), and the
@@ -15407,6 +19869,10 @@ static DWORD WINAPI bp_dlg_zorder_watch_thread(void *p) {
                 if (h == d) break;        /* safety: wrapped */
             }
             if (buried) {
+                if (!fixes)
+                    bp_dlglog("watch: error window was BURIED under "
+                              "the main window -- restoring the "
+                              "chain");
                 SetWindowPos(d, HWND_TOP, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 FlashWindow(d, FALSE);
@@ -15432,6 +19898,12 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
     g_bp_dlg_saw_quit = 0;
     g_bp_dlg_glyph = fatal ? 1 : 0;
     g_bp_dlg_fatal = fatal;
+    /* open the milestones log for every crash-mode
+     * entry (the AT_ERRBIG rig op reaches this function directly on
+     * the UI thread, not through bp_crash_dialog_thread -- it needs
+     * the same diagnostics channel).  Refusal mode keeps it closed:
+     * those are the everyday dialogs and must not churn a log file. */
+    if (crash_mode) bp_dlglog_open();
 
     static int cls_reg;
     if (!cls_reg) {
@@ -15449,6 +19921,9 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
 
     snprintf(g_bp_dlg_text, sizeof(g_bp_dlg_text), "%s", text_u8);
     u8_to_w16(g_bp_dlg_text, g_bp_dlg_wtext, 2048);
+    ZLOG("bp_dlg: \"%s\"", g_bp_dlg_text);   /* rig: the exact
+                                              * refusal text, in the log */
+
     /* ============================================================
  * AUTO-HEIGHT SIZING. The field order: "if the
      * error is too big (has too many lines) the error window can
@@ -15626,6 +20101,11 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
              * receiving input on some Windows builds). */
             SetLayeredWindowAttributes(shield, 0, 1, LWA_ALPHA);
             g_bp_dlg_shield = shield;
+            bp_dlglog("shield: created disabled over main window rect "
+                      "( ownerless -- the dialog is TOPMOST)");
+        } else {
+            bp_dlglog("shield: create FAILED (dialog comes up "
+                      "ownerless; lockout lost, no flash)");
         }
     }
     /* WS_EX_TOPMOST on the error window -- with
@@ -15638,10 +20118,16 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
         x, y, w, h, crash_mode ? (shield ? shield : NULL) : owner,
         NULL, GetModuleHandleW(NULL), NULL);
     if (!dlg) {
+        bp_dlglog("create: FAILED (no window; bailing)");
         g_bp_dlg_up = 0;
         if (shield) { DestroyWindow(shield); g_bp_dlg_shield = NULL; }
         return;
     }
+    bp_dlglog(crash_mode
+              ? (shield
+                 ? "create: ok (above the disabled ownerless shield)"
+                 : "create: ok (ownerless, shield failed)")
+              : "create: ok (refusal mode)");
     g_bp_dlg_hwnd = dlg;
     g_bp_dlg_main = owner;
     /* place the Okay button now that the client size is known */
@@ -15667,8 +20153,57 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
     }
     /* the shield SHOWS only after the dialog exists: SW_SHOWNOACTIVATE
      * so it never steals focus from the error window about to show */
-    if (shield)
-        ShowWindow(shield, SW_SHOWNOACTIVATE);    /* SHOW ORDER -- the shield first (it is already
+    if (shield) {
+        ShowWindow(shield, SW_SHOWNOACTIVATE);
+        bp_dlglog("shield: shown (dialog owned above it, disabled "
+                  "lockout armed)");
+    }
+    /* the geometry + attachment line, now in the
+ * raw dlglog channel (NOT stat_emit: the regression's
+     * prime suspect was stat_emit's CRT heap/stdio locks on this
+     * thread before ShowWindow -- if the crash happened inside
+     * malloc or a stats write, this thread deadlocked there and the
+     * window never appeared.  The rig reads the same fields from
+     * branplayer_dlg.log). */
+    {
+        char ownbuf[64] = "none";
+        if (shield)
+            snprintf(ownbuf, sizeof ownbuf, "shield:%p", (void *)shield);
+        else if (owner)
+            snprintf(ownbuf, sizeof ownbuf, "%p", (void *)owner);
+        /* disabled: READ ONLY (GetWindowLongPtr reads send nothing).
+         * In crash mode this reports the SHIELD's WS_DISABLED -- the
+         * lockout state that matters now.  In refusal mode it reads
+ * the EnableWindow state of the owner. */
+        BOOL dis = FALSE;
+        if (shield)
+            dis = !!(GetWindowLongPtrW(shield, GWL_STYLE)
+                     & WS_DISABLED);
+        else if (owner)
+            dis = !(GetWindowLongPtrW(owner, GWL_STYLE)
+                    & WS_DISABLED);
+        /* topmost=1 is the new invariant -- the
+         * error window is created WS_EX_TOPMOST so no z-order event
+ * can bury it under the frozen main window (the 
+         * chain= shape is gone: the shield is ownerless again). */
+        int topmost = 0;
+        {
+            LONG_PTR ex = GetWindowLongPtrW(dlg, GWL_EXSTYLE);
+            topmost = (ex & WS_EX_TOPMOST) ? 1 : 0;
+        }
+        int lch = 0;
+        RECT crc; GetClientRect(dlg, &crc); lch = crc.bottom - crc.top;
+        char ln[288];
+        _snprintf(ln, sizeof ln,
+                  "geom: fatal=%d crash=%d owner=%s disabled=%d "
+                  "win=%dx%d client_h=%d lines=%d text_h=%d "
+                  "shield=%d topmost=%d",
+                  g_bp_dlg_fatal, crash_mode, ownbuf, dis, w, h,
+                  lch, lines, text_h,
+                  g_bp_dlg_shield ? 1 : 0, topmost);
+        bp_dlglog(ln);
+    }
+    /* SHOW ORDER -- the shield first (it is already
      * up: no-activate), THEN the dialog on top of it.  The dialog is
      * the foreground window; the shield never enters the z-fight
      * because the ownership invariant keeps it under its owned
@@ -15676,6 +20211,7 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
  * ( 's extra foreground juggling is gone with the forced
      * flash). */
     ShowWindow(dlg, SW_SHOW);
+    bp_dlglog("show: ok (dialog above the disabled shield)");
     SetForegroundWindow(dlg);
     MessageBeep(MB_ICONERROR);          /* the Windows error chord */
     /* arm the Z-ORDER WATCHER (see its block above
@@ -15690,7 +20226,73 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
         HANDLE wt = CreateThread(
             NULL, 0, bp_dlg_zorder_watch_thread, NULL, 0, NULL);
         if (wt) CloseHandle(wt);
-    }    g_bp_dlg_done = 0;
+    }
+    /* rig support: BRAN_AT_DLGAUTO=<key>,<delay_ms> -- post a key
+     * straight to THIS dialog after the delay (Enter=13 / Esc=27), so
+     * the rig can drive the IsDialogMessage keyboard semantics. The
+     * WM_TIMER script engine cannot: a modal that starts inside the
+     * timer handler blocks further WM_TIMER delivery (the timer stays
+     * in-use), so scripted keys never arrive while the dialog is up. */
+    {
+        const char *da = getenv("BRAN_AT_DLGAUTO");
+        if (da && *da) {
+            int dkey = atoi(da);
+            const char *c = strchr(da, ',');
+            int dms = c ? atoi(c + 1) : 1500;
+            if (dkey > 0 && dms >= 0) {
+                /* STATIC arg, not malloc -- the
+                 * crash dialog thread must not touch the CRT heap
+                 * (the crashed thread may hold the heap lock; that
+ * is one of the no-window suspects). The
+                 * autokey thread only reads it. */
+                static struct { HWND d; int key; int ms; } s_arg;
+                s_arg.d = dlg; s_arg.key = dkey; s_arg.ms = dms;
+                HANDLE th = CreateThread(
+                    NULL, 0,
+                    (LPTHREAD_START_ROUTINE)bp_dlg_autokey_thread,
+                    &s_arg, 0, NULL);
+                (void)th;   /* leaks nothing; static storage */
+            }
+        }
+    }
+    /* / rig: BRAN_AT_DLGMCLICK -- a REAL click after ms
+     * (see bp_dlg_mclick_thread for the two forms).  The lanes:
+     * t:main clicks the frozen main window (proof: the disabled
+     * shield takes it -- NO dlglog click line, NO main_ldown, and
+     * on real Windows the SYSTEM flashes the error window);
+     * t:dlg / t:btn click the error window itself (proof: the
+ * dlg_ldown line / Okay terminates -- 's "cannot click
+     * the error window" is fixed). */
+    {
+        const char *mc = getenv("BRAN_AT_DLGMCLICK");
+        if (mc && *mc) {
+            /* two forms -- "x,y,ms" ( raw
+             * screen coords) and "t:<L>,<ms>" (L = dlg|btn|main, the
+             * LIVE-resolved target).  Static arg storage (the crash
+             * dialog thread never touches the CRT heap). */
+            static struct { int x, y, ms; char mode; } s_marg;
+            if (mc[0] == 't' && mc[1] == ':') {
+                s_marg.mode = (char)toupper((unsigned char)mc[2]);
+                const char *c1 = strchr(mc + 3, ',');
+                s_marg.x = 0; s_marg.y = 0;
+                s_marg.ms = c1 ? atoi(c1 + 1) : 1500;
+            } else {
+                int mx = 0, my = 0, mms = 1500;
+                sscanf(mc, "%d,%d,%d", &mx, &my, &mms);
+                s_marg.x = mx; s_marg.y = my; s_marg.ms = mms;
+                s_marg.mode = 0;
+            }
+            if (s_marg.mode || s_marg.x || s_marg.y) {
+                HANDLE th = CreateThread(
+                    NULL, 0,
+                    (LPTHREAD_START_ROUTINE)bp_dlg_mclick_thread,
+                    &s_marg, 0, NULL);
+                (void)th;
+            }
+        }
+    }
+
+    g_bp_dlg_done = 0;
     MSG msg;
     while (!g_bp_dlg_done) {
         BOOL b = GetMessageW(&msg, NULL, 0, 0);
@@ -15769,10 +20371,12 @@ static DWORD WINAPI bp_crash_dialog_thread(void *arg) {
      * see it.  EVERYTHING happens on THIS thread, in
      * bp_error_dialog2's crash_mode: the disabled shield is created
      * FIRST, the error window is created OWNED BY THE SHIELD and
-     * shown. Zero
+     * shown, all raw-WriteFile logged to branplayer_dlg.log.  Zero
      * sends to the parked UI thread, zero CRT heap/stdio on the
      * pre-show path. */
     HWND owner = (HWND)arg;
+    bp_dlglog_open();
+    bp_dlglog("spawned: crash dialog thread up");
     /* BP env kill switch: BRAN_NOCRASHDLG=1 restores the 
      * silent termination (the A/B + automation path). */
     static int s_off = -1;
@@ -15780,6 +20384,7 @@ static DWORD WINAPI bp_crash_dialog_thread(void *arg) {
         s_off = getenv("BRAN_NOCRASHDLG") ? 1 : 0;
     if (!s_off)
         bp_error_dialog2(owner, g_bp_crash_msg, 1, 1);
+    bp_dlglog("closed: dialog thread done");
     return 0;
 }
 /* Show the crash window and (however it ends) terminate.  Called from
@@ -15946,6 +20551,64 @@ static int bp_track_audio_ok(const mp4_track_t *t) {
  * spec: the gate checks the streams the player would actually
  * consume -- the FIRST video and FIRST audio track; others (e.g. a
  * second subtitled/hevc track) are ignored. */
+/* ---- v1.0.5 open-speed: the gate->load parse handoff ------------------
+ * The codec gate parses the container (mp4_open) on its OWN mapping,
+ * then the load thread maps the file AGAIN and parses it AGAIN -- on a
+ * big high-bitrate file the stbl tables are megabytes and the double
+ * parse is pure duplicated open latency.  When the gate's verdict is
+ * "proceed", it now STASHES its parse (mp4_t + mapping) instead of
+ * dropping it; the load thread ADOPTS the stash when its path matches,
+ * parking the gate's handles in g_app exactly like map_file_ro would
+ * (the session release at StopPlayback unmaps and closes them).  A
+ * refused file never stashes; a NEW gate call replaces (and frees) any
+ * previous entry; the take is consume-once.  Mini-CS: a second open's
+ * gate can replace the entry while the first load thread is between
+ * its path compare and its take -- the lock serializes take vs stash,
+ * so a load either gets the entry or sees a mismatch and re-maps. */
+static struct {
+    CRITICAL_SECTION cs;
+    int inited;
+    char path[1024];
+    mp4_t *mp4;
+    uint8_t *view;
+    HANDLE hm, hf;
+    size_t size;
+} g_gate;
+static void gate_handoff_stash(const char *path, mp4_t *m, uint8_t *view,
+                               HANDLE hm, HANDLE hf, size_t size) {
+    if (!g_gate.inited) {
+        InitializeCriticalSection(&g_gate.cs);
+        g_gate.inited = 1;
+    }
+    EnterCriticalSection(&g_gate.cs);
+    if (g_gate.mp4) {                 /* replace: free the previous */
+        mp4_close(g_gate.mp4);
+        bp_gate_unmap(g_gate.view, g_gate.hm, g_gate.hf);
+        g_gate.mp4 = NULL;
+    }
+    snprintf(g_gate.path, sizeof g_gate.path, "%s", path ? path : "");
+    g_gate.mp4 = m; g_gate.view = view;
+    g_gate.hm = hm; g_gate.hf = hf; g_gate.size = size;
+    LeaveCriticalSection(&g_gate.cs);
+}
+/* consume-once: returns 1 and hands the entry out when the path
+ * matches a live stash; 0 = miss (the caller maps + parses itself) */
+static int gate_handoff_take(const char *path, mp4_t **m, uint8_t **view,
+                             HANDLE *hm, HANDLE *hf, size_t *size) {
+    if (!g_gate.inited) return 0;
+    int ok = 0;
+    EnterCriticalSection(&g_gate.cs);
+    if (g_gate.mp4 && path && g_gate.path[0]
+        && !_stricmp(g_gate.path, path)) {
+        *m = g_gate.mp4; *view = g_gate.view;
+        *hm = g_gate.hm; *hf = g_gate.hf; *size = g_gate.size;
+        g_gate.mp4 = NULL; g_gate.path[0] = 0;
+        ok = 1;
+    }
+    LeaveCriticalSection(&g_gate.cs);
+    return ok;
+}
+
 static const char *bp_codec_gate(const char *path, const char *ext) {
     if (!_stricmp(ext, "mp4") || !_stricmp(ext, "m4v") ||
         !_stricmp(ext, "m4a") || !_stricmp(ext, "mkv") ||
@@ -15998,6 +20661,13 @@ static const char *bp_codec_gate(const char *path, const char *ext) {
             }
             if (vt && !bp_track_video_ok(vt)) bad = bp_video_label(vt);
             else if (at && !bp_track_audio_ok(at)) bad = bp_audio_label(at);
+            if (!bad) {
+                /* verdict "proceed": hand the parse to the load thread
+                 * (see the handoff block above) -- the mapping stays
+                 * alive; StopPlayback's session release unmaps it. */
+                gate_handoff_stash(path, mp4, d, ghm, ghf, sz);
+                return NULL;
+            }
             mp4_close(mp4);
         }
         bp_gate_unmap(d, ghm, ghf);
@@ -16581,6 +21251,9 @@ static uint8_t *bp_composite_icon(const wchar_t *ext, int size)
             }
     }
     /* rig: the page-body geometry, in the debug log */
+    ZLOG("%dpx pagebody=[%d,%d..%d,%d] face=[%d..%d]"
+         "corner_lx=%d",
+         size, pbminx, pbminy, pbmaxx, pbmaxy, miny, pbmaxy, corner_lx);
     /* logo vertically CENTERED ON THE DOCUMENT FACE ( 
      * raised it by size/32 and the miny clamp then jammed it against
      * the sheet top at every labeled size -- wine geometry log: logo
@@ -16667,6 +21340,11 @@ static uint8_t *bp_composite_icon(const wchar_t *ext, int size)
         }
     }
     /* rig: the exact per-frame geometry, in the debug log */
+    ZLOG("%dpx sheet=[%d,%d..%d,%d] logo=(%d,%d %dx%d)"
+         "label=\"%ls\" at=(%d,%d %dx%d fh=%d)",
+         size, minx, miny, maxx, maxy,
+         (size - lw) / 2, lyy, lw, lh,
+         lab8, lab_lx, lab_ly, lab_tw, lab_th, lab_fh);
     return frame;
 }
 
@@ -16873,6 +21551,9 @@ static void bp_register_file_types(void) {
             for (int s = 0; s < nlad; s++)
                 frames[s] = bp_composite_icon(list[i].ext, ladder[s]);
             int rc = bp_write_ico(icopath, ladder, frames, nlad);
+            ZLOG("%ls.ico %s (%d)", list[i].ext,
+                 rc > 0 ? "written" : (rc < 0 ? "unchanged" : "FAILED"),
+                 rc);
             for (int s = 0; s < nlad; s++) free(frames[s]);
             if (rc > 0) any_icon_change = 1;
             if (rc != 0) {
@@ -17001,6 +21682,10 @@ static void atrack_registry_build(void) {
         strncpy(g_atrack_pill[k], atrack_pill_of(t),
                 sizeof g_atrack_pill[k] - 1);
         g_atrack_pill[k][sizeof g_atrack_pill[k] - 1] = 0;
+        ZLOG("atrack: row %d = '%s' [%s] (lang='%s' name='%s' fmt='%s')",
+             k, g_atrack_text[k], g_atrack_pill[k],
+             t->language ? t->language : "",
+             t->track_name ? t->track_name : "", t->audio_format);
     }
     if (g_atrack_sel < 0 && g_atrack_n > 0) g_atrack_sel = 0;
     trk_prewarm_rows();   /* the AU rows are final --
@@ -17024,18 +21709,24 @@ static int arm_audio_track_mp4(void) {
     mp4_t *mp4 = g_app.mp4;
     g_app.audio_sample_rate = audio_track->sample_rate;
     g_app.audio_channels = audio_track->channels;
+    ZLOG("  audio: rate=%d ch=%d bps=%d fmt='%s'", g_app.audio_sample_rate,
+         g_app.audio_channels, audio_track->bits_per_sample,
+         audio_track->audio_format);
     if (!memcmp(audio_track->audio_format, "Opus", 4)) {
         /* Opus-in-MKV (CodecPrivate = OpusHead) and
          * Opus-in-MP4 (dOps) ride the branopus streaming engine
          * through the classic-flow arm (start_opus_track_bg);
          * the AAC/raw branches stay untouched below. */
         if (!start_opus_track_bg(g_app.mp4_data, g_app.mp4_data_size)) {
+            ZLOG("  opus-in-container: not armed (no audio)");
         }
     } else if (!memcmp(audio_track->audio_format, "mp4a", 4) &&
                audio_track->codec_config &&
                audio_track->codec_config_size > 0) {
+        ZLOG("  audio: AAC, creating decoder");
         g_app.aac_dec = aacdec_create(audio_track->codec_config,
                                       audio_track->codec_config_size);
+        ZLOG("  aac_dec=%p", (void *)g_app.aac_dec);
         if (g_app.aac_dec) {
             g_app.video_is_aac = 1;
             /* encoder priming = audio elst media_time
@@ -17053,6 +21744,8 @@ static int arm_audio_track_mp4(void) {
                 if (pm < 0) pm = 0;
                 if (pm > max_pm) pm = max_pm;
                 g_app.aac_priming = pm;
+                ZLOG("  AAC priming trim: %lld samples (elst media_time)",
+                     (long long)pm);
             }
             uint32_t nf = audio_track->sample_count;
             int chn = audio_track->channels > 0
@@ -17068,6 +21761,9 @@ static int arm_audio_track_mp4(void) {
             size_t bytes = (size_t)cap_samples * (size_t)chn *
                            sizeof(int16_t);
             int16_t *pcm = (int16_t *)malloc(bytes ? bytes : 1);
+            ZLOG("  AAC %s: %u frames, %lld samples x %d ch (%zu bytes)",
+                 retain ? "retained full buffer" : "streaming ring",
+                 nf, (long long)cap_samples, chn, bytes);
             if (pcm) {
                 g_app.audio_samples = pcm;
                 g_app.audio_virtalloc = 0;
@@ -17092,6 +21788,7 @@ static int arm_audio_track_mp4(void) {
                 g_app.aac_bg_thread = CreateThread(
                     NULL, 0, AacBgDecodeThreadProc, NULL, 0, NULL);
                 if (!g_app.aac_bg_thread) {
+                    ZLOG("!!! bg thread spawn failed, fallback to sync decode");
                     g_app.audio_supported = 0;
                     g_app.total_samples = 0;
                     free(g_app.audio_samples);
@@ -17103,6 +21800,7 @@ static int arm_audio_track_mp4(void) {
                     g_app.audio_retain_pure = 0;
                 }
             } else {
+                ZLOG("!!! AAC buffer alloc failed (%zu bytes)", bytes);
                 aacdec_destroy(g_app.aac_dec);
                 g_app.aac_dec = NULL;
                 g_app.video_is_aac = 0;
@@ -17110,9 +21808,11 @@ static int arm_audio_track_mp4(void) {
         }
     } else if (audio_track->bits_per_sample == 16 &&
                g_app.audio_channels > 0 && g_app.audio_channels <= 2) {
+        ZLOG("  audio: raw PCM 16-bit");
         size_t tb = 0;
         for (uint32_t i = 0; i < audio_track->sample_count; i++)
             tb += audio_track->sample_sizes[i];
+        ZLOG("  PCM total bytes: %zu", tb);
         if (tb > 0 && tb < 100 * 1024 * 1024) {
             g_app.audio_samples = (int16_t *)malloc(tb);
             if (g_app.audio_samples) {
@@ -17128,6 +21828,8 @@ static int arm_audio_track_mp4(void) {
                         g_app.audio_retain = 1;
                         g_app.audio_retain_pure = 1;
                         InterlockedExchange(&g_app.decode_done, 1);
+                        ZLOG("  PCM loaded: %d samples",
+                             g_app.audio_sample_count);
                     }
                 }
                 if (!g_app.audio_supported) {
@@ -17147,6 +21849,8 @@ static void atrack_switch_request(int idx) {
     if (idx == g_atrack_sel) return;
     InterlockedExchange(&g_atrack_req, idx);
     InterlockedIncrement(&g_atrack_req_gen);
+    ZLOG("atrack: switch request -> row %d ('%s' [%s])",
+         idx, g_atrack_text[idx], g_atrack_pill[idx]);
 }
 
 /* audio thread: the swap core (flush + re-init + resync) for target
@@ -17200,6 +21904,9 @@ static int atrack_swap_to(const mp4_track_t *nt, int row_idx,
     if (ok && g_app.hwave &&
         (g_app.audio_sample_rate != old_rate ||
          g_app.audio_channels != old_ch)) {
+        ZLOG("atrack: format change %dHz/%dch -> %dHz/%dch: reopening "
+             "device", old_rate, old_ch,
+             g_app.audio_sample_rate, g_app.audio_channels);
         waveOutClose(g_app.hwave);
         g_app.hwave = NULL;
     }
@@ -17232,6 +21939,14 @@ static int atrack_swap_to(const mp4_track_t *nt, int row_idx,
     g_pause_pos = -1;       /* a paused switch drops the stale snapshot */
     g_pause_word = -1;
     LeaveCriticalSection(&g_fill_cs);
+    ZLOG("atrack: swapped to '%s' [%s] @ %lldms (pos %lld, %dHz/%dch -> "
+         "%dHz/%dch, arm=%d)",
+         row_idx >= 0 && row_idx < g_atrack_n ? g_atrack_text[row_idx]
+                                              : "?",
+         row_idx >= 0 && row_idx < g_atrack_n ? g_atrack_pill[row_idx]
+                                              : "?",
+         (long long)tl_now_ms, (long long)npos, old_rate, old_ch,
+         g_app.audio_sample_rate, g_app.audio_channels, ok);
     (void)ot;
     return ok;
 }
@@ -17268,6 +21983,7 @@ static int atrack_switch_serve(void) {
     if (!ok && ot) {
         /* the new track failed to arm (corrupt/oom): fall back onto
          * the OLD track so playback survives */
+        ZLOG("atrack: arm FAILED -- re-arming the previous track");
         if (g_app.aac_bg_thread) {
             InterlockedExchange(&g_app.aac_bg_quit, 1);
             join_thread_hard(&g_app.aac_bg_thread, "aac bg (fallback)");
@@ -17322,6 +22038,9 @@ static void ApplyVideoOpenResult(load_result_t *r)
     r->mp4 = NULL; r->mkv = NULL;
     r->mp4_data = NULL; r->mp4_data_size = 0;
     if (is_mkv) {
+        ZLOG("  mkv opened (loader), track count=%d  title='%s' muxing='%s' writing='%s'",
+             mp4_track_count(mp4), mkv_title(mkv),
+             mkv_muxing_app(mkv), mkv_writing_app(mkv));
         /* register every ATTACHED FONT (fansub files ship
          * their font set in the Matroska Attachments; the ASS
          * engine loads them process-wide, so the styled cues stop
@@ -17359,9 +22078,12 @@ static void ApplyVideoOpenResult(load_result_t *r)
                     free(cp);   /* rejected: GDI did not take it */
                 }
             }
-                    }
+            if (nf)
+                ZLOG("ASS: %d attached font(s) registered", nf);
+        }
 
     } else {
+        ZLOG("  mp4 opened (loader), track count=%d", mp4_track_count(mp4));
     }
     /* mp4_t holds a pointer into `data` (the mapped view) - it stays
      * mapped until mp4_close + unmap in StopPlayback. */
@@ -17372,6 +22094,7 @@ static void ApplyVideoOpenResult(load_result_t *r)
     g_app.mp4_data_borrowed = r->mp4_data_borrowed;  /* a branpl
                                   * VFS view is mount-owned; the stop
                                   * path must not unmap or free it */
+    ZLOG("  mp4_data mapped at %p (size=%zu) - released on StopPlayback", (void*)data, size);
     g_app.type=MEDIA_MP4; g_app.mp4=mp4; g_app.video_track=NULL; g_app.audio_track=NULL;
     g_app.video_is_aac=0; g_app.aac_dec=NULL;
     /* MP4s rarely carry a metadata title -- fall back to the
@@ -17393,8 +22116,13 @@ static void ApplyVideoOpenResult(load_result_t *r)
         g_app.meta.has_meta=1;
     }
     for(int i=0;i<mp4_track_count(mp4);i++) { const mp4_track_t *t=mp4_get_track(mp4,i);
-        if(t->type==MP4_TRACK_AUDIO) ;
-        if(t->type==MP4_TRACK_SUBTITLE) ;
+        ZLOG("  track[%d]: type=%d fourcc='%s' %dx%d samples=%u lang='%s' name='%s'",
+             i, t->type, t->codec_fourcc, t->width, t->height, t->sample_count,
+             t->language, t->track_name);
+        if(t->type==MP4_TRACK_AUDIO) ZLOG("    audio: rate=%d ch=%d bps=%d fmt='%s' config_size=%d",
+             t->sample_rate, t->channels, t->bits_per_sample, t->audio_format, t->codec_config_size);
+        if(t->type==MP4_TRACK_SUBTITLE) ZLOG("    subtitle: kind='%s' cues=%u",
+             t->sub_kind, t->sample_count);
         if(t->type==MP4_TRACK_VIDEO&&!g_app.video_track) g_app.video_track=t;
         else if(t->type==MP4_TRACK_AUDIO&&!g_app.audio_track) g_app.audio_track=t;
     }
@@ -17429,24 +22157,41 @@ static void ApplyVideoOpenResult(load_result_t *r)
                 sizeof(g_app.enc_tool)-1);
         g_app.enc_tool[sizeof(g_app.enc_tool)-1]=0;
     }
+    ZLOG("  encoder badge: codec='%s' tool='%s'",
+         g_app.enc_codec, g_app.enc_tool);
     QueryPerformanceCounter(&atA);   /* fonts+badge done */
     g_app.video_supported=0; g_app.audio_supported=0;
     /* Video: support MJPEG (jpeg_decode) and H.264 (avc1) */
     if(g_app.video_track) { g_app.video_width=g_app.video_track->width; g_app.video_height=g_app.video_track->height;
+        ZLOG("  video dimensions: %dx%d", g_app.video_width, g_app.video_height);
         if(g_app.video_width>0&&g_app.video_height>0) {
             size_t rgb_sz=(size_t)g_app.video_width*g_app.video_height*3;
+            ZLOG("  RGB buffer needed: %zu bytes", rgb_sz);
             if(!memcmp(g_app.video_track->codec_fourcc,"mp4v",4)||!memcmp(g_app.video_track->codec_fourcc,"mjpg",4)) {
-                g_app.video_frame_rgb=malloc(rgb_sz);
+                ZLOG("  codec: MJPEG");
+                /* calloc: the buffer publishes to g_app BEFORE the first
+                 * frame lands; a plain malloc hands back the previous
+                 * video's freed frame pages (same size class), and any
+                 * consumer touching it in that window reads the OLD
+                 * session's pixels -- the "previous video's frame
+                 * bleeds into the next video" class. Zeroed pages can
+                 * only ever read black. */
+                g_app.video_frame_rgb=calloc(1,rgb_sz);
                 if(g_app.video_frame_rgb) { size_t vsz=0; const uint8_t *vd=mp4_sample_view(mp4,g_app.video_track,0,&vsz);
-                    if(vsz>0) { jpeg_image_t img={0}; int jrc=jpeg_decode(vd,vsz,&img);
-                        if(jrc==0&&img.width==g_app.video_width&&img.height==g_app.video_height) { memcpy(g_app.video_frame_rgb,img.rgb,rgb_sz); g_app.video_supported=1; } jpeg_image_free(&img); } }  /* view, no free */
+                    ZLOG("  MJPEG first sample: vsz=%zu", vsz);
+                    if(vsz>0) { jpeg_image_t img={0}; int jrc=jpeg_decode(vd,vsz,&img); ZLOG("  jpeg_decode rc=%d img=%dx%d", jrc, img.width, img.height);
+                        if(jrc==0&&img.width==g_app.video_width&&img.height==g_app.video_height) { memcpy(g_app.video_frame_rgb,img.rgb,rgb_sz); g_app.video_supported=1; ZLOG("  MJPEG first frame OK"); } jpeg_image_free(&img); } }  /* view, no free */
             } else if(!memcmp(g_app.video_track->codec_fourcc,"avc1",4)||!memcmp(g_app.video_track->codec_fourcc,"avc3",4)) {
-                g_app.video_frame_rgb=malloc(rgb_sz);
+                ZLOG("  codec: H.264 (avc1/avc3)");
+                g_app.video_frame_rgb=calloc(1,rgb_sz);   /* see MJPEG note: never the old session's pages */
                 if(g_app.video_frame_rgb) {
                     if(g_app.video_track->codec_config&&g_app.video_track->codec_config_size>0) {
+                        ZLOG("  creating H.264 decoder, config_size=%d", g_app.video_track->codec_config_size);
                         g_app.h264_dec=h264dec_create(g_app.video_track->codec_config,g_app.video_track->codec_config_size,g_app.video_width,g_app.video_height);
+                        ZLOG("  h264_dec=%p", (void*)g_app.h264_dec);
                         if(g_app.h264_dec) {
                             size_t vsz=0; const uint8_t *vd=mp4_sample_view(mp4,g_app.video_track,0,&vsz);
+                            ZLOG("  H.264 first sample: vsz=%zu", vsz);
                             if(vsz>0) {
                                 /* probe on a THROWAWAY decoder
  * instance. The pre- probe fed
@@ -17478,6 +22223,7 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                                            vsz,
                                                            g_app.video_frame_rgb)
                                     : -1;
+                                ZLOG("  h264dec_decode_frame rc=%d (scratch probe; main decoder pristine)", hrc);
                                 if(hrc==0||hrc==2) {
                                     g_app.video_supported=1;
                                     if(hrc==2 && hprobe)
@@ -17489,11 +22235,18 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                 /* view, no free */
                             }
                         }
-                    } else ;
+                    } else ZLOG("  !!! no avcC config");
                 }
             } else if(!memcmp(g_app.video_track->codec_fourcc,"av01",4)) {
-                g_app.video_frame_rgb=malloc(rgb_sz);
+                ZLOG("  codec: AV1 (av01)");
+                /* calloc, not malloc: AV1's first-frame decode is the
+                 * slowest of the codecs (the window between publish
+                 * and first write is widest here), and the recycled
+                 * heap block IS the previous video's last frame at
+                 * exactly this size. */
+                g_app.video_frame_rgb=calloc(1,rgb_sz);
                 if(g_app.video_frame_rgb) {
+                    ZLOG("  creating AV1 decoder %dx%d", g_app.video_width, g_app.video_height);
                     g_app.av1_dec=av1dec_create(g_app.video_width,g_app.video_height);
                     if(g_app.av1_dec && g_app.video_track->codec_config &&
                        g_app.video_track->codec_config_size>0) {
@@ -17506,18 +22259,24 @@ static void ApplyVideoOpenResult(load_result_t *r)
                         int nseq = av1dec_set_config(g_app.av1_dec,
                                                      g_app.video_track->codec_config,
                                                      g_app.video_track->codec_config_size);
+                        ZLOG("  av1C seed: %d seq headers", nseq);
                         /* the seek-planner scanners live for
                          * the whole file session (shadow + planner
                          * contexts, av1C-seeded like the codec) */
                         seekscan_init(g_app.video_track->codec_config,
                                       g_app.video_track->codec_config_size);
                     }
+                    ZLOG("  av1_dec=%p", (void*)g_app.av1_dec);
                     if(g_app.av1_dec) {
                         size_t vsz=0; const uint8_t *vd=mp4_sample_view(mp4,g_app.video_track,0,&vsz);
+                        ZLOG("  AV1 first sample: vsz=%zu", vsz);
                         if(vsz>0) {
                             int arc=av1dec_decode_frame(g_app.av1_dec,vd,vsz,g_app.video_frame_rgb);
+                            ZLOG("  av1dec_decode_frame rc=%d", arc);
                             if(arc==0) g_app.video_supported=1;
                             else if (av1dec_seq_unsupported(g_app.av1_dec)) {
+                                ZLOG("  AV1 geometry refused "
+                                     "(4:4:4 / 4:2:2 / 10+bit)");
                                 SetStatus("AV1 profile not "
                                           "supported (needs 4:2:0 "
                                           "8-bit)");
@@ -17567,6 +22326,8 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                             g_app.av1_dec,
                                             g_app.video_track->codec_config,
                                             g_app.video_track->codec_config_size);
+                                    ZLOG("  AV1 probe retry round %d",
+                                         rnd);
                                     for (uint32_t rs = 0;
                                          rs < (uint32_t)rnd + 1
                                          && rs < g_app.video_track->sample_count; rs++) {
@@ -17583,6 +22344,9 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                             seekscan_shadow(rv, rsz, 0);
                                         if (rc2 == 0) {
                                             g_app.video_supported = 1;
+                                            ZLOG("  probe retry: frame "
+                                                 "at sample %u -> "
+                                                 "video ON", rs);
                                             break;
                                         }
                                         if (av1dec_seq_unsupported(
@@ -17595,10 +22359,12 @@ static void ApplyVideoOpenResult(load_result_t *r)
                     }
                 }
             } else {
+                ZLOG("  !!! UNSUPPORTED video codec: '%s'", g_app.video_track->codec_fourcc);
                 SetStatus("Video codec %s not supported",g_app.video_track->codec_fourcc);
             }
         }
     }
+    ZLOG("  video_supported=%d", g_app.video_supported);
     QueryPerformanceCounter(&atB);   /* first-frame probe done */
     /* Audio: support raw PCM, AAC and Opus.
  * the arm is EXTRACTED (arm_audio_track_mp4, the
@@ -17606,6 +22372,7 @@ static void ApplyVideoOpenResult(load_result_t *r)
      * init the open path runs. */
     arm_audio_track_mp4();
     if(!g_app.audio_supported&&g_app.video_track) g_app.total_samples=g_app.video_track->sample_count;
+    ZLOG("  FINAL: video_supported=%d audio_supported=%d total_samples=%d", g_app.video_supported, g_app.audio_supported, g_app.total_samples);
     sub_load_all();   /* embedded tx3g subtitle tracks */
     atrack_registry_build();   /* the audio row model */
     QueryPerformanceCounter(&atC);   /* audio arm + subs done */
@@ -17675,6 +22442,8 @@ static void ApplyVideoOpenResult(load_result_t *r)
         SMTc_SetMetadata(wtitle, NULL);
     }
     video_thumb_start();
+    ZLOG("  smtc: video session begun (thumb hunt %s)",
+         g_thumb_thread ? "launched" : "not applicable");
     /* 2b: THE VIDEO PATH LIFTS THE HOLD ITSELF.
      * The MKV/MP4 open runs INLINE on the UI thread (no loader,
  * no ApplyLoadResult) -- the 2 lift lived only in the
@@ -17694,12 +22463,23 @@ static void ApplyVideoOpenResult(load_result_t *r)
     {
         LARGE_INTEGER atD;
         QueryPerformanceCounter(&atD);
+        stat_emit("APPLY fonts+badge=%.1fms probe=%.1fms subs=%.1fms "
+                  "tail=%.1fms",
+                  (double)(atA.QuadPart - at0.QuadPart) * 1000.0
+                      / (double)afq.QuadPart,
+                  (double)(atB.QuadPart - atA.QuadPart) * 1000.0
+                      / (double)afq.QuadPart,
+                  (double)(atC.QuadPart - atB.QuadPart) * 1000.0
+                      / (double)afq.QuadPart,
+                  (double)(atD.QuadPart - atC.QuadPart) * 1000.0
+                      / (double)afq.QuadPart);
     }
     s_ready_stamp(9);   /* video path's own apply moment */
     return;
 }
 
 static void OpenMediaFile(const char *path) {
+    ZLOG("========== OpenMediaFile('%s') ==========", path);
     /* 3: with the posted WinMain lane the WM_APP+101 may
      * not have dispatched yet when an Explorer-open reaches here
  * straight from WinMain. 's invariant (SMTC alive before
@@ -17726,18 +22506,22 @@ static void OpenMediaFile(const char *path) {
          * gate follows). Never touches the running track: this
          * returns before StopPlayback. */
         if (!bp_file_exists(path)) {
+            ZLOG("  !!! gate: no such file '%s'", path);
             bp_refuse_nofile(g_app.hwnd_main, path);
             bp_open_refused_lift();   /* refused = not pending */
             return;
         }
         const char *gext = bp_ext_of(path);
         if (!bp_ext_ok(gext ? gext : "")) {
+            ZLOG("  !!! gate: unsupported extension '%s'",
+                 gext ? gext : "(none)");
             bp_refuse_ext(g_app.hwnd_main, gext);
             bp_open_refused_lift();   /* refused = not pending */
             return;
         }
         const char *gbad = bp_codec_gate(path, gext);
         if (gbad) {
+            ZLOG("  !!! gate: no decoder for codec '%s'", gbad);
             bp_refuse_codec(g_app.hwnd_main, gbad);
             bp_open_refused_lift();   /* refused = not pending */
             return;
@@ -17807,10 +22591,11 @@ static void OpenMediaFile(const char *path) {
     g_app.enc_codec[0] = 0;       /* the encoder chip resets */
     g_app.enc_tool[0] = 0;
     g_app.enc_badge_alpha = 0;
-    const char *ext=strrchr(path,'.'); if(!ext) { SetStatus("Unknown file type"); bp_open_refused_lift(); return; } ext++;
+    const char *ext=strrchr(path,'.'); if(!ext) { ZLOG("!!! no file extension"); SetStatus("Unknown file type"); bp_open_refused_lift(); return; } ext++;
+    ZLOG("  extension: %s", ext);
     /* sniff only -- the branch dispatch below keys on `ext`
      * alone; mp3/wav/mp4 each re-read or map what they need. */
-    size_t size; uint8_t *data=read_file_head(path,&size,1<<20); if(!data) { SetStatus("Could not read file"); bp_open_refused_lift(); return; }
+    size_t size; uint8_t *data=read_file_head(path,&size,1<<20); if(!data) { ZLOG("!!! read_file failed"); SetStatus("Could not read file"); bp_open_refused_lift(); return; }
 
     if(!_stricmp(ext,"mp3")) {
         /* Use background loader to prevent UI freeze */
@@ -17918,7 +22703,7 @@ static void OpenMediaFile(const char *path) {
         if(g_load_thread) SetThreadPriority(g_load_thread, g_open_pending ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);   /* boot-open -> NORMAL (see OpenMediaFile) */
         else { SetStatus("Could not start load"); bp_open_refused_lift(); }
         return;
-    } else { SetStatus("Unsupported: .%s",ext); free(data);
+    } else { ZLOG("!!! unsupported extension: %s", ext); SetStatus("Unsupported: .%s",ext); free(data);
         bp_open_refused_lift(); }        /* was the 2b
                                           * failure lane -- same lift
                                           * + the backend nudge */
@@ -17941,7 +22726,7 @@ static void OpenMediaFile(const char *path) {
 
 
 /* =============================================================================
- *  COMPLETE UI REWRITE - Modern integrated media player
+ *  COMPLETE UI REWRITE — Modern integrated media player
  *
  *  Layout (top to bottom, centered, landscape):
  *    - Top bar: app icon + "BranPlayer" + volume indicator
@@ -17958,10 +22743,32 @@ static void OpenMediaFile(const char *path) {
 /* ---- Persistent back buffer ---- */
 static HDC g_back_dc = NULL;
 static HBITMAP g_back_bm = NULL;
-static int g_back_w = 0, g_back_h = 0;
+static int g_back_w = 0, g_back_h = 0;    /* the ACTIVE size */
+static int g_back_aw = 0, g_back_ah = 0;  /* the ALLOCATION */
 
 static HDC GetBackBuffer(HDC screen, int w, int h) {
     if(g_back_dc && g_back_w == w && g_back_h == h) return g_back_dc;
+    if (g_back_dc && g_sizemove_active
+        && w <= g_back_aw && h <= g_back_ah) {
+        /* round 8 (the live drag, cost gate 1): inside the modal
+         * drag the back buffer is GROW-ONLY.  Round 5 paid a
+         * full-window DDB deselect+free+create+base-fill at EVERY
+         * drag step (a ~33MB surface churn at 4K per step, part of
+         * the "laggier as the window gets larger" tail), and the
+         * round-7 answer froze the canvas instead.  The live drag
+         * needs none of it: every drag paint is FULL-clip (the S91
+         * branch's full-window invalidate precedes it), so the
+         * body repaints the whole [0,w)x[0,h) region every step --
+         * freshly exposed bands included -- and the buffer's old
+         * pixels are DEFINED content (the previous step's frame),
+         * never garbage.  Realloc only happens when a step GROWS
+         * past the allocation; a shrink step just re-scopes the
+         * active size.  Outside the drag the exact-size discipline
+         * (and the F68b zeroed fill on every realloc) stands
+         * unchanged. */
+        g_back_w = w; g_back_h = h;
+        return g_back_dc;
+    }
     if(g_back_dc) {
         /* LEAK FIX: DeleteObject on a bitmap still
          * SELECTED into a DC fails silently; the old code then deleted
@@ -18002,6 +22809,7 @@ static HDC GetBackBuffer(HDC screen, int w, int h) {
         if (zb) { FillRect(g_back_dc, &zr, zb); DeleteObject(zb); }
     }
     g_back_w = w; g_back_h = h;
+    g_back_aw = w; g_back_ah = h;
     return g_back_dc;
 }
 
@@ -18050,6 +22858,28 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
     if (!g_vcache_dc || g_vcache_w != dw || g_vcache_h != dh ||
         g_vcache_serial != serial || g_vcache_blur != blurred ||
         g_vcache_dx != dx || g_vcache_dy != dy) {
+        /* v1.0.5 resize-lag fix: a GEOMETRY-ONLY change during the
+         * modal size/move drag must not re-create the surface and
+         * re-run the full HALFTONE filter (a 4K dest is a ~33MB
+         * DIBSection alloc + a whole-video CPU filter PER DRAG STEP
+         * at ~60Hz -- the "window resizing lags when the window is
+         * high resolution" report; low-res windows never felt it
+         * because every step was cheap).  While the modal loop owns
+         * the thread, blit the EXISTING cache stretched to the new
+         * rect (fast, slightly soft, motionless content behind a
+         * drag) and let the first post-drag paint do the one
+         * full-quality re-stretch at the final size.  A serial
+         * change (a NEW frame landed mid-drag) still takes the full
+         * path: that is the normal once-per-frame cost, not the
+         * per-step churn. */
+        if (g_sizemove_active && g_vcache_dc && g_vcache_serial == serial
+            && g_vcache_blur == blurred) {
+            int om = SetStretchBltMode(buf, COLORONCOLOR);
+            StretchBlt(buf, dx, dy, dw, dh, g_vcache_dc, 0, 0,
+                       g_vcache_w, g_vcache_h, SRCCOPY);
+            SetStretchBltMode(buf, om);
+            return;
+        }
         if (g_vcache_dc && (g_vcache_w != dw || g_vcache_h != dh)) {
             /* geometry change: the surface must be re-created */
             if (g_vcache_dc) { DeleteDC(g_vcache_dc); g_vcache_dc = NULL; }
@@ -18075,7 +22905,9 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
             if (!g_vcache_dc || !g_vcache_bm) {
                 if (g_vcache_dc) { DeleteDC(g_vcache_dc); g_vcache_dc = NULL; }
                 if (g_vcache_bm) { DeleteObject(g_vcache_bm); g_vcache_bm = NULL; }
-                /* degraded: the legacy full stretch into the backbuffer */
+                /* degraded: the legacy full stretch into the
+                 * backbuffer (round 8: COLORONCOLOR mid-drag, the
+                 * same rule as the main cache stretch below) */
                 BITMAPINFO lb;
                 memset(&lb, 0, sizeof lb);
                 lb.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -18084,17 +22916,35 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
                 lb.bmiHeader.biPlanes = 1;
                 lb.bmiHeader.biBitCount = 32;
                 lb.bmiHeader.biCompression = BI_RGB;
-                int om = SetStretchBltMode(buf, HALFTONE);
+                int om = SetStretchBltMode(buf,
+                            g_sizemove_active ? COLORONCOLOR : HALFTONE);
                 StretchDIBits(buf, dx, dy, dw, dh, 0, 0, src_w, src_h,
                               src, &lb, DIB_RGB_COLORS, SRCCOPY);
                 SetStretchBltMode(buf, om);
+                ZLOG("video present-cache alloc failed"
+                     "(%dx%d) -- legacy full stretch", dw, dh);
                 return;
             }
             SelectObject(g_vcache_dc, g_vcache_bm);
             g_vcache_w = dw; g_vcache_h = dh;
             g_vcache_serial = -1;   /* fresh surface: force the stretch */
         }
-        /* the once-per-frame FULL HALFTONE stretch, into the cache */
+        /* the once-per-new-frame FULL stretch into the cache -- the
+         * pixel-exact HALFTONE filter outside a drag (the cached
+         * pixels ARE its output, pixel-identical by construction).
+         * round 8 (the live drag, cost gate 3): during the modal
+         * drag a fresh frame re-stretches with COLORONCOLOR instead
+         * -- the whole-frame HALFTONE CPU filter is the single
+         * heaviest GDI cost at a high-resolution dest (the round-5
+         * drag paid it at EVERY step a frame landed mid-drag; the
+         * "laggier as the window gets larger" tail), while
+         * COLORONCOLOR is the memcpy-class stretch.  The content is
+         * still the FRESH frame (live, unlike the round-7 freeze);
+         * only the mid-drag filter class softens, and the
+         * drag-exit paint re-runs the full HALFTONE at the final
+         * size (sizemove clear, the cache key mismatches, the
+         * exact filter lands).  The geometry-only branch above
+         * already rides the same COLORONCOLOR class. */
         BITMAPINFO bi;
         memset(&bi, 0, sizeof bi);
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -18103,7 +22953,8 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB;
-        int old_mode = SetStretchBltMode(g_vcache_dc, HALFTONE);
+        int old_mode = SetStretchBltMode(g_vcache_dc,
+                            g_sizemove_active ? COLORONCOLOR : HALFTONE);
         StretchDIBits(g_vcache_dc, 0, 0, dw, dh, 0, 0, src_w, src_h,
                       src, &bi, DIB_RGB_COLORS, SRCCOPY);
         SetStretchBltMode(g_vcache_dc, old_mode);
@@ -18612,6 +23463,10 @@ static int noto_init_once(void) {
     }
     IDWriteFactory3_Release(f3);
     g_noto_state = 1;
+#ifdef Z_DEBUG
+    ZLOG("noto sidecar %ls -> LOADED (private collection live)",
+         g_noto_path);
+#endif
     return 1;
 }
 
@@ -18649,6 +23504,15 @@ static void seg_faces_once(void) {
         }
     }
     IDWriteFontCollection_Release(sys);
+#ifdef Z_DEBUG
+    {
+        int live = 0;
+        for (int i = 0; i < 3; i++)
+            if (g_seg_face[i]) live++;
+        ZLOG("probe faces: %d/3 Segoe families live"
+             "(0 = strict probes, no redirects/rescues)", live);
+    }
+#endif
 }
 
 /* 1 = the face maps cp to a real glyph, 0 = not. */
@@ -19031,6 +23895,8 @@ static int d2d_init(HWND hwnd, int w, int h) {
     /* renderer banner -- on-box logs must say which backend is
  * live (the subtitle bug was invisible because every wine run
      * silently used GDI while real Windows silently used D2D). */
+    ZLOG("d2d: D2D/DWrite renderer ACTIVE (rt %ux%u)",
+         (unsigned)g_d2d_rt_w, (unsigned)g_d2d_rt_h);
     return 1;
 }
 
@@ -19056,21 +23922,29 @@ static int d2d_init(HWND hwnd, int w, int h) {
 static int d2d_resize_eager(int w, int h) {
     if (g_d2d_on == 0 || g_d2d_on < 0) return 0;   /* off/untried */
     if (!g_d2d_rt) return 0;                        /* next paint inits */
-    /* F66b: RATE-GUARDED. The Resize is a surface realloc:
-     * on software renderers (llvmpipe) it synchronously re-maps the
-     * whole client-sized surface, and at 60Hz WM_SIZE cadence the
-     * rig measured the message pump stalling ~1s -- the eager resize
-     * froze the video for the whole drag, the exact defect class it
-     * was written to kill.  Guard: at most ONE eager resize per
-     * second (the drag-start one that closes the stale-RT window);
-     * every per-step resize keeps riding the PAINT cadence inside
-     * d2d_begin, where the realloc amortizes into the frame's
-     * present.  On a real GPU the first eager resize kills the
-     * stale-size present; the storm never needed per-step eagerness
-     * (a drag's paints run at paint cadence regardless). */
+    /* (round 8: the round-6 sizemove skip is RETIRED -- the drag
+     * rides the D2D lane again, so the RT must track the step sizes.
+     * The 150ms F66b burst guard below already collapses the ~60Hz
+     * drag cadence; the per-step resize that actually matters lands
+     * in d2d_begin, which resizes whenever the tracked size
+     * mismatches the paint's size, guard or no guard -- so every
+     * drag paint presents on an RT that matches its geometry.
+     * Round 6 called the per-step Resize "pure churn" only because
+     * its drag painted the frozen GDI canvas: no D2D frame
+     * presented at all mid-drag.  The live repaint presents every
+     * step; the resize is the cost of presenting, not churn.) */
+    /* F66b: burst guard.  Non-modal resizes (fullscreen toggle,
+     * maximize, snap layouts) are ONE-SHOT user actions and always
+     * pass; the guard only collapses bursts (animations, clamp
+     * storms) that could re-alloc the surface many times inside
+     * 150ms.  The old 1s guard existed for the 60Hz drag cadence,
+     * which now never reaches this path -- a fullscreen or maximize
+     * transition resizes the target BEFORE the first new-size paint
+     * instead of waiting out the old guard (the "a few milliseconds
+     * before the window is actually fullscreen" report). */
     static DWORD s_f66_last = 0;
     DWORD now = GetTickCount();
-    if (s_f66_last && now - s_f66_last < 1000) return 0;
+    if (s_f66_last && now - s_f66_last < 150) return 0;
     UINT32 nw = (UINT32)(w > 0 ? w : 1);
     UINT32 nh = (UINT32)(h > 0 ? h : 1);
     if (g_d2d_rt_w == nw && g_d2d_rt_h == nh) return 1;  /* current */
@@ -19096,6 +23970,19 @@ static int d2d_resize_eager(int w, int h) {
 static int d2d_begin(HWND hwnd, int w, int h) {
     if (g_d2d_on == 0) return 0;          /* fell back / forced GDI */
     if (g_boot_d2d_hold) return 0;        /* 4: boot paints GDI */
+    /* (round 8: the round-6 sizemove decline is RETIRED.  It sent
+     * every drag to the GDI lane -- "the player goes GDI", the
+     * visible lane switch the field flagged next to the freeze --
+     * and it only ever paid because the round-5 drag body it was
+     * dodging re-rendered the bg canvas and re-ran the whole-frame
+     * HALFTONE at every step.  With the round-8 drag gates those
+     * costs are gone from the per-step path, and the D2D drag step
+     * is the cheap one by construction: the RT Resize (the F66b
+     * guard + this function's mismatch resize), one scaled
+     * DrawBitmap of the bg canvas (bg_paint's drag stretch), the
+     * chrome fills, the video DrawBitmap (bilinear, GPU -- no CPU
+     * stretch on this lane at all), and the present.  A drag no
+     * longer switches lanes: D2D stays D2D, GDI stays GDI.) */
     /* prewarm gate. Once the prewarm thread answered,
      * the answer is final (latch semantics) and the gate is free.
      * While it is still pending we prefer GDI: the first UI-thread
@@ -19237,7 +24124,10 @@ static int d2d_paint_token(HDC hdc) {
     if (s_spy_on) {
         InterlockedIncrement(&s_spy_calls);
         if (grant) InterlockedIncrement(&s_spy_grants);
-            }
+        if ((s_spy_calls & 1023) == 1)
+            stat_emit("D2DSPY calls=%ld grants=%ld",
+                      s_spy_calls, s_spy_grants);
+    }
     return grant;
 }
 
@@ -19533,6 +24423,41 @@ static volatile LONG g_s96_snap_smp = -1;
 
 static int d2d_video_snapshot(void) {
     if (!g_d2d_rt || !g_app.video_frame_rgb) return 0;
+#ifdef Z_DEBUG
+    static int *s282_tag = 0;   /* branch tag, written at the
+                                  * branch sites below (1=bgra upload,
+                                  * 2=legacy, 3=nobgra, 4=cache hit) */
+    /* the black-screen/frozen-paint field hunt. 1Hz
+     * witness of the UI-side grab: which branch, which serials. The
+     * rig repro froze the screen ~2.5s after a swap while the video
+ * thread's own counters (vq_present paints,) stayed green --
+     * the break is somewhere between the BGRA publication and this
+     * upload. This line names the exact rung every second. */
+    {
+        static DWORD s282_t = 0;
+        static int s282_calls = 0, s282_branch = 0;
+        static LONG s282_minser = -1, s282_maxser = -1;
+        DWORD s282_now = GetTickCount();
+        s282_calls++;
+        if (g_app.video_frame_serial < s282_minser || s282_minser < 0)
+            s282_minser = g_app.video_frame_serial;
+        if (g_app.video_frame_serial > s282_maxser)
+            s282_maxser = g_app.video_frame_serial;
+        if (s282_now - s282_t >= 1000) {
+            ZLOG("S282snap: calls=%d branch=%d ser=[%ld..%ld] "
+                 "snapser=%ld bgra_ser=%ld bgra=%p bmp=%dx%d",
+                 s282_calls, s282_branch,
+                 (long)s282_minser, (long)s282_maxser,
+                 (long)g_d2d_vsnap_serial,
+                 (long)g_app.video_bgra_serial,
+                 (const void *)g_app.video_bgra,
+                 (int)g_d2d_vbmp_sz.width, (int)g_d2d_vbmp_sz.height);
+            s282_t = s282_now; s282_calls = 0; s282_branch = 0;
+            s282_minser = -1; s282_maxser = -1;
+        }
+        s282_tag = &s282_branch;
+    }
+#endif
     int vw = g_app.video_width, vh = g_app.video_height;
     if (vw <= 0 || vh <= 0) return 0;
     /* BGRA publication -- upload DIRECTLY from the video
@@ -19549,6 +24474,9 @@ static int d2d_video_snapshot(void) {
         EnterCriticalSection(&g_app.video_lock);
         bser = g_app.video_frame_serial;
         if (g_app.video_bgra && g_app.video_bgra_serial == bser) {
+#ifdef Z_DEBUG
+            if (s282_tag) *s282_tag = 1;   /* BGRA branch */
+#endif
             bst = g_app.video_bgra;
             bw = g_app.video_bgra_w;
             bh = g_app.video_bgra_h;
@@ -19634,11 +24562,40 @@ static int d2d_video_snapshot(void) {
     }
     LONG serial = g_app.video_frame_serial;
     const uint8_t *src = g_app.video_frame_rgb;
+#ifdef Z_DEBUG
+    if (s282_tag) *s282_tag = g_app.video_bgra ? 2 : 3;  /* legacy/nobgra */
+    /* hash the SOURCE BYTES (1 row in 8, strided) -- the frozen
+     * screen with advancing serials needs the source-vs-present split:
+     * a constant hash here = the decode side feeds stale content; a
+     * changing hash = the D2D present lane drops it. */
+    {
+        static DWORD s282c_t = 0;
+        static unsigned s282c_last = 0;
+        unsigned hsh = 2166136261u;
+        if (src && vw > 0 && vh > 0) {
+            for (int y = 0; y < vh; y += 8) {
+                const uint8_t *row = src + (size_t)y * vw * 3;
+                for (int x = 0; x < vw * 3; x += 64)
+                    hsh = (hsh ^ row[x]) * 16777619u;
+            }
+        }
+        if (GetTickCount() - s282c_t >= 1000) {
+            ZLOG("S282src: hash=%08x %s ser=%ld", hsh,
+                 hsh == s282c_last ? "(SAME)" : "(new)",
+                 (long)serial);
+            s282c_t = GetTickCount();
+        }
+        s282c_last = hsh;
+    }
+#endif
     /* unchanged frame: the bitmap already holds these exact pixels */
     if (g_d2d_video_bmp && serial == g_d2d_vsnap_serial &&
         src == g_d2d_vsnap_src &&
         g_d2d_vbmp_sz.width == (UINT32)vw &&
         g_d2d_vbmp_sz.height == (UINT32)vh) {
+#ifdef Z_DEBUG
+        if (s282_tag) *s282_tag = 4;   /* serial cache hit */
+#endif
         return 1;
     }
     D2D1_SIZE_U want = { (UINT32)vw, (UINT32)vh };
@@ -20131,7 +25088,7 @@ static int   g_wmenu_hold = 0;            /* rig: wmhold -- run
  * window block's; the single bar now opens the whole option list,
  * Close still owns its bottom bar), and NEXT's mnemonic moves
  * X -> E ("instead of x being underlined for Next (it collides
- * with maximize) make it E"): N&ext - the E in "Next", the
+ * with maximize) make it E"): N&ext -- the E in "Next", the
  * second letter (the first cut wrote Ne&xt, which underlined the
  * X all over again; the rig's 'e' probe caught it).  No collision
  * anywhere now. */
@@ -20182,6 +25139,7 @@ static void bp_bran_open_dialog(HWND main) {
     if (GetOpenFileNameW(&ofn)) {
         char fn[1024];
         w16_to_u8(wfn, fn, sizeof fn);
+        ZLOG("open dialog -> \"%s\"", fn);
         OpenMediaFile(fn);
     }
 }
@@ -20469,17 +25427,17 @@ static void bp_wmenu_command(HWND main, int row) {
      * re-indexed 6..11. */
     if (row >= 6 && row <= 11) {
         switch (row) {
-        case 6:  ;
+        case 6:  ZLOG("menu Fullscreen -> ToggleFullscreen");
                  ToggleFullscreen(); break;
-        case 7:  ;
+        case 7:  ZLOG("menu Previous -> SkipTo(-1)");
                  SkipTo(-1); break;
-        case 8:  ;
+        case 8:  ZLOG("menu Play -> TogglePlayPause");
                  TogglePlayPause(); break;
-        case 9:  ;
+        case 9:  ZLOG("menu Pause -> TogglePlayPause");
                  TogglePlayPause(); break;
-        case 10: ;
+        case 10: ZLOG("menu Next -> SkipTo(1)");
                  SkipTo(1); break;
-        case 11: ;
+        case 11: ZLOG("menu Open file -> the dialog");
                  bp_bran_open_dialog(main); break;
         }
         return;
@@ -20490,7 +25448,7 @@ static void bp_wmenu_command(HWND main, int row) {
      * the only reliable point is WM_ENTERSIZEMOVE (the loop's own
  * first message to the owner). The pre-park was
      * overwritten by that loop park and its "cursor already at the
-     * top" guard never fired from a menu pick - the field: "The
+     * top" guard never fired from a menu pick -- the field: "The
      * move cursor is still at the very top, I don't see it moved
      * down a few pixels". */
     if (ids[row] == SC_MOVE) {
@@ -20504,6 +25462,9 @@ static void bp_wmenu_command(HWND main, int row) {
         g_wmenu_move_park = 1;
         g_wmenu_move_park_arm = GetTickCount();
         PostMessageA(main, WM_APP + 110, 0, 0);
+        ZLOG("SC_MOVE cursor re-park ARMED (ENTER half +"
+             "the posted in-loop half; parks 6px below the top "
+             "edge)");
     }
     SendMessageA(main, WM_SYSCOMMAND, ids[row], 0);
 }
@@ -20613,6 +25574,7 @@ static DWORD WINAPI bp_wmhold_typer(LPVOID arg)
         _snprintf(msg, sizeof msg,
                   "rig: typing '%c' (WM_KEYDOWN to the"
                   "menu's queue)", c);
+        stat_emit("%s", msg);
         /*         * keyboard stack (keybd_event synthesizes the scan code --
          * a raw PostMessage KEYDOWN carries none and wine's
          * TranslateMessage produced garbage chars); the menu's
@@ -20699,6 +25661,7 @@ static void bp_wmenu_show(HWND main, int sx, int sy) {
                   bp_wmenu_row_on(10, g_wmenu_zoomed),
                   bp_wmenu_row_on(11, g_wmenu_zoomed),
                   sx, sy);
+        stat_emit("%s", ln);
     }
     /* RIG BYPASS: under BRAN_AUTOTEST the modal TrackPopupMenu would
      * block the scripted WM_TIMER pump (wine has no hand), so the rig
@@ -20779,6 +25742,7 @@ static void bp_wmenu_show(HWND main, int sx, int sy) {
         _snprintf(ln, sizeof ln,
                   "wmenu: COMMAND row=%d (%s) zoomed=%d",
                   row, nm[row], g_wmenu_zoomed);
+        stat_emit("%s", ln);
     }
     bp_wmenu_command(main, row);
 }
@@ -21214,7 +26178,7 @@ static int HitTest(int x, int y, layout_t *L);
  * = the UI fade (per-pixel x constant alpha multiply -- the ramp is
  * built once per width, the fade costs nothing). D2D side:
  * d2d_gradient_alpha above.                                          */
-#define SCRIM_B 172   /* bottom scrim height (px) - 150 -> 172,
+#define SCRIM_B 172   /* bottom scrim height (px) — 150 -> 172,
                         * headroom for the info row above the seek bar */
 #define SCRIM_T 88    /* fullscreen top strip height (px) */
 #define UIFADE(c, A) ((int)(c) * (A) / 255)
@@ -21869,7 +26833,13 @@ static void sub_load_all(void) {
         if (st->assr) {
             int prx, pry, wst, sbs;
             assr_info(st->assr, &prx, &pry, &wst, &sbs);
+            ZLOG("ASS: track %d engine ready (styles=%d events=%d/%u "
+                 "res=%dx%d wrap=%d sbs=%d)",
+                 ti, assr_style_count(st->assr), n_ev_ok,
+                 (unsigned)t->sample_count, prx, pry, wst, sbs);
         } else if (is_ass) {
+            ZLOG("ASS: track %d header unusable -- legacy text path",
+                 ti);
         }
         /* the row is [text][pill]. The PILL is built
          * here (the sub_kind uppercase: ASS / SRT / VTT / TX3G); the
@@ -21888,6 +26858,12 @@ static void sub_load_all(void) {
                     sizeof st->__lang_tmp - 1);
             st->__lang_tmp[sizeof st->__lang_tmp - 1] = 0;
         }
+        ZLOG("subs: track %d loaded (%d cues, first=%dms last=%dms) "
+             "pill='%s' kind='%s' lang='%s'",
+             ti, st->n,
+             st->n ? st->cue[0].start_ms : -1,
+             st->n ? st->cue[st->n-1].end_ms : -1,
+             st->pill, t->sub_kind, t->language);
         /* the emoji decode-boundary check -- for every
          * cue that carries astral text (4-byte UTF-8: real emoji) or
          * VS16/ZWJ joiners, verify the u8 -> UTF-16 -> u8 round trip
@@ -21908,8 +26884,17 @@ static void sub_load_all(void) {
             int wn = u8_to_w16(tx, w, 512);
             w16_to_u8(w, rt, sizeof rt);
             int ok = (strcmp(tx, rt) == 0);
+            ZLOG("cue[%d] astral=%d zwj=%d wchars=%d"
+                 "roundtrip=%s", ci, n4, nz, wn,
+                 ok ? "INTACT" : "BROKEN");
         }
-                g_sub_n++;
+        for (int ci = 0; ci < st->n && ci < 4; ci++)
+            ZLOG("subs:   cue[%d] %d..%dms pts=%d dur=%d '%s'", ci,
+                 st->cue[ci].start_ms, st->cue[ci].end_ms,
+                 t->sample_pts ? (int)t->sample_pts[ci] : -1,
+                 t->sample_dts_delta ? (int)t->sample_dts_delta[ci] : -1,
+                 st->cue[ci].text ? st->cue[ci].text : "");
+        g_sub_n++;
     }
     /* the row-text second pass -- the whole list is
      * known now, so duplicate-language disambiguation is SYMMETRIC
@@ -21935,6 +26920,8 @@ static void sub_load_all(void) {
                 grp++;
         sub_track_label(g_sub[j].label, sizeof g_sub[j].label,
                         t->language, t->track_name, grp, j + 1);
+        ZLOG("subs: row %d text='%s' pill='%s'",
+             j, g_sub[j].label, g_sub[j].pill);
     }
     trk_prewarm_rows();   /* the CC row list is final
                            * now -- warm the row/pill DIBs so the first
@@ -21993,6 +26980,7 @@ static void sub_free_all(void) {
 static void sub_cycle(void) {
     g_sub_sel = (g_sub_n == 0) ? -1
         : (g_sub_sel + 2) % (g_sub_n + 1) - 1;
+    ZLOG("subs: selection -> %d of %d", g_sub_sel, g_sub_n);
     if (sub_ass_active())
         ass_paint_invalidate();   /* never flash the old cue */
     /* repaint now: a frozen last frame (EOF/pause) must drop/paint the
@@ -22519,6 +27507,7 @@ static int sub_compose_d2d(const sub_layout_t *L, int mw, int mh) {
             (ID2D1RenderTarget *)g_d2d_rt, NULL, &psz, NULL,
             D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &brt))
         || !brt) {
+        ZLOG("caption d2d compose FAIL (%s, %dx%d)", why, mw, mh);
         return 0;
     }
     int ok = 0;
@@ -22646,6 +27635,8 @@ static int sub_compose_d2d(const sub_layout_t *L, int mw, int mh) {
                 if (verified && blank) { why = "verified-blank"; break; }
             }
         }
+        ZLOG("caption d2d compose %dx%d OK (readback %s)",
+             mw, mh, verified ? "verified non-blank" : "unverified");
         ok = 1;
     } while (0);
     if (fmt) IDWriteTextFormat_Release(fmt);
@@ -22653,6 +27644,7 @@ static int sub_compose_d2d(const sub_layout_t *L, int mw, int mh) {
     if (!ok) {
         if (bmp) ID2D1Bitmap_Release(bmp);
         ID2D1BitmapRenderTarget_Release(brt);
+        ZLOG("caption d2d compose FAIL (%s, %dx%d)", why, mw, mh);
         return 0;
     }
     /* GetBitmap addref'd: the bitmap outlives its render target */
@@ -23042,6 +28034,43 @@ static int sub_stamp_raster(const wchar_t *w, int nw, int em, int o,
     return colored ? 1 : 2;
 }
 
+#ifdef Z_DEBUG
+/* RIG ONLY (compiled out of ship): BRAN_STAMP_FAKE=1 replaces the WIC
+ * raster with a SYNTHETIC colored block (red core + black ring, em
+ * sized) so the whole verified path -- erase the mono ink, place the
+ * stamp, blend it, blit it -- is pixel-observable even where the rig
+ * renders no color fonts (wine has no color-emoji font stack, so real
+ * stamps under wine usually fail the saturation test and drop to
+ * mono; the fake exercises the pipeline regardless).
+ * The fake block mimics the real stamp's structure: opaque colored
+ * core, o-px black outline ring, hard edges.
+ * BRAN_STAMP_FAKE=w (or =2) makes the block 2:1 WIDE
+ * -- a NON-SQUARE source is the hard probe for the uniform-fit
+ * contract: the drawn stamp must keep the source's aspect at every
+ * window size (a per-axis resample would shear it), so the rig can
+ * prove aspect preservation pixel-exactly. */
+static int sub_stamp_raster_fake(int em, int o, int shape,
+                                  sub_stamp_img_t *out) {
+    memset(out, 0, sizeof *out);
+    int iw = em, ih = em;
+    if (shape == 2) iw = em * 2;      /* the wide probe: 2:1 */
+    if (iw < 8) iw = 8;
+    if (ih < 8) ih = 8;
+    unsigned char *px = (unsigned char *)malloc((size_t)iw * ih * 4);
+    if (!px) return -1;
+    for (int y = 0; y < ih; y++)
+        for (int x = 0; x < iw; x++) {
+            unsigned char *p = px + ((size_t)y * iw + x) * 4;
+            int ring = x < o || y < o || x >= iw - o || y >= ih - o;
+            if (ring) { p[0] = p[1] = p[2] = 0; p[3] = 255; }   /* black */
+            else { p[0] = 60; p[1] = 60; p[2] = 200; p[3] = 255; } /* red */
+        }
+    out->px = px;
+    out->iw = iw;
+    out->ih = ih;
+    return 1;
+}
+#endif
 
 /* ---- staging + the emoji pass -------------------------------------- */
 static sub_stamp_img_t g_sub_stamps[SUB_STAMP_MAX];
@@ -23203,6 +28232,9 @@ static void sub_emoji_pass(const sub_layout_t *L, int mw, int mh) {
     sub_stamps_free();
     if (!g_dw_factory) return;
     static int s_mono = -1, s_scale = -1;
+#ifdef Z_DEBUG
+    static int s_fake = -1;
+#endif
     if (s_mono < 0) {
         const char *e = getenv("BRAN_SUB_MONO");
         s_mono = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
@@ -23222,6 +28254,24 @@ static void sub_emoji_pass(const sub_layout_t *L, int mw, int mh) {
         const char *e = getenv("BRAN_SUB_RESCUE");
         if (e && e[0] && strcmp(e, "0") == 0) s_rescue = 0;
     }
+#ifdef Z_DEBUG
+    static int s_rescue_force = -1;
+    if (s_rescue_force < 0) {
+        const char *e = getenv("BRAN_RESCUE_FORCE");
+        s_rescue_force = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+#endif
+#ifdef Z_DEBUG
+    if (s_fake < 0) {
+        const char *e = getenv("BRAN_STAMP_FAKE");
+        s_fake = 0;
+        if (e && e[0] && strcmp(e, "0") != 0) {
+            s_fake = 1;
+            if (e[0] == 'w' || e[0] == 'W' || strcmp(e, "2") == 0)
+                s_fake = 2;          /* the 2:1 wide probe */
+        }
+    }
+#endif
     if (s_mono) return;             /* the fh<20 gate is GONE --
                                       * small windows colorize too */
     int o = L->ow;
@@ -23292,7 +28342,12 @@ static void sub_emoji_pass(const sub_layout_t *L, int mw, int mh) {
             sub_stamp_img_t img;
             int rv;
             int from_noto = 0;      /* stamp came from the sidecar */
+#ifdef Z_DEBUG
+            rv = s_fake ? sub_stamp_raster_fake(em, o_r, s_fake, &img)
+                        : sub_stamp_raster(wr, nw, em, o_r, 0, &img);
+#else
             rv = sub_stamp_raster(wr, nw, em, o_r, 0, &img);
+#endif
             if (rv < 0) { nfail++; break; }   /* machinery dead: stop */
             if (rv == 0) { nmono++; p = re; continue; }
             /* the unit's base code point (probe key: the glyph that
@@ -23334,6 +28389,10 @@ static void sub_emoji_pass(const sub_layout_t *L, int mw, int mh) {
             if (rv == 2 && s_rescue && base_cp < 0x10000
                 && sys_face_has(base_cp) == 1)
                 rescue = 1;
+#ifdef Z_DEBUG
+            if (rv == 2 && s_rescue_force && base_cp < 0x10000)
+                rescue = 1;      /* rig: exercise the path without Segoe */
+#endif
             if (rv != 1 && !rescue) {
                 free(img.px);
                 nmono++;
@@ -23454,6 +28513,14 @@ static void sub_emoji_pass(const sub_layout_t *L, int mw, int mh) {
                     memset(row + (size_t)ex0 * 4, 0,
                            (size_t)(ex1 - ex0 + 1) * 4);
                 }
+            ZLOG("stamp[%d] cell=(%d..%d) ink=(%d..%d,%d..%d)"
+                 "box=(%d,%d %dx%d) fit=%dx%d@(%d,%d) src=%dx%d "
+                 "win=(%d,%d)%s%s",
+                 g_sub_nstamps,
+                 x0, x1, ibx0, ibx1, iby0, iby1,
+                 dx0, dy0, dw, dh, sw, sh, sx0, sy0, img.iw, img.ih,
+                 dx0 + L->bx - (o + 1), dy0 + L->by - (o + 1),
+                 from_noto ? " noto" : "", rescue ? " rescue" : "");
             free(img.px);
             g_sub_stamps[g_sub_nstamps].px  = sc;
             g_sub_stamps[g_sub_nstamps].iw  = sw;
@@ -23466,7 +28533,11 @@ static void sub_emoji_pass(const sub_layout_t *L, int mw, int mh) {
             p = re;
         }
     }
-    }
+    if (nruns > 0)
+        ZLOG("emoji pass fh=%d em=%d runs=%d stamped=%d"
+             "mono=%d fail=%d noto=%d rescue=%d",
+             L->fh, em, nruns, nstamped, nmono, nfail, nnoto, nrescue);
+}
 
 /* the PROVEN CPU compose, restored verbatim as
  * the fallback: white AA GDI text into a DIB mask, mask luminance =
@@ -24803,6 +29874,11 @@ static void ass_publish(int painted, int w, int h, int now_ms,
                         && g_ass_ov_bits[(size_t)(y * g_ass_ov_w + x)
                                           * 4 + 3] > 16)
                         fb++;
+            stat_emit("PUB now=%d painted=%d gen=%lld w=%d h=%d "
+                      "band=%ld frontband=%ld ser=%lld",
+                      now_ms, painted,
+                      (long long)gen_started, w, h, bb, fb,
+                      (long long)g_ass_serial);
         }
     }
     /* worker -> front: F59 the overlay DIB is WORKER-OWNED and
@@ -24876,7 +29952,15 @@ static void ass_publish(int painted, int w, int h, int now_ms,
         static int wk_on = -1;
         if (wk_on < 0)
             wk_on = (getenv("BRAN_WKTRACE") != NULL);
-            }
+        if (wk_on && gen_started >= 0
+            && (gen_now != gen_started
+                || (gen_started == front_gen
+                    && now_ms < front_now)))
+            stat_emit("WKGATE drop: gen_started=%lld gen_now=%lld "
+                      "front_gen=%lld now=%d front_now=%d",
+                      (long long)gen_started, (long long)gen_now,
+                      (long long)front_gen, now_ms, front_now);
+    }
     if (gen_started >= 0 && gen_now != gen_started) return;
     if (gen_started >= 0 && gen_started == front_gen
         && now_ms < front_now)
@@ -25508,7 +30592,16 @@ static DWORD WINAPI ass_worker(LPVOID arg)
                     static int wkg_on = -1;
                     if (wkg_on < 0)
                         wkg_on = (getenv("BRAN_WKTRACE") != NULL);
-                                    }
+                    if (wkg_on && s102_first)
+                        stat_emit("WKGUARD gen=%lld tgen=%lld tgt=%lld "
+                                  "now=%d fgen=%lld landed=%d "
+                                  "pub=%d srcpub=%d",
+                                  (long long)gen, (long long)tgen,
+                                  (long long)tgt, now,
+                                  (long long)fgen, landed,
+                                  (int)g_app.video_pub_smp,
+                                  (int)g_ass_seek_src_pub);
+                }
                 if (s102_first && !landed) {
                     /* THE STRADDLE PREWARM. The grind
                      * window (100-500ms of otherwise-idle worker
@@ -25535,7 +30628,11 @@ static DWORD WINAPI ass_worker(LPVOID arg)
                             if (st_on < 0)
                                 st_on = (getenv(
                                     "BRAN_SEEKTRACE") != NULL);
-                                                    }
+                            if (st_on)
+                                stat_emit("SEEKPREWARM tgt=%lldms "
+                                          "w=%d h=%d rw=%d",
+                                          (long long)tgt, w, h, rw2);
+                        }
                     }
                     continue;   /* pre-landing: the clock is still the
                                  * old timeline's -- do not publish it
@@ -25603,9 +30700,22 @@ static DWORD WINAPI ass_worker(LPVOID arg)
                 else
                     _snprintf(verdict, sizeof verdict,
                         "HEALTHY: no lag signature");
-                /* the stats log (always-on, session
+                /* stat_emit = bran_stats.log (always-on, session
                  * wall-clock prefix, line-atomic, buffered: no
                  * can simply attach when reporting residual lag. */
+                stat_emit("SUBLAG t=%dms act=%d painted=%d "
+                          "passes=%ld idle=%ld | fresh=%ld hit=%ld "
+                          "donor=%ld stale=%ld absent=%ld fail=%ld | "
+                          "stale_age mean=%dms max=%ldms | "
+                          "pass mean=%.2fms max=%.1fms prewarm=%ld | "
+                          "%s",
+                          now, lg.last_n_act, lg.last_painted,
+                          lg.passes, lg.idle_skips,
+                          lg.ev_fresh, lg.ev_hit, lg.ev_donor,
+                          lg.ev_stale, lg.ev_absent, lg.ev_fail,
+                          stale_mean, lg.stale_age_max_ms,
+                          mean_pass, lg.pass_ms_max, lg.prewarms,
+                          verdict);
             }
             assr_lag_reset(sc);
         }
@@ -25670,7 +30780,13 @@ static DWORD WINAPI ass_worker(LPVOID arg)
             static int wk_ct;
             if (wk_on < 0)
                 wk_on = (getenv("BRAN_WKTRACE") != NULL);
-                    }
+            if (wk_on && (wk_ct++ % 3) == 0)
+                stat_emit("WK t=%dms rw=%d painted=%d gen=%lld "
+                     "w=%d h=%d ovw=%d ovh=%d geofill=%d ser=%lld",
+                     now, rw, painted, (long long)gen,
+                     w, h, g_ass_ov_w, g_ass_ov_h, g_ass_geo_fill,
+                     (long long)g_ass_serial);
+        }
         if (rw || g_ass_serial != last_ser || s102_force) {
             /* rig oracle: the overlay dump moved here with the
              * render; same knob, same format (audit-only) */
@@ -25707,6 +30823,8 @@ static DWORD WINAPI ass_worker(LPVOID arg)
                             fputc(0, fo);
                     }
                     fclose(fo);
+                    ZLOG("ASS: dump %s (now=%dms painted=%d)",
+                         path, now, painted);
                 }
             }
             /* THE DRAG HOLD -- the second half of the
@@ -25803,6 +30921,7 @@ static void ass_worker_start(void)
         CloseHandle(g_ass_wake); g_ass_wake = NULL;
         CloseHandle(g_ass_dead); g_ass_dead = NULL;
     }
+    ZLOG("ASS: worker thread up ( render-off-paint)");
 }
 
 static void ass_worker_stop(void)
@@ -26100,7 +31219,16 @@ static void sub_paint_ass(HDC dc, int dx, int dy, int dw, int dh)
                                                    (int)pub);
             }
             AcquireSRWLockExclusive(&g_ass_lock);
-                        if (g_ass_pend_seq > 0
+            if (g_ass_pend_seq > 0 && getenv("BRAN_S344TRACE")
+                && ((g_s344dbg_n++ % 40) == 0))
+                stat_emit("S344TRY seq=%lld pgen=%lld gen=%lld pnow=%d "
+                          "ppts=%d fgen=%lld fnow=%d bkw=%d ovw=%d",
+                          (long long)g_ass_pend_seq,
+                          (long long)g_ass_pend_gen,
+                          (long long)g_ass_gen, g_ass_pend_now, ppts,
+                          (long long)g_ass_pub_gen, g_ass_now,
+                          g_ass_bk_w, g_ass_ov_w);
+            if (g_ass_pend_seq > 0
                 && g_ass_pend_gen == g_ass_gen
                 && g_ass_pend_now <= ppts
                 && (g_ass_pend_gen != g_ass_pub_gen
@@ -26205,7 +31333,13 @@ static void sub_paint_ass(HDC dc, int dx, int dy, int dw, int dh)
                     if (s344v_on) {
                         s344v_n++;
                         s344v_sum += ppts - g_ass_now;
-                                            }
+                        if ((s344v_n % 1) == 1)
+                            stat_emit("S344PROMOTE n=%ld meanlag=%ldms "
+                                      "this=%dms",
+                                      s344v_n,
+                                      s344v_n ? s344v_sum / s344v_n : 0,
+                                      ppts - g_ass_now);
+                    }
                 }
             }
             ReleaseSRWLockExclusive(&g_ass_lock);
@@ -26282,7 +31416,14 @@ static void sub_paint_ass(HDC dc, int dx, int dy, int dw, int dh)
                 static int st_on = -1;
                 if (st_on < 0)
                     st_on = (getenv("BRAN_SEEKTRACE") != NULL);
-                            }
+                if (st_on)
+                    stat_emit("SEEKPAINT drop=%s cur_idx=%d "
+                              "retire_idx=%d pub_gen=%lld gen=%lld",
+                              why, g_app.video_cur_idx,
+                              (int)g_ass_retire_idx,
+                              (long long)pub_gen,
+                              (long long)gen_cur);
+            }
         }
     }
 
@@ -26655,6 +31796,13 @@ static void sub_paint_ass(HDC dc, int dx, int dy, int dw, int dh)
                     static int s_f75_said = 0;
                     if (!s_f75_said) {
                         s_f75_said = 1;
+                        ZLOG("F75b: F26 fallback draw ran (dib_blend "
+                             "stretch, ov=%dx%d dest=%dx%d ser=%lld "
+                             "twin=%dx%d tser=%lld)",
+                             g_ass_ov_w, g_ass_ov_h, dw, dh,
+                             (long long)ser, g_ass_ov_d2d_w,
+                             g_ass_ov_d2d_h,
+                             (long long)g_ass_ov_d2d_ser);
                     }
                 }
                 /* F31: dib_blend uploads the FRAME-sized
@@ -27223,6 +32371,27 @@ static void sub_paint_ass(HDC dc, int dx, int dy, int dw, int dh)
              * frame, self-healing); a backward ren would name a gate
              * failure.  disp = the displayed-sample clock, kept for
              * continuity with the old field logs. */
+            stat_emit("SUBTRACE #%ld t=%lu br=%s dc=%s ser=%lld "
+                      "ov=%dx%d twin=%p %dx%d tser=%lld dw=%dx%d "
+                      "sc2=%p sc=%dx%d scser=%lld arm12=%d "
+                      "ren=%lld disp=%ld snap=%ld",
+                      s_f78_trace_n, GetTickCount(), f78_branch,
+                      dc ? "GDI" : "D2D", (long long)ser,
+                      g_ass_ov_w, g_ass_ov_h,
+                      g_ass_ov_d2d ? (void *)1 : (void *)0,
+                      g_ass_ov_d2d_w, g_ass_ov_d2d_h,
+                      (long long)g_ass_ov_d2d_ser, dw, dh,
+                      g_ass_sc2_bits ? (void *)1 : (void *)0,
+                      g_ass_sc_w, g_ass_sc_h,
+                      (long long)g_ass_sc_ser, f77_arm12,
+                      (long long)ren_at,
+                      (long)sub_frame_now_ms(),
+                      (long)((g_s96_snap_smp >= 0 && g_app.mp4
+                              && g_app.video_track)
+                          ? mp4_sample_pts_ms(g_app.mp4,
+                              g_app.video_track,
+                              (int)g_s96_snap_smp)
+                          : -1));
         }
         last_seen = ser;
         /* F63d: the painter's own ledger (mean = sum/n in the
@@ -27265,6 +32434,13 @@ static void sub_paint_ass(HDC dc, int dx, int dy, int dw, int dh)
         DWORD tn = GetTickCount();
         if (s_sp_on && s_sp_t && tn - s_sp_t >= 5000) {
             s_sp_t = tn;
+            stat_emit(
+                "SUBPAINT n=%ld mean=%.2fms max=%.1fms | "
+                "up=%ld upb=%.1fMB mk=%ld",
+                g_sp_n,
+                g_sp_n ? g_sp_ms_sum / (double)g_sp_n : 0.0,
+                g_sp_ms_max, g_sp_up_n,
+                (double)g_sp_up_bytes / 1048576.0, g_sp_mk_n);
             g_sp_n = 0; g_sp_ms_sum = 0.0; g_sp_ms_max = 0.0;
             g_sp_up_n = 0; g_sp_up_bytes = 0; g_sp_mk_n = 0;
         } else if (!s_sp_t) {
@@ -27279,6 +32455,11 @@ static void sub_paint_d2d(int dx, int dy, int dw, int dh, int vbot) {
         static DWORD s298_probe_t = 0;
         DWORD tnow = GetTickCount();
         if (tnow - s298_probe_t >= 500) {
+            ZLOG("subclk now=%dms cur_idx=%d cur_smp=%d"
+                 "pb_smp=%d asr=%d sel=%d",
+                 sub_now_ms(), g_app.video_cur_idx,
+                 g_app.current_sample, (int)g_app.playback_sample,
+                 g_app.audio_sample_rate, g_sub_sel);
             s298_probe_t = tnow;
         }
     }
@@ -27287,6 +32468,9 @@ static void sub_paint_d2d(int dx, int dy, int dw, int dh, int vbot) {
         /* rig: flood-gated cue-transition trace */
         static const sub_cue_t *prev = NULL;
         if (c != prev) {
+            ZLOG("active cue -> %s (now=%dms sel=%d tracks=%d)",
+                 (c && c->text) ? "empty-text" : "none",
+                 sub_now_ms(), g_sub_sel, g_sub_n);
             prev = c;
         }
         return;
@@ -27346,8 +32530,13 @@ static void sub_paint_d2d(int dx, int dy, int dw, int dh, int vbot) {
             d2d_DrawBitmap(g_d2d_sub_bmp, &dr);
             return;
         }
-            }
+        if (try_d2d && !force_cpu)
+            ZLOG("caption d2d compose declined -> CPU"
+                 "(BRAN_SUB_D2D set, compose failed)");
+    }
     if (!sub_compose_cpu(&L, mw, mh)) return;
+    ZLOG("caption CPU compose %dx%d OK (primary, look)",
+         mw, mh);
     g_sub_mask_w = mw; g_sub_mask_h = mh;
     g_sub_comp_cue = c;                  /* compose cache armed */
     {
@@ -27677,6 +32866,7 @@ static void CcPanelToggle(void) {
         g_app.au_hover_row = -1;
         g_mq_t0 = GetTickCount();   /* the shared marquee beat */
     }
+    ZLOG("cc: panel -> %d (tracks=%d)", g_app.cc_panel_open, g_sub_n);
     /* scoped damage + the synchronous first frame (the
  * full-window invalidate re-stretched the whole video through
      * HALFTONE just to fade in a 208px card). */
@@ -27690,6 +32880,7 @@ static void CcMenuSelect(int row) {
     if (row < 0) row = 0;
     if (row > g_sub_n) row = g_sub_n;
     g_sub_sel = row - 1;
+    ZLOG("cc: menu select -> %d of %d", g_sub_sel, g_sub_n);
     /* the click is the feedback; keep the bubble open so tracks can be
      * sampled in a row (same contract as the speed menu).
  * scoped + synchronous (was full-window). */
@@ -28098,6 +33289,7 @@ static void AuPanelToggle(void) {
         g_app.cc_hover_row = -1;
         g_mq_t0 = GetTickCount();   /* the shared marquee beat */
     }
+    ZLOG("au: panel -> %d (tracks=%d)", g_app.au_panel_open, g_atrack_n);
     /* scoped + synchronous (was full-window) */
     bubble_toggle_invalidate(g_app.hwnd_main);
 }
@@ -28287,6 +33479,8 @@ static void trk_prewarm_rows(void) {
             trkrow_dib(NULL, 1, r, g_atrack_pill[r],
                        RGB(p_r, p_g, p_b), pill_font);
     }
+    ZLOG("prewarmed row DIBs (%d cc rows, %d au rows)",
+         g_sub_n + 1, g_atrack_n);
 }
 
 /* the gradient melt: 28 x 32 premultiplied ARGB in the row's OWN bg
@@ -28528,6 +33722,10 @@ static void paint_track_row(HDC buf, int rx, int ry, int rw, int row_h,
         DWORD ln = GetTickCount();
         if ((LONG)(ln - s_mq_log) >= 500) {
             s_mq_log = ln;
+            ZLOG("mq: which=%d row=%d T=%d E=%d cycle=%d q=%lu x=%d "
+                 "fin=%d A=%d",
+                 which, row_idx, T, E, cycle, (unsigned long)q, x,
+                 fade_in, A);
         }
         int dx = tx0 + x;
         int srcx = 0, draw_w = T;
@@ -28809,6 +34007,57 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
         int trk = 64 + (int)(g_app.seek_grow * 20.0f);
         FillAARoundRect(dc, sk_x, sk_y, sk_w, sk_h, sk_h / 2,
                         RGB(M(trk), M(trk), M(trk + 6)));
+        /* v1.0.5 three-zone seek-decode split: while THIS seek's
+         * decode runs (armed gen == live gen, not dragging), the
+         * solid red snaps to the grind KEYFRAME, the ghost below
+         * grows with the actual decode frontier, and the knob parks
+         * at the user's TARGET until the exact landing collapses it. */
+        int sp_live = 0;
+        double sp_tgt = 0, sp_front_p = 0;
+        if (sp_on && sp_gen == (int64_t)g_app.seek_gen
+            && !g_app.seek_dragging && g_app.total_samples > 0
+            && sp_kf_smp >= 0 && sp_tgt_smp >= 0) {
+            double sp_kf = (double)sp_kf_smp / g_app.total_samples;
+            sp_tgt = (double)sp_tgt_smp / g_app.total_samples;
+            sp_front_p = (double)InterlockedAdd(&sp_front, 0)
+                       / g_app.total_samples;
+            if (sp_front_p < sp_kf) sp_front_p = sp_kf;
+            if (sp_front_p > sp_tgt) sp_front_p = sp_tgt;
+            if (sp_kf > 1.0) sp_kf = 1.0;
+            if (sp_tgt > 1.0) sp_tgt = 1.0;
+            progress = sp_kf;    /* the red snaps to the keyframe */
+            sp_live = 1;
+        }
+        /* the ghost: 50% accent over the KNOWN grey track (the
+         * bubble's channel pre-multiplication precedent -- no alpha
+         * blit, per-channel average of accent and the grey under
+         * it). Drawn BEFORE the solid fill so the junction is a
+         * clean continuation -- the fill's rounded right cap covers
+         * the ghost's left cap. Empty (kf == frontier) draws
+         * nothing; the landing clears the arm and the ghost dies. */
+        if (sp_live) {
+            int gkf_w = (int)(sk_w * progress);  /* == the fill below (red = keyframe) */
+            int gfr = (int)(sk_w * sp_front_p);
+            if (gfr - gkf_w > 2) {
+                int gx0 = gkf_w > 0 ? sk_x + gkf_w - sk_h : sk_x;
+                if (gx0 < sk_x) gx0 = sk_x;
+                /* the ghost's right edge is an ABSOLUTE x (sk_x + gfr);
+                 * the width is the edge minus gx0. The original code
+                 * passed gfr - gx0 -- gfr is a width-from-sk_x, not an
+                 * absolute coordinate, so every draw came up sk_x
+                 * pixels short (76-124px in video mode); real ghost
+                 * widths run 3-50px, the width went negative, and
+                 * FillAARoundRect drew NOTHING (GDI's w<=0 early-out,
+                 * D2D's invalid negative geometry) -- the "translucent
+                 * bar never appears" field report. */
+                int gw = (sk_x + gfr) - gx0;
+                int gr = mask ? 255 : (ar + trk) / 2;
+                int gg = mask ? 255 : (ag + trk) / 2;
+                int gb = mask ? 255 : (ab + trk + 6) / 2;
+                FillAARoundRect(dc, gx0, sk_y, gw, sk_h,
+                                sk_h / 2, RGB(gr, gg, gb));
+            }
+        }
         /* accent fill: horizontal gradient, lighter at the head */
         int fill_w = (int)(sk_w * progress);
         if (fill_w > 2) {
@@ -28842,7 +34091,11 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
         }
         /* glow knob (scales in on hover, bigger while dragging) */
         if (g_app.seek_grow > 0.03f) {
-            int kx = sk_x + fill_w, ky = sk_y + sk_h / 2;
+            /* v1.0.5: while the seek decodes, the knob PARKS at the
+             * user's target (not the red bar's end) -- target and
+             * decode state read independently, exactly the spec. */
+            int kx = sk_x + (sp_live ? (int)(sk_w * sp_tgt) : fill_w),
+                ky = sk_y + sk_h / 2;
             float kg = g_app.seek_grow * (g_app.seek_dragging ? 1.0f : 0.85f);
             int kr = 5 + (int)(kg * 4.0f);
             for (int g2 = 3; g2 >= 1; g2--) {
@@ -29398,6 +34651,8 @@ static void d2d_emergency_fallback(HWND hwnd) {
     g_d2d_drawing = 0;
     g_d2d_rt_w = g_d2d_rt_h = 0;
     g_d2d_on = 0;              /* permanent GDI from here on */
+    stat_emit("d2d: EXCEPTION in D2D/DWrite backend -- falling back to "
+              "GDI permanently (BRAN_RENDERER=gdi equivalent)");
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -29656,6 +34911,32 @@ static inline int bg_to_byte(float lin, int bayer) {
     return v;
 }
 
+/* round 7 (resize lag, part 2): fill [x0, x1) of a row with the
+ * row's PLAIN dither pattern -- the period-8 repeating word sequence
+ * a constant-color pixel + the Bayer matrix produce.  The pattern
+ * is phase-rotated to x0 once, then the row fills in 32-byte chunks
+ * (one memcpy each -- the compiler emits a single wide store), the
+ * class of a memset.  Bit-identical to running those pixels through
+ * the per-pixel loop: same Rp/Gp/Bp floats, same bg_to_byte calls,
+ * same (y&7)<<3|(x&7) dither index -- just computed once instead of
+ * w times. */
+static void bg_fill_run(uint32_t *row, int x0, int x1,
+                        const uint32_t pat[8]) {
+    int n = x1 - x0;
+    if (n <= 0) return;
+    uint32_t chunk[8];
+    for (int i = 0; i < 8; i++)
+        chunk[i] = pat[(x0 + i) & 7];
+    uint32_t *p = row + x0;
+    while (n >= 8) {
+        memcpy(p, chunk, sizeof chunk);
+        p += 8;
+        n -= 8;
+    }
+    for (int i = 0; i < n; i++)
+        p[i] = chunk[i];
+}
+
 static void bg_render(bg_canvas_t *B, COLORREF acc, int has_media,
                       int ax, int ay, int asize) {
     bg_luts();
@@ -29703,7 +34984,60 @@ static void bg_render(bg_canvas_t *B, COLORREF acc, int has_media,
         int in_halo = dy2 < 1.0f;
         int in_shadow = has_media && y >= sh_y0 && y <= sh_y1;
         float qy = fabsf((float)y + 0.5f - scy) - (shalf - srad);
-        for (int x = 0; x < w; x++) {
+        /* round 7 (resize lag, part 2): THE ROW'S PLAIN PATTERN.
+         * Outside the halo ellipse and the shadow box every pixel
+         * of this row is the SAME value: the row-constant ambient
+         * blend lerped once, then dithered by the x&7 Bayer phase.
+         * Precompute the 8 repeating words; the plain spans below
+         * fill with them (memset class, 32-byte chunks), and only
+         * the pixels the halo/shadow can actually modify run the
+         * per-pixel math (verbatim below).  The re-render runs
+         * once per size key -- fullscreen toggle, maximize, snap,
+         * drag exit -- and at 4K it was a ~8M-iteration float loop
+         * inside the first post-transition paint (part of the
+         * "a few milliseconds before the window is actually
+         * fullscreen" stall). */
+        float Rp = b0 + (g0 - b0) * it;
+        float Gp = b1 + (g1 - b1) * it;
+        float Bp = b2 + (g2 - b2) * it;
+        uint32_t pat[8];
+        for (int j = 0; j < 8; j++) {
+            int dj = (int)g_bayer8[((y & 7) << 3) | j];
+            pat[j] = 0xFF000000u
+                   | ((uint32_t)bg_to_byte(Rp, dj) << 16)
+                   | ((uint32_t)bg_to_byte(Gp, dj) << 8)
+                   | (uint32_t)bg_to_byte(Bp, dj);
+        }
+        /* the row's SLOW SPAN: every pixel the halo ellipse or the
+         * shadow box can touch, padded a pixel each side (a span
+         * superset is always safe -- pad pixels run the exact math
+         * and land on the plain value). */
+        int sp0 = -1, sp1 = -1;
+        if (in_halo) {
+            /* |x + 0.5 - hcx| < hrx * sqrt(1 - dy2) */
+            float s = sqrtf(1.0f - dy2);
+            int lo = (int)floorf(hcx - hrx * s - 0.5f) - 1;
+            int hi = (int)ceilf(hcx + hrx * s - 0.5f) + 1;
+            if (lo < 0) lo = 0;
+            if (hi > w) hi = w;
+            sp0 = lo; sp1 = hi;
+        }
+        if (in_shadow) {
+            int lo = sh_x0, hi = sh_x1 + 1;
+            if (lo < 0) lo = 0;
+            if (hi > w) hi = w;
+            if (sp0 < 0) { sp0 = lo; sp1 = hi; }
+            else {
+                if (lo < sp0) sp0 = lo;
+                if (hi > sp1) sp1 = hi;
+            }
+        }
+        if (sp0 < 0) { sp0 = 0; sp1 = 0; }
+        if (sp0 > w) sp0 = w;
+        if (sp1 > w) sp1 = w;
+        bg_fill_run(row, 0, sp0, pat);
+        bg_fill_run(row, sp1, w, pat);
+        for (int x = sp0; x < sp1; x++) {
             float I = it;
             if (in_halo) {
                 float dx = ((float)x + 0.5f - hcx) / hrx;
@@ -29778,6 +35112,72 @@ static int bg_ensure(int w, int h, COLORREF acc, int has_media,
 /* Blit the cached canvas onto the frame (both lanes). */
 static void bg_paint(HDC buf, int w, int h, COLORREF acc, int has_media,
                      int ax, int ay, int asize) {
+    /* ---- round 8 (the live drag, cost gate 2): THE DRAG STRETCH ---
+     * The round-5 live repaint re-rendered the WHOLE canvas at every
+     * drag step -- bg_ensure's size key changes with every WM_SIZE:
+     * DeleteDC + CreateDIBSection + the full-window linear-light
+     * float loop (93ms at 4K before the round-7 fast path, 17ms
+     * after it) -- the single largest per-step cost of the live
+     * drag, the "laggier as the window gets larger" tail.  Round 7
+     * answered by freezing the canvas outright; the field sent that
+     * back ("freezes when resizing, no paint refresh").  The cost
+     * cut that keeps EVERY STEP live: paint the LAST EXACT canvas
+     * STRETCHED to the current size --
+     *   - GDI lane: one COLORONCOLOR StretchBlt (the canvas is a
+     *     smooth dark gradient with a soft accent glow; a stretch
+     *     of it mid-drag is invisible);
+     *   - D2D lane: one DrawBitmap (bilinear, the same class).
+     * In VIDEO mode the canvas is fully hidden anyway -- the paint
+     * order runs the letterbox black fill over everything below
+     * the title bar before the video blit -- so a video drag never
+     * re-renders it mid-drag at all.  In art mode (the halo and
+     * the shadow ARE the canvas) an exact re-render still lands at
+     * a slow cadence (>=120ms) so the glow cannot drift far behind
+     * the moving art, and the drag-exit paint re-renders the exact
+     * canvas at the final size unconditionally (sizemove is clear
+     * by then; bg_ensure sees the stale key and rebuilds).
+     * bg_render itself is untouched -- every canvas that lands is
+     * bit-identical to round 5's, by construction (bg_exact.py). */
+    {
+        bg_canvas_t *B = &g_bg;
+        int key_ok = (B->dc && B->w == w && B->h == h && B->acc == acc
+                      && B->has_media == has_media && B->ax == ax
+                      && B->ay == ay && B->asize == asize);
+        if (g_sizemove_active && B->dc && !key_ok) {
+            /* a video paint covers the whole canvas below the title
+             * bar (the letterbox black fill precedes the blit) --
+             * same cover condition as PaintAllBody's video branch */
+            int vid = (g_app.video_frame_rgb && g_app.video_width > 0
+                       && g_app.video_supported);
+            static DWORD s_bg_drag_rend = 0;
+            DWORD now = GetTickCount();
+            if (vid || !(!s_bg_drag_rend
+                         || now - s_bg_drag_rend >= 120)) {
+                if (D2D_PAINT(buf)) {
+                    if (B->d2d) {
+                        D2D1_RECT_F dr = { 0.0f, 0.0f,
+                                           (float)w, (float)h };
+                        d2d_DrawBitmap(B->d2d, &dr);
+                        return;
+                    }
+                    /* no D2D bitmap yet (first drag paint before any
+                     * key-match draw): fall through to bg_ensure,
+                     * which builds it once */
+                } else {
+                    int om = SetStretchBltMode(buf, COLORONCOLOR);
+                    StretchBlt(buf, 0, 0, w, h, B->dc, 0, 0,
+                               B->w, B->h, SRCCOPY);
+                    SetStretchBltMode(buf, om);
+                    return;
+                }
+            } else {
+                s_bg_drag_rend = now;   /* art mode: the slow-cadence
+                                         * exact render (bounds the
+                                         * halo drift); video mode
+                                         * never reaches here */
+            }
+        }
+    }
     if (!bg_ensure(w, h, acc, has_media, ax, ay, asize)) {
         FillRectC(buf, 0, 0, w, h, RGB(10, 10, 12));   /* allocation failure */
         return;
@@ -30116,10 +35516,10 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
     /* ---- Center: album art or video ---- */
     if(g_app.video_frame_rgb && g_app.video_width > 0 && g_app.video_supported) {
         /* Contain: scale to fit within the window BELOW the title
- * bar (video_dest_rect - title-bar coverage fix) */
+ * bar (video_dest_rect — title-bar coverage fix) */
         int dx, dy, dw, dh;
         video_dest_rect(w, h, &dx, &dy, &dw, &dh);
-        /* Fill black bars - everything below the title bar, limited to
+        /* Fill black bars — everything below the title bar, limited to
          * where this paint actually touches (the invalid region), so a
          * per-frame paint never re-blacks unchanged letterbox and never
          * paints over the chrome strip (visual parity with the old
@@ -30175,7 +35575,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         if (1) {
         /* GDI path: blitted from a PRIVATE snapshot so the expensive
          * GDI work never holds video_lock. The old code held the lock
-         * across the whole HALFTONE StretchDIBits - the video thread's
+         * across the whole HALFTONE StretchDIBits — the video thread's
          * vq_present AND the between-OBUs decode hook block on that
          * lock, coupling decode latency to paint latency (pyramids
          * stalled behind UI paints on IOD-class files). */
@@ -31251,11 +36651,34 @@ static void PaintAll(HWND hwnd) {
      * input paint in the first few hundred ms) drew a content frame
      * through the GDI lane.  Counted (not blocked -- the paint must
      * answer), reported at the PW-ANSWER / PW-GIVEUP lines: the rig
-     * gates on 0, a field log >0 names the corner.  The debug logger
+     * gates on 0, a field log >0 names the corner.  The dbg ZLOG
      * carries the clip footprint so the rig can name the lane. */
     if (!g_boot_d2d_hold && bp_pw_pending()) {
         InterlockedIncrement(&g_boot_anim_hold_leak);
+        ZLOG("PW-LEAK paint: clip=(%d,%d %dx%d)",
+             (int)ps.rcPaint.left, (int)ps.rcPaint.top,
+             (int)(ps.rcPaint.right - ps.rcPaint.left),
+             (int)(ps.rcPaint.bottom - ps.rcPaint.top));
     }
+
+    /* (round 8: the round-7 FROZEN-CANVAS drag present lived HERE and
+     * is retired.  It made every drag step one clip-scoped BitBlt of
+     * the LAST painted canvas at its frozen size, with the growth
+     * bands filled in the flat base color -- O(damaged) per step,
+     * but the field verdict on the frozen look was exact: "the
+     * player goes GDI and freezes when resizing, no paint refresh".
+     * The drag now paints the FULL LIVE BODY at every step again
+     * (the round-5 mechanism; see the WM_SIZE S91 branch), and the
+     * per-step cost that the freeze was invented to dodge is cut by
+     * three drag gates that do not change what lands on screen:
+     *   - GetBackBuffer: grow-only inside the drag (no per-step DDB
+     *     free+create+base-fill);
+     *   - bg_paint: the drag stretch (no per-step canvas re-render;
+     *     the exact canvas re-renders at the slow cadence / drag
+     *     exit);
+     *   - vcache_stretch_blit: fresh frames re-stretch COLORONCOLOR
+     *     mid-drag; the full HALFTONE lands at the drag exit.
+     * Nothing is seeded at WM_ENTERSIZEMOVE anymore.) */
 
     /* renderer select: D2D when available (NULL token drives the
  * helpers below), the GDI backbuffer otherwise. The body is
@@ -31308,11 +36731,15 @@ static void PaintAll(HWND hwnd) {
 
     EndPaint(hwnd, &ps);
     QueryPerformanceCounter(&pnt1);
+    pnt_record((double)(pnt1.QuadPart - pnt0.QuadPart) * 1000.0 /
+               (double)pnt_fq.QuadPart);
 }
 
 /* ---- Playback control functions ---- */
 static void TogglePlayPause(void) {
     if(g_app.type == MEDIA_NONE) return;
+    ZLOG("toggle: is_playing=%d -> paused=%d", g_app.is_playing,
+         g_app.is_playing ? !g_app.is_paused : 0);
     if(!g_app.is_playing) {
         g_app.audio_thread_quit = 0;
         g_app.is_playing = 1;
@@ -31368,6 +36795,13 @@ static void TogglePlayPause(void) {
             if (plo < 0) plo = 0;
             if (pp < plo ||
                 pp > (int64_t)g_app.current_sample + qspan) {
+                ZLOG("pause P implausible (raw %lld vs cursor"
+                     "%lld, window [%lld..%lld]) -- using last good "
+                     "%d", (long long)pp,
+                     (long long)g_app.current_sample,
+                     (long long)plo,
+                     (long long)g_app.current_sample,
+                     g_app.playback_sample);
                 pp = g_app.playback_sample;
                 if (pp < 0) pp = 0;
             }
@@ -31447,6 +36881,12 @@ static void TogglePlayPause(void) {
                     InterlockedExchange(&g_resume_gen,
                                         (LONG)g_app.seek_gen); 
                     g_dev_reset_pending = 0;   /* we do it now */
+                    ZLOG("quirk resume re-anchor at content %lld"
+                         "(word delta %lld samples) -- reset+refill",
+                         (long long)g_pause_pos, (long long)delta);
+                    stat_emit("quirk resume re-anchor at content"
+                              "%lld (word delta %lld samples)",
+                              (long long)g_pause_pos, (long long)delta);
                     /* flush the driver's leftover queue state; reset
                      * also clears the pause (the first new buffer
                      * restarts the device) */
@@ -31480,10 +36920,25 @@ static void TogglePlayPause(void) {
                     InterlockedExchange(&g_resume_gen,
                                         (LONG)g_app.seek_gen); 
                     g_dev_reset_pending = 0;
+                    ZLOG("post-restart quirk re-anchor at content"
+                         "%lld (word delta %lld samples) -- reset+refill",
+                         (long long)g_pause_pos, (long long)delta2);
+                    stat_emit("post-restart quirk re-anchor at"
+                              "content %lld (word delta %lld samples)",
+                              (long long)g_pause_pos, (long long)delta2);
                     waveOutReset(g_app.hwave);
                     wguard_relatch();   /* planned snap */
                     LeaveCriticalSection(&g_fill_cs);
                 } else {
+                    ZLOG("honest resume at content %lld"
+                         "(word delta %lld)",
+                         (long long)g_pause_pos,
+                         (long long)(wr2 >= 0 ? wr2 - g_pause_word : -1));
+                    stat_emit("honest resume at content %lld"
+                              "(word delta %lld)",
+                              (long long)g_pause_pos,
+                              (long long)(wr2 >= 0
+                                          ? wr2 - g_pause_word : -1));
                 }
             }
         }
@@ -31518,6 +36973,8 @@ static void TogglePlayPause(void) {
             InterlockedIncrement((LONG *)&g_app.seek_gen);
             InterlockedExchange(&g_resume_gen,
                                 (LONG)g_app.seek_gen); 
+            ZLOG("speed: resume trim at content %d (speed %.2fx)",
+                 g_app.current_sample, speed_effective());
             /* flush the parked old-speed queue; the un-parked fill
              * loop rebuilds at the new speed and its first write
              * restarts the device (reset clears the pause too) */
@@ -31615,6 +37072,10 @@ static int VideoSnapSeek(int req_pos) {
  * on the requested frame before audio resumes. Shared by all seek
  * entry points (SeekBy, seek bar, Home/End, number keys). */
 static void SeekCommit(int new_pos) {
+#ifdef Z_DEBUG
+    /* S1150: identify the seek storm's caller (resolved via the map) */
+    ZLOG("[seekcommit] pos=%d ra=%p", new_pos, __builtin_return_address(0));
+#endif
     /* a seek MARKS, never clears -- the old cue stays on
      * screen through the grind and dies on the first landing-frame
      * paint (the painter's pub_gen + frame-PTS rule); the landing
@@ -31652,9 +37113,25 @@ static void SeekCommit(int new_pos) {
         if (tfrm >= 0) {
             int kf = mp4_prev_keyframe(g_app.mp4, g_app.video_track, tfrm);
             tfrm_kf = kf;
+            stat_emit("seek: pos=%d frame=%d prev_kf=%d grind=%d "
+                      "pace=%.1fms est=%.0fms",
+                      new_pos, tfrm, kf, tfrm - kf, vq_pace_ms,
+                      vq_pace_ms > 0 ? (double)(tfrm - kf) * vq_pace_ms : 0.0);
         }
     }
     g_app.current_sample = new_pos;
+    /* v1.0.5 paused-seek bar: publish the target as the playback
+     * position NOW. The bar / time label / bubble read
+     * playback_sample directly, and while PAUSED nothing refreshes
+     * it (the audio loop parks in its 50ms sleep; no submits, no
+     * drain ticks) -- the bar sat at the PRE-seek position until the
+     * unpause, exactly the "scrubber position is wrong while paused"
+     * report. While playing the next audio refresh re-derives it from
+     * the just-reset device word (anchored at this same target), so
+     * the write is invisible there -- it only fills the paused gap.
+     * The clock-mask recovery paths keep their own re-anchor writes
+     * (they run on device-word anomalies, not on the paused clock). */
+    g_app.playback_sample = new_pos;
     /* a REAL seek supersedes any pending unpause marker --
      * the video resync must classify THIS gen as the seek it is. */
     InterlockedExchange(&g_resume_gen, -1);
@@ -31667,6 +37144,23 @@ static void SeekCommit(int new_pos) {
         extern void av1_progress_stamp(void);
         av1_progress_stamp();
     }
+#ifdef Z_DEBUG
+    /* the seek-commit witness -- one line per commit
+     * with every gate the near-end/ended-session bugs depended on.
+     * The "~2s before the end" field class lands here with its full
+     * context: target vs total, session flags, the preload and tail
+     * state, the fill cursor vs the audible estimate. */
+    ZLOG("commit pos=%d/%d playing=%d paused=%d load=%d"
+         "preload=%d tail=%d done=%d hold=%d cur=%d pb=%d",
+         new_pos,
+         g_app.audio_sample_count > 0 ? g_app.audio_sample_count
+                                      : g_app.total_samples,
+         (int)g_app.is_playing, (int)g_app.is_paused,
+         g_load_thread ? 1 : 0, g_preload_active,
+         (int)g_app.audio_tail, (int)g_app.decode_done,
+         (int)g_app.clock_hold_active, g_app.current_sample,
+         g_app.playback_sample);
+#endif
     /* a committed seek re-anchors the timeline -- the pause
      * snapshot is stale from this instant (its content position and
      * device word describe the PRE-seek device axis). Invalidate so
@@ -31697,6 +37191,13 @@ static void SeekCommit(int new_pos) {
         InterlockedExchange(&g_app.audio_tail, 0);
         InterlockedExchange(&g_app.audio_tail_base, 0);
     }
+#ifdef Z_DEBUG
+    /* S1150: stamp the commit for the video thread's SASSERT probe
+     * (AFTER the gen bump so the gen always matches the live one). */
+    g_dbg_commit_smp = (int64_t)new_pos;
+    g_dbg_commit_tick = GetTickCount();
+    g_dbg_commit_gen = (int64_t)g_app.seek_gen;
+#endif
     /* if the exact target frame is in the instant-seek ring,
      * arm a pending paint stamped with THIS gen. The video thread
      * publishes it on its next pass (10-30ms), flushes the queued
@@ -31705,6 +37206,7 @@ static void SeekCommit(int new_pos) {
     if (tfrm >= 0 && sc_count > 0 && sc_find(tfrm) >= 0) {
         sc_seek_paint_smp = tfrm;
         sc_seek_paint_gen = (int64_t)g_app.seek_gen;
+        stat_emit("seek: INSTANT (cached frame %d)", tfrm);
     }
     /* stamp the exact-landing latch for this gen -- the video
      * thread's valve paints THIS frame (not "frame at clock"), so the
@@ -31715,6 +37217,21 @@ static void SeekCommit(int new_pos) {
         vq_seek_land_smp = tfrm;
         vq_seek_land_rank = vq_rank_of_sample(tfrm);   
         vq_seek_land_gen = (int64_t)g_app.seek_gen;
+    }
+    /* arm the seek-decode overlay for this gen (the scrubber's
+     * three-zone split: red at the keyframe, ghost to the frontier,
+     * knob at the target; cleared by the land-latch serve). The kf
+     * anchor is the seek's previous keyframe in audio-sample space;
+     * degenerate maps (no kf / kf past the target) park the overlay
+     * fully at the target so the ghost is empty, never inverted. */
+    sp_on = 0;
+    if (tfrm >= 0) {
+        int kf_a = sp_vid_to_audio(tfrm_kf >= 0 ? tfrm_kf : tfrm);
+        sp_kf_smp = (kf_a >= 0 && kf_a <= new_pos) ? kf_a : new_pos;
+        sp_tgt_smp = new_pos;
+        InterlockedExchange(&sp_front, sp_kf_smp);
+        sp_gen = (int64_t)g_app.seek_gen;
+        sp_on = 1;
     }
     /* publish the grind estimate for hold_budget_eff
      * BEFORE the arm -- the measured decode pace x the keyframe gap
@@ -31776,6 +37293,7 @@ static void SeekCommit(int new_pos) {
         if (quiet) {
             g_dev_reset_pending = 1;
             LeaveCriticalSection(&g_fill_cs);
+            stat_emit("seek: quiet reset deferred (audio parked)");
         } else {
             g_dev_reset_pending = 0;   /* our full reset supersedes it */
             waveOutReset(g_app.hwave);
@@ -31803,6 +37321,8 @@ static void SeekCommit(int new_pos) {
         join_thread_hard(&g_load_thread, "load thread ( seek)");
         InterlockedExchange(&g_app.load_thread_quit, 0);
         preload_stash_discard();
+        stat_emit("seek superseded the in-flight preload"
+                  "(restart not gated)");
     }
     /* ---- a seek in an ENDED session RESUMES playback ----------
      * At end-of-file (and after an Esc-stop) is_playing=0 and the audio
@@ -31839,6 +37359,9 @@ static void SeekCommit(int new_pos) {
             /* the restart's early clock reads must land on the
              * seek target, not a stale estimate (or zero). */
             g_app.playback_sample = new_pos;
+            ZLOG("seek-at-end restart at %d (seek gen %d)",
+                 new_pos, (int)g_app.seek_gen);
+            stat_emit("seek-at-end: playback resumed at the target");
             g_app.audio_thread = CreateThread(NULL, 0, AudioThreadProc,
                                                NULL, 0, NULL);
         }
@@ -31966,6 +37489,7 @@ static void SeekScrub(int new_pos) {
     s_scrub_last_frm = frm;
     s_scrub_commit_frm = frm;
     s_scrub_armed = 1;
+    stat_emit("scrub: pos=%d frame=%d", new_pos, frm);
     SeekCommit(new_pos);
 }
 
@@ -32002,6 +37526,7 @@ static void ToggleMute(void) {
  * bubble sliding out of the button; close = the retract + the lamp
  * falling back to rest. Shared by the button click and the S key. */
 static void SpeedPanelToggle(void) {
+    ZLOG("SpeedPanelToggle -> %d (was %d)", !g_app.speed_panel_open, g_app.speed_panel_open);
     g_app.speed_panel_open = !g_app.speed_panel_open;
     if (g_app.speed_panel_open) {
         g_app.spd_rev_until = GetTickCount() + 170;
@@ -32216,6 +37741,11 @@ static void ToggleFullscreen(void) {
                                      mi.rcWork.bottom - mi.rcWork.top,
                                      SWP_NOZORDER | SWP_NOACTIVATE
                                      | SWP_FRAMECHANGED);
+                        ZLOG("F79a: exit lands work area "
+                             "(%ld,%ld %ldx%ld)",
+                             (long)mi.rcWork.left, (long)mi.rcWork.top,
+                             (long)(mi.rcWork.right - mi.rcWork.left),
+                             (long)(mi.rcWork.bottom - mi.rcWork.top));
                     }
                 }
                 wp.showCmd = SW_SHOWMAXIMIZED;
@@ -32254,6 +37784,7 @@ static void UpdateSpaceHoldState(void) {
     if(!g_app.space_held) {
         if(g_app.space_boost) {
             g_app.space_boost = 0;
+            ZLOG("speed: boost released -> %.2fx", g_app.playback_speed);
             speed_commit();   /* back to the set speed (trim if needed) */
         }
         return;
@@ -32261,6 +37792,7 @@ static void UpdateSpaceHoldState(void) {
     DWORD held_ms = GetTickCount() - g_app.space_down_tick;
     if(held_ms > 600 && !g_app.space_boost && g_app.playback_speed < 2.0) {
         g_app.space_boost = 1;
+        ZLOG("speed: boost engaged (hold Space)");
         speed_commit();
     }
 }
@@ -32274,7 +37806,7 @@ static void HandleKeyDown(WPARAM vk, int repeat) {
             g_app.space_held = 1;
             g_app.space_down_tick = GetTickCount();
         }
-        /* Don't toggle pause on press - wait for release.
+        /* Don't toggle pause on press — wait for release.
          * If released quickly (< 400ms), it's a pause toggle. */
         break;
     case 'K': /* K = pause toggle (YouTube style) */
@@ -32424,6 +37956,7 @@ static void HandleKeyDown(WPARAM vk, int repeat) {
      * through (plain X stays unbound, like most letters). */
         if ((GetKeyState(VK_CONTROL) & 0x8000)
             && (GetKeyState(VK_SHIFT) & 0x8000)) {
+            ZLOG("Ctrl+Shift+X user-initiated crash");
             bp_deliberate_crash("Ctrl+Shift+X");
         }
         break;
@@ -32464,6 +37997,2260 @@ static int TitleBarHitTest(int x, int y) {
  * tracking (TME_LEAVE is one-shot by OS contract). */
 static int *s_tme_armed = NULL;
 
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+/* ==========================================================================
+ * ---- FakeWave implementation + the Autotest script engine -----------
+ * (see the remap block near the top of the file for the design notes;
+ * compiled ONLY in -DZ_DEBUG instrumented builds)                        */
+static struct {
+    int          on;         /* BRAN_FAKEWAVE=1 */
+    int          resolved;   /* env read */
+    CRITICAL_SECTION cs;
+    int          cs_init;
+    HANDLE       hfake;      /* the fake device handle (a marker) */
+    int          rate, ch, ba;
+    LARGE_INTEGER qpf;
+    int64_t      t0;         /* QPC when pacing (re)started */
+    int64_t      dev_word;   /* frozen base word (DAC dry/pause) */
+    int          paused;
+    int64_t      dev_total;  /* device samples submitted this generation */
+    /* header tracking: the REAL device marks buffers WHDR_DONE as
+     * their span finishes playing (and ALL done on reset). Without
+     * that the fill loop's free-header wait stalls on 3s caps. */
+    struct {
+        LPWAVEHDR h;
+        int64_t   dev_b;     /* device word when this buffer completes */
+    } hdr[40];
+    int          hdr_n;
+    /* rig fidelity: the async DONE ticker (see
+     * fw_tick_proc below) */
+    HANDLE       tick_thread;
+    volatile LONG tick_run;
+    /* BRAN_FWQUIRK driver-misbehavior emulation for
+     * the pause/resume bug hunt (the rig's honest DAC could never
+     * reproduce the on-box "skip ahead then land back" freakout):
+     *   0 (default) honest: pause freezes the word, restart continues
+     *   1 count : the word KEEPS PACING at full rate while paused and
+     *             the reported position is NOT frontier-clamped (the
+     *             classic counting driver -- the inflated word drives
+     *             the player's ledger into its submit-frontier clamp)
+     *   2 drop  : restart resets the word to 0 and completes every
+     *             queued header (endpoint reconfig / queue loss)
+     *   3 drift : the word creeps +50ms/s while paused (WASAPI shared
+     *             clock drift)
+ * 4 creep: - the REAL on-box quirk: a ONE-SHOT +816
+     *             samples (17ms, BRAN_FWCREEP to override) at the
+     *             pause, then an honest freeze (waveOutPause takes
+     *             ~one mix period to land). This is the digitized
+ * only mode that drives the re-anchor on the
+     *             rig exactly as the real machine does. */
+    int          quirk;
+    /* real winmm for the disabled path */
+    MMRESULT (WINAPI *r_open)(LPHWAVEOUT, UINT, LPCWAVEFORMATEX,
+                              DWORD_PTR, DWORD_PTR, DWORD);
+    MMRESULT (WINAPI *r_close)(HWAVEOUT);
+    MMRESULT (WINAPI *r_prep)(HWAVEOUT, LPWAVEHDR, UINT);
+    MMRESULT (WINAPI *r_unprep)(HWAVEOUT, LPWAVEHDR, UINT);
+    MMRESULT (WINAPI *r_write)(HWAVEOUT, LPWAVEHDR, UINT);
+    MMRESULT (WINAPI *r_reset)(HWAVEOUT);
+    MMRESULT (WINAPI *r_pause)(HWAVEOUT);
+    MMRESULT (WINAPI *r_restart)(HWAVEOUT);
+    MMRESULT (WINAPI *r_getpos)(HWAVEOUT, LPMMTIME, UINT);
+    MMRESULT (WINAPI *r_setvol)(HWAVEOUT, DWORD);
+} g_fw;
+
+static void fw_init_once(void) {
+    if (g_fw.resolved) return;
+    g_fw.resolved = 1;
+    const char *e = getenv("BRAN_FAKEWAVE");
+    g_fw.on = (e && *e && atoi(e) == 1);
+    /* the quirk emulation only applies to the fake device */
+    if (g_fw.on) {
+        const char *q = getenv("BRAN_FWQUIRK");
+        g_fw.quirk = (q && *q) ? atoi(q) : 0;
+        if (g_fw.quirk < 0) g_fw.quirk = 0;
+        if (g_fw.quirk > 4) g_fw.quirk = 0;
+        if (g_fw.quirk)
+            ZLOG("FakeWave: QUIRK MODE %d (%s)", g_fw.quirk,
+                 g_fw.quirk == 1 ? "count-while-paused"
+                 : g_fw.quirk == 2 ? "drop-queue-on-restart"
+                 : g_fw.quirk == 3 ? "drift-while-paused"
+                 : "pause-latency-creep (the on-box 816)");
+    }
+    if (!g_fw.on) {
+        HMODULE m = LoadLibraryA("winmm.dll");
+        if (m) {
+            g_fw.r_open = (void *)GetProcAddress(m, "waveOutOpen");
+            g_fw.r_close = (void *)GetProcAddress(m, "waveOutClose");
+            g_fw.r_prep = (void *)GetProcAddress(m, "waveOutPrepareHeader");
+            g_fw.r_unprep = (void *)GetProcAddress(m, "waveOutUnprepareHeader");
+            g_fw.r_write = (void *)GetProcAddress(m, "waveOutWrite");
+            g_fw.r_reset = (void *)GetProcAddress(m, "waveOutReset");
+            g_fw.r_pause = (void *)GetProcAddress(m, "waveOutPause");
+            g_fw.r_restart = (void *)GetProcAddress(m, "waveOutRestart");
+            g_fw.r_getpos = (void *)GetProcAddress(m, "waveOutGetPosition");
+            g_fw.r_setvol = (void *)GetProcAddress(m, "waveOutSetVolume");
+        }
+        return;
+    }
+    InitializeCriticalSection(&g_fw.cs);
+    g_fw.cs_init = 1;
+    QueryPerformanceFrequency(&g_fw.qpf);
+    g_fw.hfake = (HANDLE)(intptr_t)0x00FA7E11;
+    QueryPerformanceCounter((LARGE_INTEGER *)&g_fw.t0);
+    ZLOG("FakeWave: ON (QPC-paced virtual device)");
+}
+
+static int fw_active(void) { fw_init_once(); return g_fw.on; }
+
+/* running ticks = accumulated + (now - t0) while not paused */
+/* honest-DAC word: paces from the frozen base only while
+ * unpaused; the caller clamps at the submitted frontier (a real DAC
+ * cannot play what has not been queued). */
+static int64_t fw_word_now(void) {
+    if (g_fw.paused) {
+        /* quirk modes: what the word does WHILE paused */
+        if (g_fw.quirk == 1) {
+            /* counting driver: full-rate pacing right through the pause */
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            int64_t ticks = now.QuadPart - g_fw.t0;
+            return g_fw.dev_word
+                 + (int64_t)((double)ticks * (double)g_fw.rate
+                             / (double)g_fw.qpf.QuadPart);
+        }
+        if (g_fw.quirk == 3) {
+            /* WASAPI drift: +50ms/s of creep while parked */
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            int64_t ticks = now.QuadPart - g_fw.t0;
+            return g_fw.dev_word
+                 + (int64_t)((double)ticks * (double)g_fw.rate * 0.05
+                             / (double)g_fw.qpf.QuadPart);
+        }
+        return g_fw.dev_word;
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    int64_t ticks = now.QuadPart - g_fw.t0;
+    return g_fw.dev_word
+         + (int64_t)((double)ticks * (double)g_fw.rate
+                     / (double)g_fw.qpf.QuadPart);
+}
+
+/* the live device word, frozen at the frontier when the queue is dry.
+ * Also completes every tracked header whose span the word has covered
+ * (the real device does this asynchronously). */
+static int64_t fw_pos_samples(void) {
+    int64_t s = fw_word_now();
+    if (s < 0) s = 0;
+    /* the counting quirk must report the INFLATED word (the
+     * frontier clamp is honest-DAC behavior; a counting driver counts
+     * silence it never played). All other modes keep the clamp. */
+    if (!(g_fw.paused && g_fw.quirk == 1)) {
+        if (s > g_fw.dev_total) s = g_fw.dev_total;
+    }
+    for (int i = 0; i < g_fw.hdr_n; i++) {
+        if (g_fw.hdr[i].h && s >= g_fw.hdr[i].dev_b) {
+            g_fw.hdr[i].h->dwFlags |= WHDR_DONE;
+            g_fw.hdr[i].h = NULL;
+        }
+    }
+    return s;
+}
+
+/* RIG FIDELITY: a real waveOut driver completes
+ * headers ASYNCHRONOUSLY as their span plays -- the DONE flag just
+ * appears. FakeWave only completed them inside GetPosition calls, so
+ * in MUSIC mode (audio-only: nobody else polls GetPosition while the
+ * fill loop sits in its free-header wait) every wait stalled to its
+ * 3000ms cap and mp3 playback ran many times too slow under the rig --
+ * a rig artifact, not a player bug (real Windows never behaves this
+ * way). This 10ms ticker completes tracked headers on the true word
+ * exactly like the real driver would. */
+static DWORD WINAPI fw_tick_proc(LPVOID p) {
+    (void)p;
+    while (g_fw.tick_run) {
+        Sleep(10);
+        if (!g_fw.tick_run) break;
+        EnterCriticalSection(&g_fw.cs);
+        fw_pos_samples();
+        LeaveCriticalSection(&g_fw.cs);
+    }
+    return 0;
+}
+
+static MMRESULT fw_waveOutOpen(LPHWAVEOUT ph, UINT dev,
+                               LPCWAVEFORMATEX pwfx, DWORD_PTR cb,
+                               DWORD_PTR inst, DWORD fdw) {
+    fw_init_once();
+    if (!g_fw.on) {
+        if (!g_fw.r_open) return MMSYSERR_NODRIVER;
+        return g_fw.r_open(ph, dev, pwfx, cb, inst, fdw);
+    }
+    if (!ph || !pwfx) return MMSYSERR_INVALPARAM;
+    EnterCriticalSection(&g_fw.cs);
+    g_fw.rate = pwfx->nSamplesPerSec ? pwfx->nSamplesPerSec : 48000;
+    g_fw.ch = pwfx->nChannels ? pwfx->nChannels : 2;
+    g_fw.ba = pwfx->nBlockAlign ? pwfx->nBlockAlign : g_fw.ch * 2;
+    g_fw.paused = 0;
+    g_fw.dev_word = 0;
+    g_fw.dev_total = 0;
+    QueryPerformanceCounter((LARGE_INTEGER *)&g_fw.t0);
+    *ph = (HWAVEOUT)g_fw.hfake;
+    LeaveCriticalSection(&g_fw.cs);
+    /* start the async DONE ticker for this device generation */
+    InterlockedExchange(&g_fw.tick_run, 1);
+    g_fw.tick_thread = CreateThread(NULL, 0, fw_tick_proc, NULL, 0, NULL);
+    ZLOG("FakeWave: open rate=%d ch=%d ba=%d", g_fw.rate, g_fw.ch,
+         g_fw.ba);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutClose(HWAVEOUT h) {
+    if (!fw_active()) return g_fw.r_close ? g_fw.r_close(h)
+                                          : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    if (g_fw.tick_thread) {
+        InterlockedExchange(&g_fw.tick_run, 0);
+        WaitForSingleObject(g_fw.tick_thread, 2000);
+        CloseHandle(g_fw.tick_thread);
+        g_fw.tick_thread = NULL;
+    }
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutPrepareHeader(HWAVEOUT h, LPWAVEHDR p, UINT s) {
+    if (!fw_active()) return g_fw.r_prep ? g_fw.r_prep(h, p, s)
+                                         : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    if (p) p->dwFlags |= WHDR_PREPARED;
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutUnprepareHeader(HWAVEOUT h, LPWAVEHDR p, UINT s) {
+    if (!fw_active()) return g_fw.r_unprep ? g_fw.r_unprep(h, p, s)
+                                           : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    if (p) {
+        p->dwFlags &= ~WHDR_PREPARED;
+        /* RIG FIDELITY. Real winmm's reuse contract:
+         * a header that was unprepared+reprepared but NOT resubmitted
+         * reads WHDR_DONE CLEAR (the player's own seek-straddle idiom
+         * depends on it -- the staged wait's "prepared but never
+         * written" comment; the field log's q=1 after a mid-drain
+         * seek's waveOutReset proves it on real hardware: the reset
+         * only completes QUEUED headers). FakeWave kept the stale
+         * DONE bit across the unprepare/prepare pair, so every
+         * prepared-unwritten header looked instantly complete and
+ * the rig could NEVER burn the staged wait -- the 
+ * "~2s before the end" seek-freeze class was invisible
+         * to every battery run. Clearing DONE here makes the fake
+ * device's completion semantics faithful; the / 
+         * machinery is unchanged. */
+        p->dwFlags &= ~WHDR_DONE;
+        EnterCriticalSection(&g_fw.cs);
+        for (int i = 0; i < g_fw.hdr_n; i++)
+            if (g_fw.hdr[i].h == p) g_fw.hdr[i].h = NULL;
+        LeaveCriticalSection(&g_fw.cs);
+    }
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutWrite(HWAVEOUT h, LPWAVEHDR p, UINT s) {
+    if (!fw_active()) return g_fw.r_write ? g_fw.r_write(h, p, s)
+                                          : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake || !p) return MMSYSERR_INVALHANDLE;
+    EnterCriticalSection(&g_fw.cs);
+    int64_t span = (int64_t)p->dwBufferLength / g_fw.ba;
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    /* BRAN_FWDUMP=<file> -- append every submitted
+     * PCM buffer, tagged with its device-axis span, so the played
+     * stream can be reconstructed byte-exactly and A/B'd against the
+     * reference decode (the splice/desync ground truth). */
+    {
+        static FILE *s252_f = (FILE *)1;
+        if ((FILE *)s252_f == (FILE *)1) {
+            const char *dp = getenv("BRAN_FWDUMP");
+            s252_f = (dp && *dp) ? fopen(dp, "wb") : NULL;
+        }
+        if (s252_f && p->lpData && p->dwBufferLength > 0) {
+            int64_t s_a = g_fw.dev_total;
+            fwrite(&s_a, 8, 1, s252_f);
+            fwrite(&span, 8, 1, s252_f);
+            fwrite(p->lpData, 1, p->dwBufferLength, s252_f);
+            fflush(s252_f);
+        }
+    }
+#endif
+    /* DRY-RESUME semantics. If the queue was empty (the word
+     * sat at the frontier), this buffer starts playing NOW from the
+     * frozen word - not "instantly played because the wall clock ran
+     * during the dry period" (the old model handed the ledger a
+     * frontier-clamped dev_hint, mis-anchoring the device axis and
+     * tearing a ~125ms backward jump into the master clock at the
+     * fallback->entry seam: the post-seek reset storm). */
+    if (fw_word_now() >= g_fw.dev_total) {
+        g_fw.dev_word = g_fw.dev_total;
+        LARGE_INTEGER nw;
+        QueryPerformanceCounter(&nw);
+        g_fw.t0 = nw.QuadPart;
+    }
+    g_fw.dev_total += span;
+    p->dwFlags &= ~WHDR_DONE;
+    /* track for completion when the word covers its span */
+    {
+        int slot = -1;
+        for (int i = 0; i < 40; i++)
+            if (!g_fw.hdr[i].h) { slot = i; break; }
+        if (slot < 0 && g_fw.hdr_n < 40) slot = g_fw.hdr_n;
+        if (slot >= 0) {
+            if (slot >= g_fw.hdr_n) g_fw.hdr_n = slot + 1;
+            g_fw.hdr[slot].h = p;
+            g_fw.hdr[slot].dev_b = g_fw.dev_total;
+        }
+    }
+    LeaveCriticalSection(&g_fw.cs);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutReset(HWAVEOUT h) {
+    if (!fw_active()) return g_fw.r_reset ? g_fw.r_reset(h)
+                                          : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    EnterCriticalSection(&g_fw.cs);
+    /* S1150: BRAN_FWRESETMS=<ms> emulates a REAL DAC's reset
+     * cost (tens of ms inside the driver, holding every concurrent
+     * waveOut call). FakeWave's instant reset is the documented rig
+ * blind spot behind the drag-storm miss -- this knob restores
+     * the real-Windows race timing under wine. The sleep sits INSIDE
+     * the FW CS on purpose: waveOutGetPosition/waveOutWrite callers
+     * block exactly like they would on a real driver. */
+    {
+        static int rst_ms = -1;
+        if (rst_ms < 0) {
+            const char *e = getenv("BRAN_FWRESETMS");
+            rst_ms = (e && *e) ? atoi(e) : 0;
+            if (rst_ms < 0) rst_ms = 0;
+            if (rst_ms > 500) rst_ms = 500;
+        }
+        if (rst_ms > 0) Sleep((DWORD)rst_ms);
+    }
+    /* like the real reset: every queued buffer returns DONE, the word
+     * restarts at 0, the timeline restarts NOW (un-paused) */
+    for (int i = 0; i < g_fw.hdr_n; i++) {
+        if (g_fw.hdr[i].h) {
+            g_fw.hdr[i].h->dwFlags |= WHDR_DONE;
+            g_fw.hdr[i].h = NULL;
+        }
+    }
+    g_fw.hdr_n = 0;
+    g_fw.dev_total = 0;
+    g_fw.paused = 0;
+    g_fw.dev_word = 0;
+    QueryPerformanceCounter((LARGE_INTEGER *)&g_fw.t0);
+    LeaveCriticalSection(&g_fw.cs);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutPause(HWAVEOUT h) {
+    if (!fw_active()) return g_fw.r_pause ? g_fw.r_pause(h)
+                                          : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    EnterCriticalSection(&g_fw.cs);
+    if (!g_fw.paused) {
+        /* honest DAC: pause FREEZES the word at its current
+         * value; restart resumes pacing from that instant.
+ * quirk 1 (count): leave dev_word untouched -- the
+         * paused word keeps pacing via t0 (fw_word_now), exactly the
+         * misbehaving driver this mode emulates.
+ * (quirk 3 fidelity): re-origin t0 at the pause
+         * AFTER capturing dev_word, so the paused-branch creep counts
+         * from the PAUSE instant. The old code left t0 at the last
+         * reset/restart, so the "5%/s of creep" was 5% of
+         * (position + pause), not 5% of the pause: the drift carried a
+         * position-dependent baseline (0.28s at a 5s-position pause
+         * regardless of hold length), which made the sub-slack
+         * (honest-path) repro -- the actual on-box 0.2s skip class --
+         * unreachable on the rig and over-triggered the re-anchor
+         * everywhere else. Drift is now pause-proportional, matching
+         * the WASAPI creep the mode documents. */
+        if (g_fw.quirk != 1)
+            g_fw.dev_word = fw_word_now();
+        if (g_fw.quirk == 3)
+            QueryPerformanceCounter((LARGE_INTEGER *)&g_fw.t0);
+        if (g_fw.quirk == 4) {
+            /* the REAL on-box pause quirk, digitized
+             * "word delta 816 samples"). waveOutPause does not take
+             * effect at the command boundary -- the device plays on
+             * for ~one mix period (17ms / 816 samples at 48k) before
+             * the freeze, so the resume check measures word == W_p +
+             * 816. Mode 4 reproduces EXACTLY that: a one-shot creep
+             * of BRAN_FWCREEP (default 816) applied at the pause, then
+ * an honest freeze. delta > 8ms slack fires the 
+             * re-anchor on-box and on the rig -- the field path the
+             * honest fake-DAC could never drive (the rig's pause15
+ * "survived" every prior config because never
+             * fired). */
+            int64_t creep = 816;
+            {
+                static int creep_cfg = -1;
+                if (creep_cfg == -1) {
+                    const char *e = getenv("BRAN_FWCREEP");
+                    creep_cfg = (e && *e) ? atoi(e) : 816;
+                }
+                creep = creep_cfg;
+            }
+            g_fw.dev_word += creep;
+        }
+        g_fw.paused = 1;
+    }
+    LeaveCriticalSection(&g_fw.cs);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutRestart(HWAVEOUT h) {
+    if (!fw_active()) return g_fw.r_restart ? g_fw.r_restart(h)
+                                            : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    EnterCriticalSection(&g_fw.cs);
+    if (g_fw.paused) {
+        if (g_fw.quirk == 2) {
+            /* drop quirk: the endpoint reconfigured under us --
+             * the word resets to 0, every queued buffer is "done"
+             * (lost), and the device axis restarts from scratch. */
+            for (int i = 0; i < g_fw.hdr_n; i++) {
+                if (g_fw.hdr[i].h) {
+                    g_fw.hdr[i].h->dwFlags |= WHDR_DONE;
+                    g_fw.hdr[i].h = NULL;
+                }
+            }
+            g_fw.hdr_n = 0;
+            g_fw.dev_total = 0;
+            g_fw.dev_word = 0;
+        } else {
+            /* honest + count + drift: capture whatever the word reads
+             * NOW (frozen value, counted span, or drifted span) and
+             * resume pacing from this instant. */
+            g_fw.dev_word = fw_word_now();
+        }
+        QueryPerformanceCounter((LARGE_INTEGER *)&g_fw.t0);
+        g_fw.paused = 0;
+    }
+    LeaveCriticalSection(&g_fw.cs);
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutGetPosition(HWAVEOUT h, LPMMTIME pm, UINT s) {
+    if (!fw_active()) return g_fw.r_getpos ? g_fw.r_getpos(h, pm, s)
+                                           : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake || !pm) return MMSYSERR_INVALHANDLE;
+    EnterCriticalSection(&g_fw.cs);
+    int64_t pos = fw_pos_samples();
+    LeaveCriticalSection(&g_fw.cs);
+    if (pm->wType == TIME_SAMPLES) {
+        pm->u.sample = (LONG)pos;
+    } else if (pm->wType == TIME_BYTES) {
+        pm->u.cb = (DWORD)(pos * g_fw.ba);
+    } else if (pm->wType == TIME_MS) {
+        pm->u.ms = (DWORD)(pos * 1000 / (g_fw.rate ? g_fw.rate : 48000));
+    } else {
+        pm->wType = TIME_SAMPLES;
+        pm->u.sample = (LONG)pos;
+    }
+    return MMSYSERR_NOERROR;
+}
+static MMRESULT fw_waveOutSetVolume(HWAVEOUT h, DWORD v) {
+    if (!fw_active()) return g_fw.r_setvol ? g_fw.r_setvol(h, v)
+                                           : MMSYSERR_INVALHANDLE;
+    if (h != (HWAVEOUT)g_fw.hfake) return MMSYSERR_INVALHANDLE;
+    return MMSYSERR_NOERROR;
+}
+
+/* ==========================================================================
+ * ---- Autotest: a WM_TIMER-driven UI script (BRAN_AUTOTEST) ----------
+ * --------------------------------------------------------------------------
+ * BRAN_AUTOTEST=<prefix> enables; BRAN_AT_SCRIPT=<t:op,t:op,...> is the
+ * timeline (t in ms since the window came up):
+ *   shot     capture the client area to <prefix>_<n>.bmp (24bpp BI_RGB,
+ *            rows written bottom-up - readable everywhere)
+ *   kX       post a WM_KEYDOWN+WM_KEYUP for virtual key X (hex, e.g.
+ *            k53 = 'S', k20 = Space, kBE = '>' OEM key, k1B = Esc)
+ *   sX       post WM_KEYDOWN with the shift flag for VK_SHIFT+'X' pairs
+ *            is not needed: the player reads Shift+< via GetKeyState
+ *   c x y    post WM_LBUTTONDOWN+UP at client (x, y)
+ *   fs       post the fullscreen toggle key (VK_RETURN, F11-class)
+ *   quit     post WM_CLOSE (the run ends)
+ * Everything runs on the UI thread inside the 15ms animation timer, so
+ * included.                                                            */
+static char g_at_script_fwd_marker; /* g_at_prefix fwd-declared earlier */
+static char g_at_script[8192];   /* 2048 truncated long stress scripts mid-event (the storm
+                                   * test lost its quit + tail shots silently) */
+static int  g_at_on = 0;
+static DWORD g_at_t0 = 0;
+static int  g_at_shot = 0;
+
+typedef struct { DWORD t; int op; int a, b; int op2, op3; } at_ev_t;
+#define AT_SHOT 1
+#define AT_KEY  2
+#define AT_CLICK 3
+#define AT_QUIT 4
+/* multi-monitor test ops:
+ *   mv x y [w h]  move the window (SetWindowPos, no resize when w/h
+ *                 omitted) -- places the window onto another monitor
+ *   mx             maximize (WM_SYSCOMMAND SC_MAXIMIZE)
+ *   mr             restore (WM_SYSCOMMAND SC_RESTORE)
+ *   mo             log the monitor banner (EnumDisplayMonitors rects)
+ *   xfs            enter/leave fullscreen via ToggleFullscreen() so the
+ *                 multi-monitor placement is exercisable from scripts */
+#define AT_FS   5
+#define AT_KDOWN 6
+#define AT_KUP  7
+#define AT_MOVE 8
+#define AT_MAX  9
+#define AT_REST 10
+#define AT_MON  11
+#define AT_FSX  12
+/*
+ * (ExportWav on the UI thread; the A/B byte-compare gate for the
+ * streaming vs inline Opus decode). */
+#define AT_EXPORT 18
+/* window rect log (maximize/monitor containment checks) */
+#define AT_WRECT 16
+/* F79: "ht x y" -- log WM_NCHITTEST's answer for client
+ * point (x,y) on the REAL player (the bug-2 repro: the top title-bar
+ * strip must answer HTCAPTION when zoomed, not HTTOP). */
+#define AT_HT 30
+/* F79: "fdrag dx dy steps ms" -- the FAST synthetic drag
+ * (per-step interval ms, default 16 = one 60Hz frame): the 
+ * drag stepped at 100ms; a real hand resizing with the mouse moves
+ * the border EVERY frame -- the F79c painter-wait regime is what
+ * that cadence exercises. */
+#define AT_FDRAG 29
+/* scrub-preview tests: raw mouse stream (down/move/up) so*/
+#define AT_MDOWN 13
+#define AT_MMOVE 14
+#define AT_MUP   15
+/* "oN" -- open the Nth path of BRAN_AT_OPEN
+ * (OpenMediaFile: menu Open / drag-drop / playlist replay). This is
+ * the load-over-load swap repro op: boot with file A on the command
+ * dropping a new file on the running player. */
+#define AT_OPEN 17
+#define AT_PLW 46  /* rig: "plw" -- open the
+                      .branpl creation wizard (Ctrl+M's real path) on
+                      the UI thread.  Rig build only. */
+/* "sN" -- direct seek to absolute sample position N
+ * through the REAL seekbar path (SeekCommit + VideoSnapSeek +
+ * clock-hold release, on the UI thread inside the autotest timer --
+ * (392/900 x, 12.2%, 35.8% ...), which the number keys (10% steps)
+ * cannot express. The MP3 splice / MP4 desync repro scripts replay
+ * the EXACT field seek sequences with this op. */
+#define AT_SEEK  19
+/*
+ * (VK_SPACE on the UI thread), so scripts can park the player at the
+ * pause points the pause-at-end matrix needs: pause ~2s before EOF,
+ * pause-then-seek-to-end, unpause-at-end. */
+#define AT_PAUSE 20
+/* "dk" <hex> -- post a key to the ERROR DIALOG window
+ * (FindWindowW, not the main hwnd): the dialog owns keyboard focus
+ * while modal, so Enter/Escape (IsDialogMessage semantics) can only be
+ * driven by targeting it directly. Rig-only verification op. */
+#define AT_DKEY 21
+#define AT_TBMSG 22   /* rig: post TaskbarButtonCreated */
+#define AT_DMOVE 23   /* rig: dialog mouse move (Okay hover) */
+#define AT_AUDIOTRACK 24 /* "au N" -- select audio row N */
+#define AT_SUBTRACK 25   /* "sub N" -- select sub row N (0=Off) */
+#define AT_FAULT 31  /* rig: "fault" -- deliberate null
+                      * READ on the UI thread: the crash window's
+                      * verification op (the release SEH filter must
+                      * write the crash log and show the themed error
+                      * dialog whose Okay terminates).  Runs ONLY when
+                      * BRAN_AUTOTEST is set (the whole AT engine is
+                      * rig-gated by construction); the shipped exe
+                      * carries it inert. */
+#define AT_FORCEX 32 /* rig: "fx" -- synthesize the
+                      * REAL Ctrl+Shift+X chord (keybd_event: genuine
+                      * async key state, the GetKeyState tests in
+                      * HandleKeyDown see the modifiers held); the
+                      * log + window + Okay-terminates. */
+#define AT_ERRBIG 33 /* rig: "errbig" -- a BIG refusal
+                      * message (~30 wrapped lines) through the REAL
+                      * bp_error_dialog2 fatal path (zero risk to the
+                      * process: it is the same window the crash shows,
+                      * just with a synthetic text -- the rig verifies
+ * the auto-height: the window must GROW
+                      * in y to fit the text, owner attached + disabled,
+                      * no cutoff).  Rig build only. */
+#define AT_WMENUCTRL 34 /* rig: "wm [x y]" -- post
+                         * WM_CONTEXTMENU (the right-click's message
+                         * route) at the title bar; the handler's ZLOG
+                         * echo proves the route + the greying inputs.
+                         * Rig build only. */
+#define AT_WMENUVKEY 35 /* rig: "wkv" -- post
+                         * WM_SYSCOMMAND SC_KEYMENU (the Space-bar
+                         * title-bar menu route).  Rig build only. */
+#define AT_ALTDOWN 36  /* rig: "kalt" -- keybd_event
+                         * Alt DOWN (held).  With "aspace" after it
+                         * the OS makes the real Alt+Space chain:
+                         * WM_SYSKEYDOWN(VK_MENU) ->
+                         * WM_SYSKEYDOWN(VK_SPACE) -> TranslateMessage
+                         * -> WM_SYSCHAR(' ').  Rig build only. */
+#define AT_ALTUP 37    /* rig: "kaltup" -- Alt UP. */
+#define AT_ASPACE 38   /* rig: "aspace" -- Space
+                         * down+up while Alt is held = the physical
+                         * Alt+Space.  Rig build only. */
+#define AT_WMCLEAR 42 /* rig: "wmclear" -- drop
+                         * the rig-armed g_wmenu_live (the mkey lane's
+                         * teardown; under AUTOTEST the bypass keeps
+                         * it armed for the contract queries). */
+#define AT_MKEY 41     /* rig: "mkey C" -- post
+                         * WM_MENUCHAR(char, MF_POPUP) to the owner,
+                         * the exact contract the menu's modal
+                         * keyboard loop sends when a key matches no
+                         * accelerator.  Rig build only. */
+#define AT_WMHOLD 40   /* rig: "wmhold [x y]" -- the
+                         * visual-hold window-menu open (the real
+                         * modal loop, no bypass; the external harness
+                         * photographs it).  Rig build only. */
+#define AT_RCLICK 39   /* rig: "rclick x y" -- a REAL
+                         * right click (mouse_event down+up) at
+                         * client (x,y) -- drives WM_CONTEXTMENU
+                         * exactly like a hand, wherever the point
+                         * lands.  Rig build only. */
+#define AT_SCAN 26   /* F60 rig: "sc" -- dump the subtitle
+                      * presence-transition counter (the resize-flash
+                      * metric: consecutive paints where live subtitle
+                      * ink went ON->OFF or OFF->ON while a cue is
+                      * active).  Zero ON->OFF->ON pairs at a window
+                      * size change = no flash.  The counter is
+                      * maintained paint-side by the scan hook in
+                      * sub_paint_ass (ink presence per paint, under
+                      * the shared lock), independent of the engine's
+                      * own flicker probe (engine raster-side). */
+#define AT_DUMP 27   /* F61: "dp" -- dump the overlay DIB
+                        (engine-composed pixels, pre-stretch: the
+                        cross-size text-parity probe reads THESE, so
+                        a difference between window sizes in the
+                        scaled window pixels can be attributed to the
+                        painter's resample vs the engine's raster). */
+#define AT_DRAG 28   /* F67a: "drag dx dy [steps]" -- a REAL
+                        modal resize drag: WM_NCLBUTTONDOWN on the
+                        bottom-right resize edge, per-step
+                        WM_MOUSEMOVEs, then WM_LBUTTONUP.  Every rig
+ since scripted resizes with SetWindowPos
+                        ("mv") -- which never enters the WM_ENTERSIZEMOVE
+                        reported for 3+ versions was structurally
+                        untestable (the rig's "no freeze" verdicts were
+                        measuring a different code path than the
+                        DefWindowProc modal sequence. */
+#define AT_WMMV 43  /* rig: "wmv" -- the SC_MOVE
+                        cursor-park contract probe.  Posts the REAL
+                        WM_SYSCOMMAND(SC_MOVE) the window menu's Move
+                        row sends (DefWindowProc parks the pointer at
+                        the top edge, ENTERSIZEMOVE re-parks it 6px
+                        down mid-title), reads the cursor back, logs
+                        the before/after window rect + the pointer
+                        position, then releases with an Esc keypress
+                        (the loop's cancel) so the run continues.
+                        Rig build only.  The verdicts live in
+                        s108_featrig_v14292.sh. */
+#define AT_WGLYPH 44 /* rig: "wglyph" -- the owner-
+                        draw glyph cell dump: paints the SAME
+                        bp_wmenu_glyph call the menu rows use onto a
+                        memory DC (the exact DRAWITEM geometry, the
+                        exact pen), then scans the glyph pixels and
+                        logs each row's bbox + width/height.  The
+                        maximize cell must read a SQUARE 11x11 ring
+ (the /91 typo drew a tall slanted
+                        slab: bottom arg said CX not CY).  Rig
+                        build only.
+ the contract is the slim
+                        minimize-length box + the six new main
+                        cells (see the op body). */
+#define AT_WCMD   45 /* rig: "wcmd N" -- run
+                        bp_wmenu_command(row N) DIRECTLY, the exact
+                        call a menu pick makes after TrackPopupMenu
+ returns (the same discipline as the 
+                        wmv lane: under AUTOTEST the modal loop is
+                        bypassed, so the mkey lanes prove the
+                        WM_MENUCHAR CONTRACT while wcmd proves the
+                        COMMAND path).  Rig build only. */
+static at_ev_t g_at_ev[512];
+static int g_at_n = 0;
+static int g_at_i = 0;
+static char g_at_open[8][1024];
+static int g_at_open_n = 0;
+/* DIAG: UI-pump liveness ping gate (BRAN_UIPING=1, lazy getenv
+ * on the first WM_TIMER). See the WM_TIMER ping block. */
+static int g_uiping_on = 0;
+
+static void at_parse(void) {
+    const char *s = getenv("BRAN_AT_SCRIPT");
+    if (!s || !*s) s = "2000:shot,9000:quit";
+    g_at_n = 0;
+    DWORD t = 0;
+    int k = 0;
+    while (s[k] && g_at_n < 512) {
+        /* tolerate spaces between events ("t:op, t:op") --
+         * the old parser broke out of the whole timeline at the first
+         * space-after-comma and silently dropped every later event
+         * (a storm script lost its quit; the run ended only at the
+         * harness timeout). */
+        while (s[k] == ' ') k++;
+        if (!s[k]) break;
+        /* time */
+        DWORD v = 0;
+        while (s[k] >= '0' && s[k] <= '9')
+            v = v * 10 + (DWORD)(s[k++] - '0');
+        t = v;
+        while (s[k] == ' ') k++;
+        if (s[k] != ':') break;
+        k++;
+        while (s[k] == ' ') k++;
+        at_ev_t *e = &g_at_ev[g_at_n];
+        e->t = t; e->a = e->b = 0;
+        if (!strncmp(s + k, "shot", 4)) { e->op = AT_SHOT; k += 4; }
+        else if (!strncmp(s + k, "quit", 4)) { e->op = AT_QUIT; k += 4; }
+        else if (!strncmp(s + k, "exp", 3)) { e->op = AT_EXPORT; k += 3; }
+        else if (!strncmp(s + k, "fs", 2)) { e->op = AT_FS; k += 2; }
+        else if (!strncmp(s + k, "au", 2)) {
+            /* "au N" -- open the audio menu if needed and
+             * select row N (the exact path a mouse click drives). */
+            e->op = AT_AUDIOTRACK; k += 2;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+        }
+        else if (!strncmp(s + k, "sub", 3)) {
+            /* "sub N" -- the caption menu's row N
+             * (0 = Off, 1.. = the track rows). */
+            e->op = AT_SUBTRACK; k += 3;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+        }
+        else if (!strncmp(s + k, "fault", 5)) {
+            /* the crash-window verification op. */
+            e->op = AT_FAULT; k += 5;
+        }
+        else if (s[k] == 'f' && s[k + 1] == 'x') {
+            /* the Ctrl+Shift+X force-terminate op. */
+            e->op = AT_FORCEX; k += 2;
+        }
+        else if (!strncmp(s + k, "errbig", 6)) {
+            /* the auto-height verification op. */
+            e->op = AT_ERRBIG; k += 6;
+        }
+        else if (s[k] == 's' && s[k + 1] == 'c') {
+            /* F60: "sc" -- dump the paint-side presence
+             * transition counter.  Must run BEFORE the "sN" seek
+             * branch (that one requires a digit after 's'; "sc"
+             * carries 'c' -- a strncmp guard here, the digit test
+             * below cannot eat it). */
+            e->op = AT_SCAN; k += 2;
+        }
+        else if (s[k] == 'd' && s[k + 1] == 'p') {
+            /* F61: "dp" -- dump the overlay DIB (engine-
+             * composed pixels).  The 'd'/'dn'/'dm' branches require a
+             * space after the op letters; "dp" has none, so this
+             * guard must also come first. */
+            e->op = AT_DUMP; k += 2;
+        }
+        else if (!strncmp(s + k, "kaltup", 6)) {
+            /* Alt release. BEFORE "kalt"
+             * (longest match first). */
+            e->op = AT_ALTUP; k += 6;
+        }
+        else if (!strncmp(s + k, "kalt", 4)) {
+            /* Alt press (held). */
+            e->op = AT_ALTDOWN; k += 4;
+        }
+        else if (!strncmp(s + k, "aspace", 6)) {
+            /* Space press+release (Alt held by a
+             * prior "kalt" = the REAL Alt+Space chord). */
+            e->op = AT_ASPACE; k += 6;
+        }
+        else if (!strncmp(s + k, "rclick ", 7)) {
+            /* a REAL right click at client (x,y). */
+            e->op = AT_RCLICK; k += 7;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+            while (s[k] == ' ' || s[k] == ',') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;
+        }
+        else if (!strncmp(s + k, "wkv", 3)) {
+            /* rig: the keyboard route probe. BEFORE
+             * the "wm" branch on parser discipline (longest match
+             * first; "wkv" does not actually collide with "wm" --
+             * different second letter -- but the guard keeps every
+             * future w-prefixed op safe). */
+            e->op = AT_WMENUVKEY; k += 3;
+        }
+        else if (!strncmp(s + k, "wmclear", 7)) {
+            e->op = AT_WMCLEAR; k += 7;
+        }
+        else if (!strncmp(s + k, "wmv", 3)) {
+            /* rig: the SC_MOVE cursor-park probe. */
+            e->op = AT_WMMV; k += 3;
+        }
+        else if (!strncmp(s + k, "wglyph", 6)) {
+            /* rig: the glyph-cell geometry dump. */
+            e->op = AT_WGLYPH; k += 6;
+        }
+        else if (!strncmp(s + k, "wcmd ", 5)) {
+            /* rig: run one menu command row
+             * directly (see AT_WCMD).  "wcmd N" -- N is the row. */
+            e->op = AT_WCMD; k += 5;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+        }
+        else if (!strncmp(s + k, "mkey ", 5)) {
+            /* the mnemonic key probe -- the char
+             * after the space (letter or digit). */
+            e->op = AT_MKEY; k += 5;
+            while (s[k] == ' ') k++;
+            e->a = (int)(unsigned char)s[k];
+            if (s[k]) k++;
+        }
+        else if (!strncmp(s + k, "wmhold", 6)) {
+            /* rig: the VISUAL HOLD -- open the menu
+             * with the real modal loop (no bypass), for the external
+             * screenshot harness.  "wmhold [x y]" client point.
+ * "wmhold x y k=abc..." -- the letters
+             * after k= are driven as WM_MENUCHAR posts from the
+             * helper thread WHILE the modal loop runs (the loop
+             * owns the thread; the AT pump is dead inside it, so
+             * the keys must arrive from outside -- exactly like a
+             * hand typing while the menu is open). */
+            e->op = AT_WMHOLD; k += 6;
+            e->a = 0; e->b = 0;
+            while (s[k] == ' ') k++;
+            if (s[k] >= '0' && s[k] <= '9') {
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->a = (int)v;
+                while (s[k] == ' ' || s[k] == ',') k++;
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->b = (int)v;
+            }
+            if (s[k] == ' ' && (s[k+1] == 'k' || s[k+1] == 'K')
+                && s[k+2] == '=') {
+                k += 3;
+                int ki = 0;
+                while (ki < 15 && s[k] && s[k] != ',' && s[k] != ' ') {
+                    g_wmhold_keys[ki++] = s[k];
+                    k++;
+                }
+                g_wmhold_keys[ki] = 0;
+                g_wmhold_nkeys = ki;
+            }
+        }
+        else if (!strncmp(s + k, "wm", 2)) {
+            /* rig: the window-menu probe (see
+             * AT_WMENUCTRL).  "wm" or "wm x y".  BEFORE the "wr"
+             * branch below (different second letter, same guard
+             * discipline). */
+            e->op = AT_WMENUCTRL; k += 2;
+            e->a = 0; e->b = 0;
+            while (s[k] == ' ') k++;
+            if (s[k] >= '0' && s[k] <= '9') {
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->a = (int)v;
+                while (s[k] == ' ' || s[k] == ',') k++;
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->b = (int)v;
+            }
+        }
+        else if (!strncmp(s + k, "ht ", 3)) {
+            e->op = AT_HT; k += 3;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;
+        } else if (!strncmp(s + k, "fdrag", 5)) {
+            e->op = AT_FDRAG; k += 5;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;    /* dx */
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;    /* dy */
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->op2 = (int)v;  /* steps */
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->op3 = (int)v;  /* step ms */
+        }
+        else if (!strncmp(s + k, "drag ", 5)) {
+            /* F67a: "drag dx dy [steps]" -- a REAL modal
+             * resize drag through the bottom-right edge (see the
+             * AT_DRAG case below).  dx/dy = how far the corner moves
+             * (negative shrinks the window); steps = WM_MOUSEMOVE
+             * steps the corner takes (default 10; each step is
+             * ~100ms of real wall time, the human-drag cadence).
+             * MUST come before the 'd' hex-key branch. */
+            e->op = AT_DRAG; k += 5;
+            while (s[k] == ' ') k++;
+            int sign = 1;
+            if (s[k] == '-') { sign = -1; k++; }
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = sign * (int)v;
+            while (s[k] == ' ' || s[k] == ',') k++;
+            sign = 1;
+            if (s[k] == '-') { sign = -1; k++; }
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = sign * (int)v;
+            e->op2 = 0;
+            while (s[k] == ' ' || s[k] == ',') k++;
+            if (s[k] >= '0' && s[k] <= '9') {
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->op2 = (int)v;
+            }
+            if (e->op2 <= 0) e->op2 = 10;
+        }
+        else if (s[k] == 's' && s[k + 1] >= '0' && s[k + 1] <= '9') {
+            /* direct absolute-position seek (field-log replay) */
+            e->op = AT_SEEK;
+            k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+        }
+        else if (!strncmp(s + k, "dn ", 3) ||
+                   !strncmp(s + k, "mm ", 3) ||
+                   !strncmp(s + k, "up ", 3)) {
+            /* raw mouse stream for drag tests. MUST be checked
+             * BEFORE the k/d/u hex-key branch -- 'd' would eat
+             * "dn 500" as keydown-0 and abort the parse on 'n'. */
+            e->op = (s[k] == 'd') ? AT_MDOWN
+                  : (s[k] == 'm') ? AT_MMOVE : AT_MUP;
+            k += 3;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+            if (s[k] == ',' || s[k] == ' ') k++;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;
+        }
+        else if (!strncmp(s + k, "dm ", 3)) {
+            /* rig: "dm x y" -- post WM_MOUSEMOVE to the ERROR
+             * DIALOG's Okay button (button-local coords).  Drives the
+ * gradual-glow ramp from the script timeline: dm at
+             * t, shots at t+50 / t+200 / t+400 catch the ramp mid-flight
+             * and settled. */
+            e->op = AT_DMOVE; k += 3;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+            if (s[k] == ',' || s[k] == ' ') k++;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;
+        }
+        else if (s[k] == 'k' || s[k] == 'd' || s[k] == 'u') {
+            e->op = (s[k] == 'k') ? AT_KEY
+                  : (s[k] == 'd') ? AT_KDOWN : AT_KUP;
+            k++;
+            v = 0;
+            while ((s[k] >= '0' && s[k] <= '9') ||
+                   (s[k] >= 'A' && s[k] <= 'F') ||
+                   (s[k] >= 'a' && s[k] <= 'f')) {
+                int d = (s[k] >= '0' && s[k] <= '9') ? s[k] - '0'
+                     : (s[k] >= 'a') ? s[k] - 'a' + 10 : s[k] - 'A' + 10;
+                v = v * 16 + (DWORD)d;
+                k++;
+            }
+            e->a = (int)v;
+        } else if (s[k] == 'c') {
+            e->op = AT_CLICK;
+            k++;
+            while (s[k] == ' ') k++;   /* "c x y" and "cx,y" both parse */
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+            if (s[k] == ',' || s[k] == ' ') k++;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;
+        } else if (!strncmp(s + k, "mv", 2)) {
+            /* "mv x y w h" -- w/h optional (0 = keep size) */
+            e->op = AT_MOVE; k += 2;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+            while (s[k] == ' ' || s[k] == ',') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->b = (int)v;
+            e->op2 = e->op3 = 0;
+            /* rig fix: CONSUME the y/w separator before
+             * the digit test.  The old loop broke with s[k] still ON
+             * the separator whenever w followed ("mv 60 40 480 340"
+             * parsed as 0x0) -- the w/h branch was unreachable dead
+ * code since; nothing had ever scripted a resize. */
+            while (s[k] == ' ' || s[k] == ',') k++;
+            if (s[k] >= '0' && s[k] <= '9') {
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->op2 = (int)v;
+                while (s[k] == ' ') k++;
+                v = 0;
+                while (s[k] >= '0' && s[k] <= '9')
+                    v = v * 10 + (DWORD)(s[k++] - '0');
+                e->op3 = (int)v;
+            }
+        } else if (!strncmp(s + k, "tb", 2)) {
+            /* rig: post the registered TaskbarButtonCreated
+             * message -- wine's shell never delivers it, so the thumbbar
+ * code path (create + the visibility gate) is otherwise
+             * unreachable under the rig.  Real Windows delivers the
+             * message itself; this op only simulates it. */
+            e->op = AT_TBMSG; k += 2;
+        } else if (!strncmp(s + k, "mx", 2)) {
+            e->op = AT_MAX; k += 2;
+        } else if (!strncmp(s + k, "mr", 2)) {
+            e->op = AT_REST; k += 2;
+        } else if (!strncmp(s + k, "mo", 2)) {
+            e->op = AT_MON; k += 2;
+        } else if (!strncmp(s + k, "wr", 2)) {
+            /* log the current window rect + zoomed state (the
+             * maximize-rig containment assertion reads this) */
+            e->op = AT_WRECT; k += 2;
+        } else if (!strncmp(s + k, "xfs", 3)) {
+            /* named "xfs" not "fsx" -- the parser's "fs" branch
+             * (fullscreen RETURN key) is checked FIRST and would eat
+             * the prefix then abort the whole parse on the trailing
+             * char, silently dropping every later event. */
+            e->op = AT_FSX; k += 3;
+        } else if (!strncmp(s + k, "pp", 2)) {
+            /* pause toggle (VK_SPACE through the key path) */
+            e->op = AT_PAUSE; k += 2;
+        } else if (!strncmp(s + k, "dk", 2)) {
+            /* key -> the modal error dialog */
+            e->op = AT_DKEY; k += 2;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;   /* decimal key code */
+        } else if (!strncmp(s + k, "plw", 3)) {
+            /* the wizard opener */
+            e->op = AT_PLW; k += 3;
+        } else if (s[k] == 'o') {
+            /* "oN" -- swap to the Nth BRAN_AT_OPEN path. 'o'
+             * collides with nothing (no op starts with 'o'; "mo" is
+             * matched by its own strncmp branch above). */
+            e->op = AT_OPEN; k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+        } else break;
+        g_at_n++;
+        while (s[k] == ' ') k++;
+        if (s[k] == ',') k++;
+        else break;
+    }
+    /* the swap-path table. BRAN_AT_OPEN="p0;p1;..." (absolute
+     * UTF-8 paths, ;-separated, max 8). */
+    {
+        const char *ao = getenv("BRAN_AT_OPEN");
+        g_at_open_n = 0;
+        if (ao && *ao) {
+            int ai = 0;
+            while (ao[ai] && g_at_open_n < 8) {
+                int wi = 0;
+                while (ao[ai] && ao[ai] != ';' && wi < 1023)
+                    g_at_open[g_at_open_n][wi++] = ao[ai++];
+                g_at_open[g_at_open_n][wi] = 0;
+                if (ao[ai] == ';') ai++;
+                if (wi > 0) g_at_open_n++;
+                else break;
+            }
+        }
+        ZLOG("autotest: %d open-paths (BRAN_AT_OPEN)", g_at_open_n);
+    }
+    /* events must be time-sorted (stable for equal t) */
+    for (int i = 1; i < g_at_n; i++)
+        for (int j = i; j > 0 && g_at_ev[j-1].t > g_at_ev[j].t; j--) {
+            at_ev_t tmp = g_at_ev[j-1];
+            g_at_ev[j-1] = g_at_ev[j];
+            g_at_ev[j] = tmp;
+        }
+    ZLOG("autotest: parsed %d events (last t=%lums)",
+         g_at_n, g_at_n ? (unsigned long)g_at_ev[g_at_n-1].t : 0UL);
+}
+
+static void at_capture(HWND hwnd) {
+    /* rig support: BRAN_AT_SCREENSHOT captures the whole SCREEN
+ * (GetDC(NULL)) instead of the window's own surface -- the 
+     * dialog verification needs the MODAL DIALOG pixels, and a dialog
+     * is a separate top-level window whose surface never appears in a
+     * window-DC BitBlt under wine's per-window surfaces. */
+    int full = 0;
+    {
+        static int s_full = -1;
+        if (s_full < 0) {
+            const char *e = getenv("BRAN_AT_SCREENSHOT");
+            /* "0" is FALSE -- the same convention as every other
+             * BRAN_* knob (a bare non-empty check read "0" as true, so
+             * a run could never opt back into the client capture). */
+            s_full = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+        }
+        full = s_full;
+    }
+    RECT rc;
+    int w, h;
+    if (full) {
+        w = GetSystemMetrics(SM_CXSCREEN);
+        h = GetSystemMetrics(SM_CYSCREEN);
+    } else {
+        GetClientRect(hwnd, &rc);
+        w = rc.right - rc.left;
+        h = rc.bottom - rc.top;
+    }
+    if (w <= 0 || h <= 0) return;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;          /* top-down DIB */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HDC wnd = full ? GetDC(NULL) : GetDC(hwnd);
+    HDC mem = CreateCompatibleDC(wnd);
+    HBITMAP bm = CreateDIBSection(wnd, &bi, DIB_RGB_COLORS, &bits,
+                                  NULL, 0);
+    if (!bm || !bits) {
+        if (bm) DeleteObject(bm);
+        DeleteDC(mem);
+        ReleaseDC(hwnd, wnd);
+        return;
+    }
+    HBITMAP old = (HBITMAP)SelectObject(mem, bm);
+    BitBlt(mem, 0, 0, w, h, wnd, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    /* F60b: the rows are read from a TOP-DOWN DIB (biHeight
+     * = -h above), so they must be written TOP-DOWN too.  The old
+     * loop wrote them bottom-up against the positive biHeight header
+     * -- every rig BMP decoded 180-degree flipped, and every rig
+ * consumer (the e2e VLM check, the shot diff probes) had
+     * to un-flip first or read mirrored geometry.  The header is the
+     * ONLY thing that changed (positive biHeight stays: rows stored
+     * top-down + positive height = a normal bottom-up BMP reader
+     * presents it upright -- the double negation of the old form). */
+    char path[600];
+    snprintf(path, sizeof path, "%s_%03d.bmp", g_at_prefix,
+             ++g_at_shot);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        int rs = (w * 3 + 3) & ~3;
+        int data_sz = rs * h;
+        int file_hdr = 14;
+        int info_hdr = 40;
+        int pad = 0;
+        fputc('B', f); fputc('M', f);
+        fwrite(&(int){file_hdr + info_hdr + data_sz}, 4, 1, f);
+        fwrite(&(int){pad}, 4, 1, f);
+        fwrite(&(int){file_hdr + info_hdr}, 4, 1, f);
+        fwrite(&(int){info_hdr}, 4, 1, f);
+        fwrite(&w, 4, 1, f);
+        fwrite(&h, 4, 1, f);
+        fwrite(&(short){1}, 2, 1, f);
+        fwrite(&(short){24}, 2, 1, f);
+        fwrite(&(int){0}, 4, 1, f);        /* BI_RGB */
+        fwrite(&data_sz, 4, 1, f);
+        fwrite(&(int){2835}, 4, 1, f);     /* 72 dpi */
+        fwrite(&(int){2835}, 4, 1, f);
+        fwrite(&(int){0}, 4, 1, f);
+        fwrite(&(int){0}, 4, 1, f);
+        const uint8_t *px = (const uint8_t *)bits;
+        for (int y = 0; y < h; y++) {   /* F60b: top-down, the DIB is
+             biHeight=-h; the old bottom-up write + positive header
+             flipped every rig BMP 180 degrees */
+            for (int x = 0; x < w; x++) {
+                const uint8_t *p = px + (size_t)y * w * 4
+                                 + (size_t)x * 4;
+                fputc(p[0], f);   /* B */
+                fputc(p[1], f);   /* G */
+                fputc(p[2], f);   /* R */
+            }
+            for (int x = w * 3; x < rs; x++) fputc(0, f);
+        }
+        fclose(f);
+        ZLOG("autotest: shot %d -> %s (%dx%d)", g_at_shot, path, w, h);
+    }
+    DeleteObject(bm);   /* frees the DIB's bits (single owner!) */
+    DeleteDC(mem);
+    ReleaseDC(full ? NULL : hwnd, wnd);
+    /* rig probe: is the error dialog up, visible, where? */
+    {
+        HWND d = FindWindowW(L"BranPlayerErr", NULL);
+        if (d) {
+            RECT dr; GetWindowRect(d, &dr);
+            ZLOG("S293rig: dialog up visible=%d rect=(%ld,%ld %ldx%ld)",
+                 (int)IsWindowVisible(d), dr.left, dr.top,
+                 dr.right - dr.left, dr.bottom - dr.top);
+        } else {
+            ZLOG("S293rig: no BranPlayerErr window found");
+        }
+    }
+}
+
+/* real implementation via callback (needs file scope): */
+struct at_mon_snap { RECT rc; RECT work; BOOL primary; };
+static struct at_mon_snap g_at_mon[8];
+static int g_at_mon_n = 0;
+static BOOL CALLBACK at_mon_cb(HMONITOR mon, HDC dc, LPRECT r, LPARAM lp) {
+    (void)dc; (void)r;
+    if (g_at_mon_n >= 8) return FALSE;
+    MONITORINFO mi; mi.cbSize = sizeof mi;
+    if (GetMonitorInfoW(mon, &mi)) {
+        g_at_mon[g_at_mon_n].rc = mi.rcMonitor;
+        g_at_mon[g_at_mon_n].work = mi.rcWork;
+        g_at_mon[g_at_mon_n].primary =
+            (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
+        g_at_mon_n++;
+    }
+    return TRUE;
+}
+static void at_log_monitors(HWND hwnd) {
+    g_at_mon_n = 0;
+    EnumDisplayMonitors(NULL, NULL, at_mon_cb, 0);
+    for (int i = 0; i < g_at_mon_n; i++) {
+        RECT *r = &g_at_mon[i].rc, *wk = &g_at_mon[i].work;
+        ZLOG("[MON] #%d %s monitor rect=(%d,%d)-(%d,%d) work=(%d,%d)-(%d,%d)",
+             i, g_at_mon[i].primary ? "PRIMARY" : "        ",
+             (int)r->left, (int)r->top, (int)r->right, (int)r->bottom,
+             (int)wk->left, (int)wk->top, (int)wk->right, (int)wk->bottom);
+    }
+    if (hwnd) {
+        RECT wr; GetWindowRect(hwnd, &wr);
+        HMONITOR m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi; mi.cbSize = sizeof mi;
+        if (GetMonitorInfoW(m, &mi)) {
+            ZLOG("[MON] window rect=(%d,%d)-(%d,%d) nearest-monitor rect=(%d,%d)-(%d,%d) work=(%d,%d)-(%d,%d)",
+                 (int)wr.left, (int)wr.top, (int)wr.right, (int)wr.bottom,
+                 (int)mi.rcMonitor.left, (int)mi.rcMonitor.top,
+                 (int)mi.rcMonitor.right, (int)mi.rcMonitor.bottom,
+                 (int)mi.rcWork.left, (int)mi.rcWork.top,
+                 (int)mi.rcWork.right, (int)mi.rcWork.bottom);
+        }
+        ZLOG("[MON] IsZoomed=%d fullscreen=%d", (int)IsZoomed(hwnd),
+             (int)g_app.is_fullscreen);
+    }
+}
+static void at_log_monitors(HWND hwnd);
+static void at_tick(HWND hwnd) {
+    if (!g_at_on) return;
+    if (!g_at_t0) { g_at_t0 = GetTickCount(); at_parse(); }
+    static int s_f78_quit_pending = 0;   /* F78: quit posted
+        * from inside a drag pump -- re-assert at depth 1 (see the
+        * AT_QUIT case + the tail below) */
+    static int s_at_depth = 0;   /* F67a: the AT_DRAG case calls
+        at_tick re-entrantly so mid-drag shots fire at script time;
+        a nested AT_DRAG inside that would recurse forever -- skip it
+        (the outer drag is already running the modal loop). */
+    if (s_at_depth > 0) {
+        /* nested: fire only the passive witness events.
+ * F78: NON-witness events are NOT consumed here --
+         * the old form advanced g_at_i past EVERY due event, eating
+         * the quit (and any op the outer pass should run) silently:
+         * the run hung at timeout with the quit consumed-as-skipped.
+         * The witness lane now acts on SHOT/SCAN and LEAVES the
+         * index for everything else; the outer depth-1 pass runs
+         * them when the drag unwinds. */
+        DWORD eln = GetTickCount() - g_at_t0;
+        while (g_at_i < g_at_n && g_at_ev[g_at_i].t <= eln) {
+            at_ev_t *en = &g_at_ev[g_at_i];
+            if (en->op == AT_SHOT) { g_at_i++; at_capture(hwnd); }
+            else if (en->op == AT_SCAN) { g_at_i++; stat_emit(
+                "SUBSCAN paints=%ld probes=%ld blank=%ld onoff=%ld "
+                "ov=%dx%d dst=%dx%d | F78 paints=%ld drawnblank=%ld "
+                "| F80 rc=%ld st=%ld pmax=%ldms | retire=%ld"
+                "band=%ld prewarm=%ld landed=%ld inval=%ld | "
+                "mon=%dx%d mode=%s",
+                g_sub_scan_paints, g_sub_scan_probes,
+                g_sub_scan_blank, g_sub_scan_onoff,
+                g_ass_ov_w, g_ass_ov_h, g_ass_dest_w, g_ass_dest_h,
+                g_sub_f78_paints, g_sub_f78_blank,
+                g_sub_f80_recomposes, g_sub_f80_stretch,
+                g_sub_f80_paint_ms_max,
+                g_s102_retire_drops, g_s102_band_drops,
+                g_s102_prewarms, g_s102_landed, g_s102_inval,
+                g_ass_mon_w, g_ass_mon_h,
+                (g_ass_subres_on > 0) ? "screen" : "dest"); }
+            else break;   /* leave it for the outer pass */
+        }
+        return;
+    }
+    s_at_depth = 1;
+    DWORD el = GetTickCount() - g_at_t0;
+    while (g_at_i < g_at_n && g_at_ev[g_at_i].t <= el) {
+        at_ev_t *e = &g_at_ev[g_at_i++];
+        switch (e->op) {
+        case AT_SHOT:
+            at_capture(hwnd);
+            break;
+        case AT_SCAN:
+            /* F60: dump the presence-transition counter (the
+             * resize-flash metric; see sub_paint_ass).  Rig scripts
+             * place "sc" before AND after a resize burst; the verdict
+             * line carries the DELTA the burst produced. */
+            stat_emit("SUBSCAN paints=%ld probes=%ld blank=%ld onoff=%ld "
+                 "ov=%dx%d dst=%dx%d | F78 paints=%ld drawnblank=%ld "
+                 "| F80 rc=%ld st=%ld pmax=%ldms | retire=%ld"
+                 "band=%ld prewarm=%ld landed=%ld inval=%ld | "
+                 "mon=%dx%d mode=%s",
+                 g_sub_scan_paints, g_sub_scan_probes,
+                 g_sub_scan_blank, g_sub_scan_onoff,
+                 g_ass_ov_w, g_ass_ov_h, g_ass_dest_w, g_ass_dest_h,
+                 g_sub_f78_paints, g_sub_f78_blank,
+                 g_sub_f80_recomposes, g_sub_f80_stretch,
+                 g_sub_f80_paint_ms_max,
+                 g_s102_retire_drops, g_s102_band_drops,
+                 g_s102_prewarms, g_s102_landed, g_s102_inval,
+                 g_ass_mon_w, g_ass_mon_h,
+                 (g_ass_subres_on > 0) ? "screen" : "dest");
+            break;
+        case AT_DUMP:
+            /* F61: dump the overlay DIB (the engine-composed
+             * pixels, pre-stretch) beside the screenshot prefix.  The
+             * cross-size text-parity probe compares THESE across
+             * window sizes: identical ink geometry (rows re-scaled)
+             * = parity; a size-only artifact (bleeding, staircase)
+             * localized to one size = a painter/kernel defect, not an
+             * engine one.  Same BMP format as at_capture, top-down
+             * 24bpp, "_ov_" prefix on the shot index. */
+            {
+                AcquireSRWLockShared(&g_ass_lock);
+                int ow = g_ass_ov_w, oh = g_ass_ov_h;
+                const uint8_t *ob = g_ass_ov_bits;
+                if (ow > 0 && oh > 0 && ob) {
+                    char path[600];
+                    snprintf(path, sizeof path, "%s_ov_%03d.bmp",
+                             g_at_prefix, ++g_at_shot);
+                    FILE *f = fopen(path, "wb");
+                    if (f) {
+                        int rs = (ow * 3 + 3) & ~3;
+                        int data_sz = rs * oh;
+                        fputc('B', f); fputc('M', f);
+                        fwrite(&(int){14 + 40 + data_sz}, 4, 1, f);
+                        fwrite(&(int){0}, 4, 1, f);
+                        fwrite(&(int){14 + 40}, 4, 1, f);
+                        fwrite(&(int){40}, 4, 1, f);
+                        fwrite(&ow, 4, 1, f);
+                        fwrite(&oh, 4, 1, f);
+                        fwrite(&(short){1}, 2, 1, f);
+                        fwrite(&(short){24}, 2, 1, f);
+                        fwrite(&(int){0}, 4, 1, f);
+                        fwrite(&data_sz, 4, 1, f);
+                        fwrite(&(int){2835}, 4, 1, f);
+                        fwrite(&(int){2835}, 4, 1, f);
+                        fwrite(&(int){0}, 4, 1, f);
+                        fwrite(&(int){0}, 4, 1, f);
+                        for (int y = 0; y < oh; y++) {
+                            const uint8_t *r = ob
+                                + (size_t)y * ow * 4;
+                            for (int x = 0; x < ow; x++) {
+                                fputc(r[x * 4 + 2], f);   /* B */
+                                fputc(r[x * 4 + 1], f);   /* G */
+                                fputc(r[x * 4 + 0], f);   /* R */
+                            }
+                            for (int p = ow * 3; p < rs; p++)
+                                fputc(0, f);
+                        }
+                        fclose(f);
+                        stat_emit("SUBDUMP %s (%dx%d)", path, ow, oh);
+                    }
+                } else {
+                    stat_emit("SUBDUMP: no overlay (ov=%dx%d)", ow, oh);
+                }
+                ReleaseSRWLockShared(&g_ass_lock);
+            }
+            break;
+        case AT_KEY:
+            /* PostMessage instead of keybd_event: reliable on headless
+             * Xvfb prefixes where the window may not hold X focus (the
+ * AT_FS path already works this way). */
+            PostMessage(hwnd, WM_KEYDOWN, (WPARAM)e->a, 0);
+            PostMessage(hwnd, WM_KEYUP, (WPARAM)e->a, 0);
+            break;
+        case AT_KDOWN:
+            keybd_event((BYTE)e->a, 0, 0, 0);
+            break;
+        case AT_KUP:
+            keybd_event((BYTE)e->a, 0, KEYEVENTF_KEYUP, 0);
+            break;
+        case AT_CLICK:
+            PostMessage(hwnd, WM_LBUTTONDOWN, 0,
+                        MAKELPARAM(e->a, e->b));
+            PostMessage(hwnd, WM_LBUTTONUP, 0,
+                        MAKELPARAM(e->a, e->b));
+            break;
+        case AT_FS:
+            PostMessage(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+            PostMessage(hwnd, WM_KEYUP, VK_RETURN, 0);
+            break;
+        case AT_QUIT:
+            ZLOG("autotest: quit at %lums", (unsigned long)el);
+            /* F78: a quit posted from INSIDE the synthetic
+             * drag's message pump can be lost when the pump winds
+             * down under wine -- re-assert it from the OUTERMOST
+             * at_tick once the depth unwinds (the tail below). */
+            PostMessage(hwnd, WM_CLOSE, 0, 0);
+            if (s_at_depth > 1) s_f78_quit_pending = 1;
+            break;
+        case AT_FAULT:
+            /* ( r2): deliberate fault ON THE UI THREAD
+             * through the SHARED bp_deliberate_crash helper (the same
+             * code path the Ctrl+Shift+X chord takes -- one fault, one
+             * log format, one window): the SEH filter writes the log
+             * with the USER-INITIATED marker, then the crash window on
+             * its fresh thread.  The rig drives the dialog with
+             * AT_DKEY (dk 0x0D = Enter on Okay) or BRAN_AT_DLGAUTO and
+             * expects process death with exit code 1. */
+            ZLOG("autotest: deliberate fault at %lums",
+                 (unsigned long)el);
+            bp_deliberate_crash("rig");
+            break;
+        case AT_ALTDOWN:
+            /* the real Alt press. keybd_event
+             * synthesizes genuine async key state, so the app's
+             * WM_SYSKEYDOWN(VK_MENU) arrives from the OS queue. */
+            ZLOG("autotest: Alt DOWN at %lums",
+                 (unsigned long)el);
+            keybd_event(VK_MENU, 0, 0, 0);
+            break;
+        case AT_ALTUP:
+            ZLOG("autotest: Alt UP at %lums",
+                 (unsigned long)el);
+            keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+            break;
+        case AT_ASPACE:
+            /* the real Alt+Space. With Alt held
+             * (a prior kalt), the OS translates this pair into
+             * WM_SYSKEYDOWN(VK_SPACE) -> WM_SYSCHAR(' ') -- the
+             * exact physical keyboard chain our opener intercepts. */
+            ZLOG("autotest: Space (Alt held) at %lums",
+                 (unsigned long)el);
+            keybd_event(VK_SPACE, 0, 0, 0);
+            keybd_event(VK_SPACE, 0, KEYEVENTF_KEYUP, 0);
+            break;
+        case AT_RCLICK: {
+            /* the REAL right click at client (x,y):
+             * mouse_event with the button pair, the cursor moved to
+             * the point first -- the OS routes it through the
+             * window's client/caption machinery (WM_RBUTTONDOWN /
+             * WM_RBUTTONUP / WM_CONTEXTMENU) exactly like a hand. */
+            POINT pt = { e->a, e->b };
+            ClientToScreen(hwnd, &pt);
+            SetCursorPos(pt.x, pt.y);
+            ZLOG("autotest: rclick at client (%d,%d)"
+                 "screen (%d,%d)", e->a, e->b, pt.x, pt.y);
+            mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+            mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+            break;
+        }
+        case AT_FORCEX:
+            /* ( r2): the REAL key triple -- keybd_event
+             * synthesizes genuine async key state, so
+             * HandleKeyDown's GetKeyState tests see Ctrl+Shift held,
+             * exactly like the physical chords.  The chord must now
+             * produce a USER-INITIATED CRASH: crash log written with
+             * the marker, crash window up, and (with BRAN_AT_DLGAUTO
+             * pressing Okay) death with rc=1.  If the rig ever sees
+             * this ZLOG followed by continued playback, the chord
+             * regressed. */
+            ZLOG("autotest: Ctrl+Shift+X chord at %lums",
+                 (unsigned long)el);
+            keybd_event(VK_CONTROL, 0, 0, 0);
+            keybd_event(VK_SHIFT, 0, 0, 0);
+            keybd_event('X', 0, 0, 0);
+            keybd_event('X', 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+            break;
+        case AT_ERRBIG:
+            /* the auto-height verification op -- a
+             * BIG multi-line message (~30 wrapped lines) through the
+             * REAL bp_error_dialog2 FATAL path on the UI thread (the
+ * autotest timer thread IS the UI thread). 
+ *: crash_mode=1 so the lane exercises the
+             * exact crash-window shape (disabled shield + owned
+             * create + dlglog milestones); on the UI thread the
+             * main window is alive, so the shield's disabled-owner
+             * flash and the dialog's clickability are exactly the
+             * field behavior.  FATAL mode: Okay (BRAN_AT_DLGAUTO)
+             * terminates with rc=1, exactly like the real crash
+             * window; the rig asserts the GEOMETRY from
+             * branplayer_dlg.log: the window height must have GROWN
+             * far past the 148-px floor, the client must fit the
+             * text, the shield must be up (the lockout). */
+            ZLOG("autotest: errbig dialog at %lums",
+                 (unsigned long)el);
+            {
+                static char big[1600];
+                int off = 0;
+                for (int li = 1; li <= 30 && off < 1500; li++)
+                    off += _snprintf(big + off, sizeof big - off,
+                                     "Line %02d of the long error "
+                                     "report -- the window must grow "
+                                     "in y to fit every line.\r\n", li);
+                bp_error_dialog2(hwnd, big, 1, 1);
+            }
+            break;
+        case AT_PAUSE:
+            ZLOG("autotest: pp (pause toggle) at %lums "
+                 "(playing=%d paused=%d)", (unsigned long)el,
+                 g_app.is_playing, g_app.is_paused);
+            PostMessage(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+            PostMessage(hwnd, WM_KEYUP, VK_SPACE, 0);
+            break;
+        case AT_DKEY: {
+            HWND d = FindWindowW(L"BranPlayerErr", NULL);
+            ZLOG("autotest: dk 0x%X at %lums (dialog=%p)", e->a,
+                 (unsigned long)el, (void *)d);
+            if (d) {
+                PostMessageW(d, WM_KEYDOWN, (WPARAM)e->a, 0);
+                PostMessageW(d, WM_KEYUP, (WPARAM)e->a, 0);
+            }
+        } break;
+        case AT_TBMSG:
+            /* rig: simulate the shell's TaskbarButtonCreated */
+            ZLOG("autotest: tb at %lums (msg=0x%X)", (unsigned long)el,
+                 g_tbCreatedMsg);
+            if (g_tbCreatedMsg)
+                PostMessageW(hwnd, g_tbCreatedMsg, 0, 0);
+            break;
+        case AT_DMOVE: {
+            HWND d = FindWindowW(L"BranPlayerErr", NULL);
+            HWND b = NULL;
+            if (d) b = GetWindow(d, GW_CHILD);   /* the Okay button */
+            ZLOG("autotest: dm %d,%d at %lums (dialog=%p btn=%p)",
+                 e->a, e->b, (unsigned long)el, (void *)d, (void *)b);
+            if (b)
+                PostMessageW(b, WM_MOUSEMOVE, 0,
+                             MAKELPARAM(e->a, e->b));
+        } break;
+        case AT_EXPORT:
+            /* the export A/B gate driver */
+            ZLOG("autotest: export at %lums", (unsigned long)el);
+            ExportWav();
+            break;
+        case AT_SEEK: {
+            /* direct seek through the real seekbar path. Runs on
+             * Clamped to the live total; a no-op while nothing is open.
+ * the gate is "a session exists"
+             * (audio_sample_count > 0), matching the number-key /
+             * seekbar paths -- the OLD is_playing gate silently ate
+             * every seek fired at an ENDED session, hiding the
+ * seek-at-end restart from every rig test. */
+            int64_t upper = g_app.total_samples > 0
+                ? (int64_t)g_app.total_samples
+                : (int64_t)g_app.audio_sample_count;
+            int64_t pos = e->a;
+            if (pos < 0) pos = 0;
+            if (upper > 0 && pos > upper) pos = upper;
+            ZLOG("autotest: seek -> %lld at %lums (req %d)",
+                 (long long)pos, (unsigned long)el, e->a);
+            if (g_app.audio_sample_count > 0) {
+                SeekCommit(VideoSnapSeek((int)pos));
+                hold_release_safe();   /* hold kept -- silent
+                                       * decode to position, release on
+                                       * the landing (or budget) */
+            }
+        } break;
+        case AT_MOVE: {
+            RECT rc; GetWindowRect(hwnd, &rc);
+            ZLOG("autotest: mv %d,%d %dx%d (was %d,%d)", e->a, e->b,
+                 e->op2, e->op3, (int)rc.left, (int)rc.top);
+            SetWindowPos(hwnd, NULL, e->a, e->b,
+                         e->op2 ? e->op2 : (rc.right - rc.left),
+                         e->op3 ? e->op3 : (rc.bottom - rc.top),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            GetWindowRect(hwnd, &rc);
+            ZLOG("autotest: window now at %d,%d %dx%d",
+                 (int)rc.left, (int)rc.top,
+                 (int)(rc.right-rc.left), (int)(rc.bottom-rc.top));
+        } break;
+        case AT_MAX:
+            ZLOG("autotest: mx (SC_MAXIMIZE)");
+            SendMessage(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+            break;
+        case AT_REST:
+            ZLOG("autotest: mr (SC_RESTORE)");
+            SendMessage(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+            break;
+        case AT_MON:
+            at_log_monitors(hwnd);
+            break;
+        case AT_WRECT: {
+            RECT wr;
+            GetWindowRect(hwnd, &wr);
+            HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mmi;
+            mmi.cbSize = sizeof(mmi);
+            RECT wa = { 0, 0, 0, 0 };
+            if (hm && GetMonitorInfoW(hm, &mmi)) wa = mmi.rcWork;
+            ZLOG("autotest: wr rect=(%ld,%ld %ldx%ld) zoomed=%d "
+                 "nearmon_work=(%ld,%ld %ldx%ld)",
+                 wr.left, wr.top, wr.right - wr.left,
+                 wr.bottom - wr.top, IsZoomed(hwnd) ? 1 : 0,
+                 wa.left, wa.top, wa.right - wa.left,
+                 wa.bottom - wa.top);
+            break;
+        }
+        case AT_FSX:
+            ZLOG("autotest: fsx (ToggleFullscreen)");
+            PostMessage(hwnd, WM_KEYDOWN, 'F', 0);
+            PostMessage(hwnd, WM_KEYUP, 'F', 0);
+            break;
+        case AT_MDOWN:
+            PostMessage(hwnd, WM_LBUTTONDOWN, 0,
+                        MAKELPARAM(e->a, e->b));
+            break;
+        case AT_DRAG: {
+            /* F67a: THE REAL MODAL RESIZE DRAG. The script
+             * presses the bottom-right resize edge with a REAL
+             * WM_NCLBUTTONDOWN (HTBOTTOMRIGHT, the same message a
+             * hand on the corner produces: DefWindowProc enters
+             * WM_ENTERSIZEMOVE and runs its own modal loop on THIS
+             * thread -- the exact state every "mv"-scripted rig
+ * since never reached), then steps the pointer
+             * with WM_MOUSEMOVEs posted into that modal loop, and
+             * releases with WM_LBUTTONUP (the loop exits through
+             * WM_EXITSIZEMOVE).  The step cadence (~100ms) rides the
+             * at_tick timer, which itself runs on the 16ms UI timer
+             * -- during the modal loop the WM_TIMER lane is
+             * dispatch-driven by DefWindowProc's pump, exactly as
+             * AFTER the drag window in the same script then witness
+             * (playing), mid-drag (the freeze report), release
+             * (the snap-back). */
+            /* F78b-2: ONE DRAG PER SCRIPT. A second
+             * queued WM_TIMER dispatching at_tick at depth 1 after
+             * the first drag's pump consumed all later events re-ran
+             * the drag tail (the double 'drag done' + the starved
+             * quit).  The flag is script-lifetime: exactly one
+             * synthetic drag per run (the rig never needs two --
+             * battery scripts use separate runs). */
+            static int s_f78_drag_ran = 0;
+            if (s_at_depth > 1 || s_f78_drag_ran
+                || g_sizemove_active) {
+                ZLOG("autotest: drag SKIPPED (nested/ran/active)");
+                break;
+            }
+            s_f78_drag_ran = 1;
+            /* F78: NESTED-DRAG GUARD. The synthetic drag's
+             * message pump dispatches WM_TIMER re-entrantly, so an
+             * at_tick fired INSIDE the pump can reach this op again
+             * (the rig's own script scheduled a second drag) -- a
+             * nested drag deadlocks the pump.  The s_at_depth guard
+             * exists for the witness events; the drag op gets the
+             * same rule: only the OUTERMOST at_tick may start one. */
+            if (s_at_depth > 1) {
+                ZLOG("autotest: drag SKIPPED (nested at_tick)");
+                break;
+            }
+            ZLOG("autotest: drag %d,%d steps=%d (F78 synthetic)",
+                 e->a, e->b, e->op2);
+            RECT rc; GetWindowRect(hwnd, &rc);
+            int w0 = rc.right - rc.left, h0 = rc.bottom - rc.top;
+            int steps = e->op2 > 0 ? e->op2 : 10;
+            int gx0 = rc.right - 3, gy0 = rc.bottom - 3;
+            int gx1 = gx0 + e->a, gy1 = gy0 + e->b;
+            /* clamp the target so the window stays sane */
+            int tw = w0 + e->a, th = h0 + e->b;
+            if (tw < 400) { gx1 = gx0 + (400 - w0); }
+            if (th < 300) { gy1 = gy0 + (300 - h0); }
+            if (tw > 1800) { gx1 = gx0 - (tw - 1800); }
+            if (th > 1000) { gy1 = gy0 - (th - 1000); }
+            ZLOG("autotest: drag corner %d,%d -> %d,%d over %d steps",
+                 gx0, gy0, gx1, gy1, steps);
+            /* F78: THE MODAL ENTRY, QUEUED. The F67a form
+             * SendMessage'd WM_NCLBUTTONDOWN -- under wine the modal
+             * loop bounced in one dispatch (ENTER->EXIT 17ms, the
+ * window never moved: EVERY rig drag since was a
+             * no-op and every "release window" verdict tested
+             * nothing).  The reliable scripted-modal idiom: POST
+             * WM_SYSCOMMAND(SC_SIZE | hit) so DefWindowProc's loop
+             * starts from the QUEUE pump; the loop then lives on the
+             * queue and our subsequently posted WM_NCMOUSEMOVEs feed
+             * it step by step, exactly like a hand. */
+            /* F78: THE SYNTHETIC MODAL RESIZE. wine's rig
+             * cannot keep DefWindowProc's sizing loop alive from a
+             * script (NCLBUTTONDOWN/SC_SIZE both bounce in one
+ * dispatch -- and the "real modal drag"
+             * was secretly a NO-OP: the window never moved, every
+             * release-window verdict tested nothing).  What the flash
+             * actually needs is the PAINT-CHAIN regime of a hand
+             * drag: dest-rect steps at ~100ms cadence with paints
+             * running between them, the sizemove anim gate ON, and
+             * the settle (150ms after the last step) -- all of which
+             * the synthetic form reproduces exactly: per step one
+             * SetWindowPos at the same size ladder, then the flag
+             * clears and the settle transition runs on the next
+             * paints.  g_sizemove_active brackets it so the F68c
+             * throttle state matches the hand regime. */
+            g_sizemove_active = 1;
+            g_sizemove_last = GetTickCount();
+            ZLOG("sizemove: ENTER (F78 synthetic drag)");
+            /* (round 8: the round-7 frozen-canvas seed is retired --
+             * the synthetic drag now drives the LIVE drag paints: one
+             * full S91 present per SetWindowPos step, the exact
+             * regime a hand drag runs.) */
+            RECT rc0; GetWindowRect(hwnd, &rc0);
+            for (int st = 1; st <= steps; st++) {
+                int nw = (rc0.right - rc0.left)
+                         + (gx1 - gx0) * st / steps;
+                int nh = (rc0.bottom - rc0.top)
+                         + (gy1 - gy0) * st / steps;
+                SetWindowPos(hwnd, NULL, 0, 0, nw, nh,
+                             SWP_NOMOVE | SWP_NOZORDER
+                             | SWP_NOACTIVATE);
+                /* the human-drag step cadence, WITH the message pump
+                 * DefWindowProc's modal loop provides a hand: the
+                 * first synthetic form slept inside the WM_TIMER
+                 * handler and starved the paint queue (zero
+                 * sub_paint_ass calls through the whole drag).  Pump
+                 * paints/moves/timers for the step interval so the
+                 * drag regime matches the hand's. */
+                DWORD step_t0 = GetTickCount();
+                while (GetTickCount() - step_t0 < 100) {
+                    MSG msg;
+                    while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessage(&msg);
+                    }
+                    Sleep(1);
+                }
+                at_tick(hwnd);  /* shots/sc fire at script time,
+                                   inside the drag regime */
+            }
+            g_sizemove_active = 0;
+            g_sizemove_last = 0;
+            ZLOG("sizemove: EXIT (F78 synthetic drag done)");
+            InvalidateRect(hwnd, NULL, FALSE);
+            at_tick(hwnd);
+            GetWindowRect(hwnd, &rc);
+            ZLOG("autotest: drag done, window %dx%d",
+                 (int)(rc.right - rc.left),
+                 (int)(rc.bottom - rc.top));
+        } break;
+        case AT_WMCLEAR:
+            /* rig: the mkey lane teardown -- the
+             * rig-armed live-menu state drops, WM_MENUCHAR goes dead
+             * again (MNC_IGNORE for every key). */
+            g_wmenu_live = NULL;
+            g_wmenu_live_zoomed = 0;
+            ZLOG("rig: wmclear (the contract lane is done)");
+            break;
+        case AT_WMMV: {
+            /* rig: the SC_MOVE cursor-park contract.
+             * The probe: (a) park the cursor mid-title FIRST (the
+             * hand's position at a Move pick), (b) read the window
+             * rect, (c) send the EXACT WM_SYSCOMMAND(SC_MOVE) the
+             * menu's Move row sends -- DefWindowProc's loop parks
+             * the pointer at the top edge, ENTERSIZEMOVE re-parks
+             * it 6px below (the fix), (d) read the cursor back and
+ * log the y delta vs the top edge. On the 
+             * build the after-y sat ON the top edge (the OS park,
+ * unopposed); the contract: after-y >= top+4
+             * (the 6px re-park, allowing +-2 rounding across
+             * boxes). */
+            POINT before, after;
+            RECT wr0;
+            GetCursorPos(&before);
+            GetWindowRect(hwnd, &wr0);
+            ZLOG("rig: wmv -- SC_MOVE probe (cursor before"
+                 "(%d,%d), win top=%d bottom=%d)",
+                 before.x, before.y, (int)wr0.top, (int)wr0.bottom);
+            /* the hand's spot: mid-title, where a Move pick leaves
+             * the pointer (the menu opened there) */
+            SetCursorPos((wr0.left + wr0.right) / 2, wr0.top + 18);
+            /* the REAL menu-pick path: bp_wmenu_command(row 1 =
+             * Move) arms the re-park AND sends the SC_MOVE -- the
+             * exact chain a Move pick on the window menu drives
+             * (a bare SendMessage(SC_MOVE) here bypassed the arm
+             * and the lane proved nothing about the fix). */
+            bp_wmenu_command(hwnd, 1);
+            /* the loop is CANCELLED already (wine's SC_MOVE loop
+             * with no mouse button held exits after the ENTER
+             * bounce) -- on real Windows the loop would still be
+             * running here; read whatever position landed */
+            GetCursorPos(&after);
+            int dy_top = after.y - wr0.top;
+            ZLOG("rig: wmv -- cursor after (%d,%d) ="
+                 "top%+d px", after.x, after.y, dy_top);
+            if (dy_top >= 4 && dy_top <= 40)
+                ZLOG("rig: wmv VERDICT=PASS (re-park landed"
+                     "%dpx below the top edge)", dy_top);
+            else
+                ZLOG("rig: wmv VERDICT=FAIL (cursor %dpx"
+                     "from the top edge -- the OS top-edge park "
+                     "won)", dy_top);
+        } break;
+        case AT_WGLYPH: {
+            /* rig: the glyph-cell geometry dump.
+             * Paints bp_wmenu_glyph's exact DRAWITEM geometry (the
+             * 12x12 cell at gutter x+7, the row's own text color)
+             * onto a memory DC per glyph row, then scans the ink
+             * and logs the bbox + the width/height.  The maximize
+             * contract: a SQUARE ring, w==h (11x11, +-1 rounding);
+ * the /91 typo (bottom arg CX not CY) drew a
+             * tall slanted slab whose h ran away from w.
+ * the contract CHANGES -- maximize is
+             * now the 11x2 slim box, "to fit the length of
+             * minimized" (the field order): the PASS verdict reads
+             * gw==11 (the SAME width as the minimize underbar's
+             * scan) and gh in 2..3 (the 1px pen's exclusive-bottom
+             * box).  The six MAIN glyph cells (fullscreen corners,
+             * prev, play, pause, next, file sheet) join the dump --
+             * every cell must paint ink (no blank gutter, no
+             * runaway stroke outside the 12x12 cell).
+ * the maximize contract is a SMALLER
+             * BOX ("I mean to still make it a box, just a bit
+             * smaller"): 9x9 -- gw/gh both 8..10 and |gw-gh|<=1
+ * (the 11x2 bar read as "a tiny slab"; the
+             * LENMATCH verdict is retired).  Rows re-indexed for
+             * the 14-row table; the open-file cell must paint its
+ * THREE bars INSIDE the sheet's border (the 
+             * 4th bar sat on the bottom border row -- the
+             * "weird small line" the field photographed). */
+            struct { int row; const char *nm; } gs[] = {
+                { 0, "restore" }, { 3, "minimize" },
+                { 4, "maximize" }, { 13, "close" },
+                { 6, "fullscreen" }, { 7, "prev" },
+                { 8, "play" }, { 9, "pause" },
+                { 10, "next" }, { 11, "openfile" }
+            };
+            int min_w = -1, max_w = -1;
+            HDC sc = GetDC(hwnd);
+            HDC mem = CreateCompatibleDC(sc);
+            HBITMAP bm = CreateCompatibleBitmap(sc, 64, 64);
+            HBITMAP ob = (HBITMAP)SelectObject(mem, bm);
+            RECT clr = { 0, 0, 64, 64 };
+            HBRUSH db = CreateSolidBrush(RGB(28, 28, 32));
+            FillRect(mem, &clr, db);
+            DeleteObject(db);
+            SetTextColor(mem, RGB(230, 230, 234));
+            for (unsigned i = 0; i < sizeof gs / sizeof gs[0];
+                 i++) {
+                FillRect(mem, &clr, (HBRUSH)GetStockObject(
+                             BLACK_BRUSH));
+                /* the EXACT call the DRAWITEM row makes: gutter
+                 * cell 12x12 at (7, 0) */
+                bp_wmenu_glyph(mem, gs[i].row, 7, 0, 12, 22);
+                int minx = 999, maxx = -1, miny = 999, maxy = -1;
+                for (int yy = 0; yy < 64; yy++)
+                    for (int xx = 0; xx < 64; xx++) {
+                        COLORREF c = GetPixel(mem, xx, yy);
+                        int r = GetRValue(c), g = GetGValue(c),
+                            b = GetBValue(c);
+                        /* ink = anything clearly lighter than the
+                         * dark face (28,28,32) and not the black
+                         * wash (0,0,0) */
+                        if (r + g + b > 140) {
+                            if (xx < minx) minx = xx;
+                            if (xx > maxx) maxx = xx;
+                            if (yy < miny) miny = yy;
+                            if (yy > maxy) maxy = yy;
+                        }
+                    }
+                if (maxx < 0) {
+                    ZLOG("rig: wglyph %s: NO INK",
+                         gs[i].nm);
+                    continue;
+                }
+                int gw = maxx - minx + 1, gh = maxy - miny + 1;
+                ZLOG("rig: wglyph %s: bbox %d,%d..%d,%d"
+                     "(%dx%d)", gs[i].nm, minx, miny, maxx, maxy,
+                     gw, gh);
+                if (gs[i].row == 3) min_w = gw;
+                if (gs[i].row == 4) max_w = gw;
+                if (gs[i].row == 4) {
+                    /* the SMALLER-BOX contract -- a 9x9
+                     * outline, square (|gw-gh| <= 1), each side
+                     * 8..10 px */
+                    if (gw >= 8 && gw <= 10 && gh >= 8 && gh <= 10
+                        && abs(gw - gh) <= 1)
+                        ZLOG("rig: wglyph maximize"
+                             "VERDICT=PASS (small %dx%d box)",
+                             gw, gh);
+                    else
+                        ZLOG("rig: wglyph maximize"
+                             "VERDICT=FAIL (%dx%d -- not the 9x9 "
+                             "box)", gw, gh);
+                }
+                /* every main cell: ink INSIDE the 12x12 gutter
+                 * cell (x 7..19, y 0..21 at this geometry -- a
+                 * stroke outside means the glyph overflows its
+                 * row) */
+                if (gs[i].row >= 6 && gs[i].row <= 11) {
+                    if (minx >= 7 && maxx <= 19 && miny >= 0
+                        && maxy <= 21)
+                        ZLOG("rig: wglyph %s VERDICT=PASS"
+                             "(%dx%d ink inside the cell)",
+                             gs[i].nm, gw, gh);
+                    else
+                        ZLOG("rig: wglyph %s VERDICT=FAIL"
+                             "(ink escapes the 12x12 gutter cell)",
+                             gs[i].nm);
+                }
+                /* the OPEN-FILE cell's BOTTOM: the 
+                 * 4th bar sat at t+11 = BELOW the sheet's border
+                 * row (the measured ink ran to y=17 while the
+                 * border stops at 16) -- the "weird small line ...
+                 * top one bigger than the bottom" stub the field
+                 * photographed.  The contract on the FIXED glyph:
+                 * the LAST ink row of the cell is the sheet's own
+                 * bottom border, and NOTHING paints below it
+                 * (y 17..21 empty) -- the three bars all sit above
+                 * the border. */
+                if (gs[i].row == 11) {
+                    int below = 0;
+                    for (int yy = 17; yy <= 21; yy++)
+                        for (int xx = 7; xx <= 19; xx++) {
+                            COLORREF c = GetPixel(mem, xx, yy);
+                            if (GetRValue(c) + GetGValue(c)
+                                + GetBValue(c) > 140) {
+                                below++;
+                                break;
+                            }
+                        }
+                    /* the border row itself must be the last ink:
+                     * maxy (from the bbox scan) == 16 */
+                    if (below == 0 && maxy <= 16)
+                        ZLOG("rig: wglyph openfile BARS"
+                             "VERDICT=PASS (nothing below the "
+                             "border; last ink row %d = the "
+                             "sheet's own edge)", maxy);
+                    else
+                        ZLOG("rig: wglyph openfile BARS"
+                             "VERDICT=FAIL (%d ink rows below the "
+                             "border, last ink row %d)",
+                             below, maxy);
+                }
+                /* > the CLOSE cell (row 13) must still
+                 * paint its X after the re-index */
+                if (gs[i].row == 13 && gw >= 10 && gh >= 10)
+                    ZLOG("rig: wglyph close VERDICT=PASS"
+                         "(%dx%d X)", gw, gh);
+            }
+            /* the LENMATCH verdict is RETIRED
+             * (maximize is a smaller box now, not a minimize-length
+             * bar); min_w/max_w remain logged for the record. */
+            (void)min_w; (void)max_w;
+            SelectObject(mem, ob);
+            DeleteObject(bm);
+            DeleteDC(mem);
+            ReleaseDC(hwnd, sc);
+        } break;
+        case AT_WCMD: {
+            /* rig: one menu COMMAND row, driven
+             * directly -- the exact call a pick makes after the
+             * modal loop returns.  Logs the player state before
+             * and after so the lane can prove the verb fired (the
+             * fullscreen flip, the toggle echo, the playlist
+             * skip). */
+            ZLOG("rig: wcmd %d (before: playing=%d"
+                 "paused=%d type=%d fullscreen=%d)", e->a,
+                 g_app.is_playing, g_app.is_paused,
+                 (int)g_app.type, g_app.is_fullscreen ? 1 : 0);
+            if (e->a >= 0 && e->a < BP_WM_ROWS)
+                bp_wmenu_command(hwnd, e->a);
+            ZLOG("rig: wcmd %d done (after: playing=%d"
+                 "paused=%d type=%d fullscreen=%d)", e->a,
+                 g_app.is_playing, g_app.is_paused,
+                 (int)g_app.type, g_app.is_fullscreen ? 1 : 0);
+        } break;
+        case AT_MKEY: {
+            /* drive the WM_MENUCHAR contract at the
+             * owner -- char in LOWORD(wParam), the popup marker in
+             * HIWORD(lParam) (2 = MF_POPUP for a context menu).
+             * The handler answers MAKELONG(row, MNC_EXECUTE) when
+             * the letter maps; the wmhold modal loop then runs the
+             * item and returns its id (wine's loop does dispatch
+             * the menu's keyboard queue between external posts). */
+            ZLOG("rig: mkey '%c' -> WM_MENUCHAR", e->a);
+            LRESULT r = SendMessage(hwnd, WM_MENUCHAR,
+                                    MAKEWPARAM(e->a, 0),
+                                    MAKELPARAM(0, 2 /*MF_POPUP*/));
+            ZLOG("rig: WM_MENUCHAR answer=0x%lx"
+                 "(row=loword mode=hiword)", (unsigned long)r);
+        } break;
+        case AT_WMHOLD: {
+            /* the menu with the REAL modal loop --
+             * the bypass is skipped by arming a global flag the
+             * show routine reads.  The loop blocks the WM_TIMER pump
+             * by design (the menu is modal); the external harness
+             * screenshots, then kills the process.
+ * when k= keys were parsed, a helper
+             * thread types them into the owner as WM_MENUCHAR posts
+             * (the exact contract the loop's keyboard filter sends
+             * when a key matches no accelerator) at 400ms spacing
+             * while the modal loop runs -- the rig proof of the
+             * mnemonic handler. */
+            int ox = e->a ? e->a : 60, oy = e->b ? e->b : 10;
+            POINT sp = { ox, oy };
+            ClientToScreen(hwnd, &sp);
+            ZLOG("rig: wmhold -- the real modal menu at"
+                 "screen (%d,%d)", sp.x, sp.y);
+            if (g_wmhold_nkeys > 0) {
+                ZLOG("rig: wmhold typing %d keys: [%s]",
+                     g_wmhold_nkeys, g_wmhold_keys);
+                g_wmhold_key_i = 0;
+                CreateThread(NULL, 0, bp_wmhold_typer, hwnd, 0, NULL);
+            }
+            g_wmenu_hold = 1;          /* the bypass override */
+            bp_wmenu_show(hwnd, sp.x, sp.y);
+            g_wmenu_hold = 0;
+            ZLOG("rig: wmhold -- the modal loop returned");
+            break;
+        }
+        case AT_WMENUCTRL: {
+            /* rig: the WM_CONTEXTMENU probe -- the
+             * right-click's message-route half (wine can prove the
+             * message, the dark pixels land on the real box).  Posts
+             * the message a real caption right-click produces, at the
+             * title bar's screen point; WM_CONTEXTMENU's handler
+             * answers with the rig echo line.  e->a/e->b = optional
+             * client offset (default 60,10 = a mid-caption point). */
+            int ox = e->a ? e->a : 60, oy = e->b ? e->b : 10;
+            if (oy >= TITLE_BAR_H)
+                ZLOG("S305brig: NOTE oy=%d is BELOW the title bar "
+                     "(%d) -- the point is a CLIENT point", oy,
+                     TITLE_BAR_H);
+            POINT sp = { ox, oy };
+            ClientToScreen(hwnd, &sp);
+            ZLOG("S305brig: posting WM_CONTEXTMENU at screen "
+                 "(%d,%d)", sp.x, sp.y);
+            SendMessage(hwnd, WM_CONTEXTMENU, (WPARAM)hwnd,
+                       MAKELPARAM(sp.x, sp.y));
+        } break;
+        case AT_WMENUVKEY: {
+            /* rig: the KEYBOARD half -- the VK_SPACE
+             * / VK_RETURN WM_SYSCOMMAND(SC_KEYMENU) flow that opens
+             * the title-bar menu from the keyboard.  Same handler,
+             * same rig echo, the classic accessibility route. */
+            ZLOG("S305brig: posting WM_SYSCOMMAND SC_KEYMENU "
+                 "(Space) at the title bar");
+            SendMessage(hwnd, WM_SYSCOMMAND, SC_KEYMENU,
+                       MAKELPARAM(60, 10));
+        } break;
+        case AT_HT: {
+            /* F79: WM_NCHITTEST query on the real player.
+             * NCHITTEST takes SCREEN coords; the script gives client
+             * (x,y) relative to the window's client origin. */
+            RECT crc; GetClientRect(hwnd, &crc);
+            /* client origin in screen coords: for this borderless
+             * frame the client ~= window rect offset by any menu/
+             * border the zoomed state has; use ClientToScreen on
+             * (0,0) -- exact regardless of frame. */
+            POINT org = { 0, 0 };
+            ClientToScreen(hwnd, &org);
+            int sx = org.x + e->a, sy = org.y + e->b;
+            LRESULT ht = SendMessage(hwnd, WM_NCHITTEST, 0,
+                                     MAKELPARAM(sx, sy));
+            ZLOG("autotest: ht (%d,%d) -> %d%s (zoomed=%d "
+                 "client=%dx%d)", e->a, e->b, (int)ht,
+                 ht == HTCAPTION ? " HTCAPTION"
+                 : ht == HTTOP    ? " HTTOP"
+                 : ht == HTCLIENT ? " HTCLIENT" : "",
+                 IsZoomed(hwnd) ? 1 : 0,
+                 (int)(crc.right), (int)(crc.bottom));
+        } break;
+        case AT_FDRAG: {
+            /* F79: the FAST synthetic drag -- same ladder as
+             * AT_DRAG but the per-step interval is op3 ms (default
+             * 16 = one 60Hz frame, the hand cadence).  The F79c
+             * painter-wait regime is exercised the way a real drag
+             * does: dest steps every frame, the worker composing at
+             * the live dest each tick, the painter waiting for the
+             * native publish before it draws. */
+            static int s_f79_fdrag_ran = 0;
+            if (s_at_depth > 1 || s_f79_fdrag_ran
+                || g_sizemove_active) {
+                ZLOG("autotest: fdrag SKIPPED (nested/ran/active)");
+                break;
+            }
+            s_f79_fdrag_ran = 1;
+            int step_ms = e->op3 > 0 ? e->op3 : 16;
+            ZLOG("autotest: fdrag %d,%d steps=%d stepms=%d",
+                 e->a, e->b, e->op2, step_ms);
+            g_sizemove_active = 1;
+            g_sizemove_last = GetTickCount();
+            ZLOG("sizemove: ENTER (F79 fast drag)");
+            /* (round 8: the round-7 frozen-canvas seed is retired --
+             * the fast drag drives the LIVE drag paints from its
+             * first step.) */
+            RECT rc0; GetWindowRect(hwnd, &rc0);
+            int steps = e->op2 > 0 ? e->op2 : 20;
+            int nw0 = rc0.right - rc0.left, nh0 = rc0.bottom - rc0.top;
+            for (int st = 1; st <= steps; st++) {
+                int nw = nw0 + e->a * st / steps;
+                int nh = nh0 + e->b * st / steps;
+                if (nw < 400) nw = 400;
+                if (nh < 300) nh = 300;
+                SetWindowPos(hwnd, NULL, 0, 0, nw, nh,
+                             SWP_NOMOVE | SWP_NOZORDER
+                             | SWP_NOACTIVATE);
+                DWORD step_t0 = GetTickCount();
+                while (GetTickCount() - step_t0 < (DWORD)step_ms) {
+                    MSG msg;
+                    while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessage(&msg);
+                    }
+                    Sleep(1);
+                }
+                at_tick(hwnd);
+            }
+            g_sizemove_active = 0;
+            g_sizemove_last = 0;
+            ZLOG("sizemove: EXIT (F79 fast drag done)");
+            InvalidateRect(hwnd, NULL, FALSE);
+            /* F79: no trailing at_tick here -- with post-drag
+             * events only, the nested witness call hung under wine
+             * (f2 rig run: drag done, then the timer lane died).  The
+             * outer at_tick loop processes every due event the moment
+             * this case breaks; the nested call bought nothing. */
+            RECT rcz; GetWindowRect(hwnd, &rcz);
+            ZLOG("autotest: fdrag done, window %dx%d",
+                 (int)(rcz.right - rcz.left),
+                 (int)(rcz.bottom - rcz.top));
+        } break;
+        case AT_MMOVE:
+            PostMessage(hwnd, WM_MOUSEMOVE, 0,
+                        MAKELPARAM(e->a, e->b));
+            break;
+        case AT_MUP:
+            PostMessage(hwnd, WM_LBUTTONUP, 0,
+                        MAKELPARAM(e->a, e->b));
+            break;
+        case AT_AUDIOTRACK:
+            /* the live audio-track switch driver -- the
+             * same toggle + select path a mouse click drives, so the
+             * rig battery exercises the REAL UI code (rapid strings
+             * of au ops = the rapid-switching stress gate). */
+            ZLOG("autotest: au %d at %lums (tracks=%d sel=%d)", e->a,
+                 (unsigned long)el, g_atrack_n, g_atrack_sel);
+            if (g_atrack_n > 0) {
+                if (!g_app.au_panel_open) AuPanelToggle();
+                AuMenuSelect(e->a);
+            } else {
+                ZLOG("autotest: au ignored (no playable audio tracks)");
+            }
+            break;
+        case AT_SUBTRACK:
+            ZLOG("autotest: sub %d at %lums (subs=%d sel=%d)", e->a,
+                 (unsigned long)el, g_sub_n, g_sub_sel);
+            if (g_sub_n > 0) {
+                if (!g_app.cc_panel_open) CcPanelToggle();
+                CcMenuSelect(e->a);
+            } else {
+                ZLOG("autotest: sub ignored (no sub tracks)");
+            }
+            break;
+        case AT_PLW:
+            /* the wizard through the REAL Ctrl+M entry (the
+             * modal pump runs inside this timer tick; the autotest
+             * timer re-enters only after the window dies -- the keys
+             * ride BRAN_AT_BPWKEYS' posted pairs). */
+            ZLOG("autotest: plw -> the .branpl wizard");
+            bp_branpl_wizard(hwnd);
+            break;
+        case AT_OPEN:
+            /* the swap op. Runs ON THE UI THREAD inside this
+             * timer tick -- exactly where a menu-Open / drop dispatch
+             * would run it. MP4 opens synchronously here (the stale-END
+             * race window), MP3 spawns the bg loader. */
+            if (e->a >= 0 && e->a < g_at_open_n && g_at_open[e->a][0]) {
+                ZLOG("autotest: o%d -> OpenMediaFile('%s')",
+                     e->a, g_at_open[e->a]);
+                OpenMediaFile(g_at_open[e->a]);
+            } else {
+                ZLOG("autotest: o%d ignored (no such BRAN_AT_OPEN path)",
+                     e->a);
+            }
+            break;
+        }
+    }
+    if (s_f78_quit_pending && s_at_depth == 1) {
+        /* F78: the quit was posted from inside a drag pump
+         * (nested at_tick) -- re-assert it here, at the outermost
+         * pass, where the main loop will surely dispatch it. */
+        s_f78_quit_pending = 0;
+        PostMessage(hwnd, WM_CLOSE, 0, 0);
+        ZLOG("autotest: quit re-asserted (outer at_tick)");
+    }
+    s_at_depth = 0;   /* F67a guard release */
+}
+
+static void at_boot(HWND hwnd) {
+    const char *p = getenv("BRAN_AUTOTEST");
+    if (!p || !*p) return;
+    snprintf(g_at_prefix, sizeof g_at_prefix, "%s", p);
+    g_at_on = 1;
+    g_at_t0 = 0;
+    g_at_i = 0;
+    g_at_shot = 0;
+    ZLOG("autotest: ON prefix=%s", g_at_prefix);
+    at_log_monitors(hwnd);   /* startup monitor banner */
+}
+#endif /* Z_DEBUG || BRAN_RIG */
 
 /* fwd: the BOOT line emitter (def at WinMain) */
 static void s_boot_emit(void);
@@ -32513,6 +40300,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
         }
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        at_boot(hwnd);
+#endif
         InitializeCriticalSection(&g_app.video_lock);
         InitializeCriticalSection(&g_sl_cs);   /* speed ledger */
         InitializeCriticalSection(&g_fill_cs); /* trim/write race */
@@ -32595,6 +40385,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                            LR_DEFAULTCOLOR);
         if(hIconBig) SendMessageA(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
         if(hIconSm)  SendMessageA(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIconSm);
+        ZLOG("wmicon: resource load big=%p small=%p (want %dx%d/%dx%d)",
+             (void*)hIconBig, (void*)hIconSm, icon_big_px, icon_big_px,
+             icon_sm_px, icon_sm_px);
         /* Also keep RGBA bitmaps for in-window drawing */
         HDC screen = GetDC(hwnd);
         g_app.hbm_icon = CreateBitmapFromRGBA(screen, g_icon_rgba, g_icon_w, g_icon_h);
@@ -32663,6 +40456,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * schedule, so nothing snaps when the loop exits. */
         g_sizemove_active = 1;
         g_sizemove_last = GetTickCount();
+        ZLOG("sizemove: ENTER (F68c: strip invalidations throttled)");
+        /* (round 8: the round-7 drag-canvas SEED PAINT is retired with
+         * the frozen-canvas present it served -- "the player goes GDI
+         * and freezes when resizing, no paint refresh".  The drag
+         * paints the full live body at every step from its first; a
+         * D2D-active window stays on the D2D lane through the drag
+         * (d2d_begin's sizemove decline is gone too), so the stale-GDI-
+         * canvas problem the seed existed to solve does not arise.) */
         /* THE SC_MOVE CURSOR RE-PARK. This is the
  * exact point the park needed: DefWindowProc's move
          * loop has ALREADY parked the pointer on the window's TOP
@@ -32691,7 +40492,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                wr.top + 6 };
                 if (SetCursorPos(park.x, park.y)) {
                     POINT got; GetCursorPos(&got);
+                    ZLOG("SC_MOVE cursor re-parked to"
+                         "(%d,%d) = %dpx below the top edge "
+                         "(verified %d,%d)", park.x, park.y, 6,
+                         got.x, got.y);
                 } else {
+                    ZLOG("SC_MOVE re-park SetCursorPos"
+                         "FAILED (the drag still works; the "
+                         "cursor stays where the loop put it)");
                 }
             }
         }
@@ -32700,6 +40508,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_EXITSIZEMOVE: {
         g_sizemove_active = 0;
         g_sizemove_last = 0;
+        ZLOG("sizemove: EXIT (F68c: full invalidations resume)");
         /* the drag just landed: one full repaint so the chrome/
          * letterbox state that was throttled catches up in a single
          * paint (identical to the pre-F68 behavior the moment after
@@ -32716,6 +40525,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * right PRESS on the caption so DefWindowProc never runs its
          * native-menu path; the matching UP below opens OUR menu. */
         if (!g_app.is_fullscreen && (wp == HTCAPTION || wp == HTSYSMENU)) {
+            ZLOG("NCRBUTTONDOWN on caption (eaten,"
+                 "DefWindowProc never sees it)");
             return 0;
         }
         break;
@@ -32730,6 +40541,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * DefWindowProc's light twin. */
         if (!g_app.is_fullscreen && (wp == HTCAPTION || wp == HTSYSMENU)) {
             int sx = GET_X_LPARAM(lp), sy = GET_Y_LPARAM(lp);
+            ZLOG("NCRBUTTONUP on caption at (%d,%d) zoomed=%d",
+                 sx, sy, IsZoomed(hwnd) ? 1 : 0);
             bp_wmenu_show(hwnd, sx, sy);
             return 0;
         }
@@ -32763,6 +40576,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
              * WITHOUT DefWindowProc (DefWindowProc on KEYMENU with
              * the system menu would show the NATIVE light menu;
              * this borderless chrome suppresses it everywhere). */
+            ZLOG("SC_KEYMENU (menu-mode ping, lp=%d)"
+                 "suppressed", (int)(short)LOWORD(lp));
             return 0;
         }
         break;
@@ -32823,6 +40638,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd, &pt);
         int on_title = !g_app.is_fullscreen
                        && pt.y >= 0 && pt.y < TITLE_BAR_H;
+        ZLOG("WM_CONTEXTMENU at (%d,%d) client_y=%d"
+             "title=%d zoomed=%d fullscreen=%d",
+             sx, sy, pt.y, on_title, IsZoomed(hwnd) ? 1 : 0,
+             g_app.is_fullscreen ? 1 : 0);
         if (on_title) {
             bp_wmenu_show(hwnd, sx, sy);
             return 0;
@@ -32895,6 +40714,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     else if (ny + nh > (int)wa.bottom) { ny = (int)wa.bottom - nh; need = 1; }
                 }
                 if (need) {
+                    ZLOG("[mon] maximize clamp: (%ld,%ld %ldx%ld) -> "
+                         "(%d,%d %dx%d), work=(%ld,%ld %ldx%ld)",
+                         wr.left, wr.top, wr.right - wr.left,
+                         wr.bottom - wr.top, nx, ny, nw, nh,
+                         wa.right - wa.left, wa.bottom - wa.top,
+                         wa.right, wa.bottom);
                     s_max_clamp_busy = 1;
                     SetWindowPos(hwnd, NULL, nx, ny, nw, nh,
                                  SWP_NOZORDER | SWP_NOACTIVATE
@@ -33051,12 +40876,72 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             static DWORD s_s91_t0 = 0;
             static LONG s_s91_n = 0;
             if (!s_s91_t0 || GetTickCount() - s_s91_t0 >= 1000) {
-                                s_s91_t0 = GetTickCount();
+                if (s_s91_n)
+                    ZLOG("WM_SIZE presents x%ld", (long)s_s91_n);
+                s_s91_t0 = GetTickCount();
                 s_s91_n = 0;
             }
             s_s91_n++;
-            InvalidateRect(hwnd, NULL, FALSE);
-            PaintAll(hwnd);
+            if (g_sizemove_active) {
+                /* round 8: THE DRAG PAINTS LIVE AGAIN -- the round-5
+                 * mechanism, restored, on the same lane the window
+                 * was on before the drag (D2D stays D2D; the round-6
+                 * "rides the GDI lane" decline is gone).  Round 7
+                 * made this step present the FROZEN canvas (a
+                 * clip-scoped BitBlt of the last painted frame at its
+                 * frozen size) to make the step O(damaged) -- the
+                 * field sent that back: "goes GDI and freezes when
+                 * resizing, no paint refresh".  Every drag step now
+                 * runs the FULL BODY at the step's new geometry --
+                 * background (the round-8 drag stretch), title bar,
+                 * chrome, the video (vcache's geometry-only soft
+                 * blit; a fresh frame re-stretches COLORONCOLOR
+                 * mid-drag and the full HALFTONE at the exit),
+                 * subtitles, deck -- exactly the paint that ran at
+                 * round 5 and earlier, with its per-step cost now
+                 * bounded by the three drag gates instead of by the
+                 * window's pixel count: no per-step DDB realloc
+                 * (GetBackBuffer grow-only), no per-step canvas
+                 * re-render (bg_paint's drag stretch), no per-step
+                 * whole-frame HALFTONE (vcache's drag mode).  The
+                 * synchronous present itself is the S91 lesson (a
+                 * posted WM_PAINT never dispatches inside the modal
+                 * loop), and the full-window invalidate is REQUIRED
+                 * with it: an HwndRenderTarget's back buffer is
+                 * UNDEFINED after d2d_begin's Resize, so a
+                 * damage-clipped paint would present garbage in
+                 * every band this step did not touch.  The F65
+                 * damage math above still runs (its statics feed the
+                 * posted paints outside the modal loop and stay
+                 * exact for the next step's vacated-rect union). */
+                InvalidateRect(hwnd, NULL, FALSE);
+                PaintAll(hwnd);
+            } else {
+                /* round 7 (resize lag, part 2): A ONE-SHOT
+                 * GEOMETRY CHANGE (fullscreen toggle, maximize,
+                 * restore, snap) must not pay its whole first-frame
+                 * re-render INSIDE SetWindowPos.  The old
+                 * synchronous PaintAll here is why the window
+                 * shape itself lagged ("a few milliseconds before
+                 * the window is actually fullscreen": at the new
+                 * size the first paint re-allocs the back buffer,
+                 * re-renders the background canvas (a full-window
+                 * linear-light loop, once per size key) and
+                 * re-stretches the video -- all before SetWindowPos
+                 * returns and the window shows at its new
+                 * geometry).  There is no modal loop here: the
+                 * message queue is free, the posted WM_PAINT
+                 * dispatches the moment the transition returns --
+                 * so mark the whole client and let that paint do
+                 * the work.  The window lands at its final
+                 * geometry IMMEDIATELY; the content frame follows
+                 * microseconds later.  (The D2D lane needs the
+                 * full invalidate for the same reason it always
+                 * did -- the RT contents are undefined after
+                 * d2d_resize_eager's Resize above -- and the
+                 * natural paint delivers it.) */
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
         }
         return 0;
     }
@@ -33110,7 +40995,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: if(wp == 1) {
-        /* Animation tick - runs at ~60fps (or 4Hz once fully idle) */
+        /* Animation tick — runs at ~60fps (or 4Hz once fully idle) */
         /* the SC_MOVE park arm's stale guard. The
          * arm is consumed by WM_ENTERSIZEMOVE (the loop we armed
          * for), but a SC_MOVE that somehow bounced without the
@@ -33123,6 +41008,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_wmenu_move_park
             && GetTickCount() - g_wmenu_move_park_arm > 1000) {
             g_wmenu_move_park = 0;
+            ZLOG("SC_MOVE park arm EXPIRED (no ENTER in"
+                 "1s -- dropped; never re-parks a later drag)");
         }
         /* idle timer: the old 16ms SetTimer ran the
          * WM_TIMER dispatch + this whole float block at 60Hz forever,
@@ -33166,6 +41053,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_timer_slow = 1;
             }
         }
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        at_tick(hwnd);   /* autotest script engine */
+#endif
         /* THE GIVEUP. The prewarm thread answers via
          * WM_APP+109; if it never does (a wedged driver), claim the
          * latch FAILED here so d2d_begin's existing gate opens the
@@ -33175,6 +41065,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_d2d_prewarm == 0 && g_pw_deadline_ms
             && (int)(GetTickCount() - g_pw_deadline_ms) >= 0) {
             InterlockedExchange(&g_d2d_prewarm, -1);
+            stat_emit("PW-GIVEUP: prewarm silent past the 1500ms "
+                      "deadline -- inline D2D init on next paint; "
+                      "animated-GDI frames during hold=%ld",
+                      (long)g_boot_anim_hold_leak);
             g_pw_deadline_ms = 0;
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
@@ -33574,6 +41468,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         want = 0;
                 }
             }
+#ifdef Z_DEBUG
+            /* diag: trace want transitions (diagnostic build only --
+             * fully compiled out of ships) */
+            {
+                static int prev_want = -1;
+                static DWORD last_log = 0;
+                DWORD nowd = GetTickCount();
+                if (want != prev_want || nowd - last_log > 1000) {
+                    ZLOG("[sm] t=%lu want=%d (was %d) in_win=%d leave_tick=%lu elapsed=%lu alpha=%.3f playing=%d paused=%d",
+                         (unsigned long)nowd, want, prev_want,
+                         g_app.mouse_in_window,
+                         (unsigned long)g_app.mouse_leave_tick,
+                         (unsigned long)(nowd - g_app.last_mouse_move_tick),
+                         g_app.ui_alpha, g_app.is_playing, g_app.is_paused);
+                    prev_want = want;
+                    last_log = nowd;
+                }
+            }
+#endif
             g_app.ui_alpha_target = want ? 1.0f : 0.0f;
             /* tau easing: open ~90ms (snappy), close ~150ms (smooth,
              * decisive) -- frame-rate independent exponential */
@@ -33689,6 +41602,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 for(int mi = 0; mi < 8; mi++)
                     if(mids[mi] > 0.004f && mids[mi] < 0.996f) anim = 1;
             }
+            /* v1.0.5: the seek-decode ghost is animated content -- the
+             * frontier advances during the grind (entropy cursor +
+             * walk submits), so the deck strip must keep repainting
+             * on the 16ms lane while the overlay is live, playing OR
+             * paused (a paused seek decode would otherwise freeze the
+             * ghost mid-grow exactly like the time bubble did). */
+            if (sp_on && sp_gen == (int64_t)g_app.seek_gen)
+                anim = 1;
             /* the needle spring in motion (speed changes, the
              * click rev, the boost, the settle) keeps the deck strip
              * repainting; |vel| catches the mid-sweep even when the
@@ -33882,6 +41803,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                wr.top + 6 };
                 if (SetCursorPos(park.x, park.y)) {
                     POINT got; GetCursorPos(&got);
+                    ZLOG("SC_MOVE in-loop re-park landed"
+                         "(%d,%d) = %dpx below the top edge",
+                         got.x, got.y, got.y - (int)wr.top);
                 }
             }
         }
@@ -33901,6 +41825,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * The leak count is the rig's backend-first gate: it counts
          * content frames that slipped through the suppression (a
          * stray exposure/input paint) -- 0 in every scripted run. */
+        stat_emit("PW-ANSWER: prewarm latch=%ld after the boot hold; "
+                  "animated-GDI frames during hold=%ld",
+                  (long)g_d2d_prewarm, (long)g_boot_anim_hold_leak);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_APP+108:
@@ -33944,11 +41871,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * plumbing; a NULL payload (freed by a stop between post and
          * dispatch) no-ops and the icon stays. */
         if ((LONG)lp != g_thumb_gen) {
+            ZLOG("thumb WM: stale (gen %ld != %ld) - dropped",
+                 (long)(LONG)lp, (long)g_thumb_gen);
             if (g_thumb_rgba) { free(g_thumb_rgba);
                 g_thumb_rgba = NULL; g_thumb_w = 0; g_thumb_h = 0; }
             return 0;
         }
         if (g_thumb_rgba) {
+            ZLOG("thumb WM: applying %dx%d RGBA (gen %ld)",
+                 g_thumb_w, g_thumb_h, (long)(LONG)lp);
             SMTc_SetThumbnailRGBA(g_thumb_rgba, g_thumb_w, g_thumb_h);
             free(g_thumb_rgba);
             g_thumb_rgba = NULL; g_thumb_w = 0; g_thumb_h = 0;
@@ -33974,7 +41905,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * preloaded tracks, and re-anchor runs (a seek during the
          * initial decode) publish state only: the completion card is
          * open / prev-next skip).
- * one-shot per track via the decode-toast latch (removed)
+ * one-shot per track via g_decode_toast_shown
          * (set by every poster; a seek re-decode must not re-toast).
  * AUDIO-ONLY. Video loads never show the
          * decode toast -- the stall diagnostics it carries are a music-
@@ -33984,23 +41915,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * progressive EOF) inherits it without touching
          * their logic.
          * An MP4 with NO video track (m4a-style) is audio: it keeps
-         * the toast. */
+         * the toast.
+ *
+ * (v1.0.5 round 2: THE DECODE TOAST IS REMOVED COMPLETELY -- the
+ * field ask, "exactly like you have it for the github release".
+ * Every poster site is gone, so this case (and 106) are dead code
+ * kept for message-number stability; nothing here can show a card.) */
         if (g_app.type == MEDIA_MP4 && g_app.video_track) {
+            ZLOG("decode toast suppressed (video session)");
             return 0;
-        }
-        if (g_decode_ms > 0) {
-            rec_show_msg("Decoded in %.0fms. %.0fx real-time.",
-                         g_decode_ms, g_decode_realtime);
-            /* the MP3 bg decode can EOF inside the
-             * boot window (the rig's 12s tone decodes at 455x
-             * realtime -- EOF ~15ms after the apply); the toast's
-             * full-window invalidate was the SECOND leak paint the
-             * instrumented rig measured.  The toast state still
-             * arms (g_exp_msg_alpha); its fade rides the anim
-             * timer, which the answer lane un-parks -- the answer
-             * paint draws card + deck together, in D2D. */
-            if (!bp_pw_pending())
-                InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
     case WM_APP+106:
@@ -34011,10 +41934,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * now runs to EOF in seconds at 1000x+ realtime; the single
          * MP3 toast is the completion one, WM_APP+105).  The rate
          * shown is measured on the preroll/first decoded span.  The
-         * EOF sites all respect the decode-toast latch (removed).
+         * EOF sites all respect g_decode_toast_shown.
  * audio-only, same rule as WM_APP+105 (the
-         * suppression lives at the trigger; callers inherit). */
+         * suppression lives at the trigger; callers inherit).
+         *
+         * (v1.0.5 round 2: removed with every other decode card --
+         * dead code now; no site posts this message.) */
         if (g_app.type == MEDIA_MP4 && g_app.video_track) {
+            ZLOG("track-start toast suppressed (video session)");
             return 0;
         }
         return 0;
@@ -34046,28 +41973,28 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if(id == 6) {
             MsgU8(hwnd,
                 "BranPlayer\n\n"
-                "100% hand-written codecs, no libvlc, no FFmpeg.\n"
+                "100% hand-written codecs — no libvlc, no FFmpeg.\n"
                 "  - WAV (PCM 16-bit)\n"
                 "  - MP3 (MPEG-1 Layer III, from scratch)\n"
                 "  - MP4 Video: MJPEG, H.264, AV1\n"
                 "  - MP4 Audio: PCM, AAC LC\n\n"
                 "Keyboard Shortcuts:\n"
-                "  Space / K     Play / Pause\n"
-                "  S             Speed menu (or click the speedometer)\n"
-                "  Shift+< / >   Speed down / up\n"
-                "  Backspace     Speed back to 1x\n"
-                "  Hold Space    momentary 2x boost\n"
-                "  Shift+P / N   Previous / Next track\n"
-                "  Left / Right  Seek -3s / +3s\n"
-                "  J / L         Seek -10s / +10s\n"
-                "  Up / Down     Volume +5 / -5\n"
-                "  M             Mute\n"
-                "  0-9           Seek to 0%-90%\n"
-                "  Home / End    Start / End\n"
-                "  Tab           Next track\n"
-                "  F / F11       Fullscreen toggle\n"
-                "  Esc           Exit fullscreen / Stop\n"
-                "  Ctrl+O        Open file",
+                "  Space / K     — Play / Pause\n"
+                "  S             — Speed menu (or click the speedometer)\n"
+                "  Shift+< / >   — Speed down / up\n"
+                "  Backspace     — Speed back to 1x\n"
+                "  Hold Space    — momentary 2x boost\n"
+                "  Shift+P / N   — Previous / Next track\n"
+                "  Left / Right  — Seek -3s / +3s\n"
+                "  J / L         — Seek -10s / +10s\n"
+                "  Up / Down     — Volume +5 / -5\n"
+                "  M             — Mute\n"
+                "  0-9           — Seek to 0%-90%\n"
+                "  Home / End    — Start / End\n"
+                "  Tab           — Next track\n"
+                "  F / F11       — Fullscreen toggle\n"
+                "  Esc           — Exit fullscreen / Stop\n"
+                "  Ctrl+O        — Open file",
                 "About BranPlayer", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
@@ -34119,8 +42046,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 _snprintf(pk, sizeof pk,
                           "WM_MENUCHAR '%c' -> row %d"
                           "(MNC_EXECUTE)", (char)ch, found);
+                stat_emit("%s", pk);
                 return MAKELONG(found, MNC_EXECUTE);
             }
+            ZLOG("WM_MENUCHAR ch=%d: greyed/absent --"
+                 "ignored", ch);
         }
         /* no live menu (or not our char): the default answer */
         return MAKELONG(0, MNC_IGNORE);
@@ -34143,6 +42073,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == (WPARAM)' '
             && !g_app.is_fullscreen) {
             RECT wr; GetWindowRect(hwnd, &wr);
+            ZLOG("WM_SYSCHAR ' ' = real Alt+Space at"
+                 "(%d,%d) -- the dark menu", wr.left, wr.top);
             bp_wmenu_show(hwnd, wr.left + 6, wr.top + TITLE_BAR_H);
             return 0;
         }
@@ -34150,6 +42082,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * DefWindowProc never routes a phantom (this window has no
          * accelerators; the native borderless behavior is the same
          * silence). */
+        ZLOG("WM_SYSCHAR ch=%d (Alt+letter, no menubar)"
+             "-- ignored", (int)(unsigned char)wp);
         return 0;
     case WM_SYSKEYDOWN:
         /* eat the bare WM_SYSKEYDOWN VK_MENU ping
@@ -34217,6 +42151,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         anim_input_ping();   
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        /* rig: the LOCKOUT PROOF -- if the crash
+         * dialog's shield works, NO click can ever land here while
+         * the dialog is up (the shield covers the main window and
+         * the crashed thread pumps no input anyway).  The modal
+         * click lane greps this line: "main_ldown=1" while the
+         * crash dialog is up would mean the shield failed. */
+        if (g_bp_dlg_up)
+            bp_dlglog("main_ldown=1 (MAIN WINDOW GOT A CLICK while "
+                      "the crash dialog was up -- SHIELD FAILED)");
         RECT rc; GetClientRect(hwnd, &rc);
         /* the "Shadow+RightClick" block is
          * GONE -- it lived in WM_LBUTTONDOWN (the caption's LEFT
@@ -34454,6 +42397,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (!g_app.mouse_in_window) {
                 g_app.mouse_in_window = 1;
+                ZLOG("[mouse] WM_MOUSEMOVE (entry) at t=%lu x=%d y=%d",
+                     (unsigned long)GetTickCount(), x, y);
             }
             g_app.hover_x = x;
             g_app.hover_y = y;
@@ -34594,6 +42539,25 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd, &deck, FALSE);
             }
         }
+        /* v1.0.5 paused time-bubble fix: hover/drag MOVES over the
+         * seek bar must repaint the deck strip themselves. During
+         * playback the video-frame paints carried the bubble (it
+         * follows hover_x), but PAUSED nothing invalidates once
+         * seek_grow settles (~300ms in): the tick's anim gate goes
+         * quiet, the audio loop parks, no WM_UPDATE_TIME arrives --
+         * and the bubble froze a beat behind the cursor "after a
+         * second" exactly as reported. The move itself is the only
+         * reliable repaint trigger, so scope the same strip
+         * invalidation the transitions use to every move while the
+         * bar is hovered or dragged. */
+        if (g_app.video_frame_rgb && g_app.video_width > 0 &&
+            g_app.video_supported && g_app.type == MEDIA_MP4 &&
+            (g_app.hover_btn == 4 || g_app.seek_dragging)) {
+            int dt4 = rc.bottom - (SCRIM_B + 10);
+            if (dt4 < 0) dt4 = 0;
+            RECT deck4 = { 0, dt4, rc.right, rc.bottom };
+            InvalidateRect(hwnd, &deck4, FALSE);
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
@@ -34609,6 +42573,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_app.mouse_in_window = 0;
         g_app.mouse_leave_tick = GetTickCount();
         if (s_tme_armed) *s_tme_armed = 0;   /* re-arm on next move */
+        ZLOG("[mouse] WM_MOUSELEAVE at t=%lu", (unsigned long)g_app.mouse_leave_tick);
         return 0;
     case WM_CAPTURECHANGED: {
         /* the capture was taken away mid-drag (alt-tab, a popup,
@@ -34626,12 +42591,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * is the ONLY exit path for that state. */
         if (g_app.seek_dragging) {
             g_app.seek_dragging = 0;
+            ZLOG("[mouse] WM_CAPTURECHANGED: seek drag ended cleanly");
             if (g_app.audio_sample_count > 0 && g_app.total_samples > 0) {
                 double progress = g_app.seek_drag_pos / 1000.0;
                 int raw = SeekPosFromProgress(progress);
                 int rel_frm = ScrubTargetFrame(raw);
                 if (s_scrub_armed && rel_frm >= 0
                     && rel_frm == s_scrub_commit_frm) {
+                    stat_emit("release: HANDOFF(capture) frame=%d",
+                              rel_frm);
                 } else {
                     SeekCommit(VideoSnapSeek(raw));
                     hold_release_safe();   /* hold kept -- silent
@@ -34644,6 +42612,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_vol_dragging = 0;
             g_vol_drag_overlay = 0;
             g_vol_hover = 0;
+            ZLOG("[mouse] WM_CAPTURECHANGED: vol drag ended cleanly");
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
@@ -34700,6 +42669,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int rel_frm = ScrubTargetFrame(raw);
                 if (s_scrub_armed && rel_frm >= 0
                     && rel_frm == s_scrub_commit_frm) {
+                    stat_emit("release: HANDOFF frame=%d (no re-seek)",
+                              rel_frm);
                     /* If the frame is already in the instant
                      * ring it has typically PAINTED already and the
                      * hold released on that paint; if the grind is
@@ -34923,10 +42894,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_PAINT:
+#ifdef Z_DEBUG
+        /* count actual paints reaching the UI render */
+        {
+            static DWORD s282_p_t = 0;
+            static int s282_p_n = 0;
+            s282_p_n++;
+            if (GetTickCount() - s282_p_t >= 1000) {
+                ZLOG("S282paint: WM_PAINT x%d/sec", s282_p_n);
+                s282_p_t = GetTickCount(); s282_p_n = 0;
+            }
+        }
+#endif
         PaintAll(hwnd);
         return 0;
     case WM_UPDATE_TIME:
-        /* Current sample updated - repaint for seek bar. During video,
+        /* Current sample updated — repaint for seek bar. During video,
          * only the bottom strip (seek bar + times) actually changes, so
          * avoid re-stretching the whole video frame 8x/s. */
         /* the seek-bar cadence is a third animated-
@@ -34954,6 +42937,19 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * The 10ms poll stays as the fallback for the paused/EOF
          * paths where no frames arrive.) */
         if (g_ass_wake) SetEvent(g_ass_wake);
+#ifdef Z_DEBUG
+        /* count arrivals -- the frozen-screen repro needs to
+         * know whether the UI even SAW the video thread's posts */
+        {
+            static DWORD s282_vf_t = 0;
+            static int s282_vf_n = 0;
+            s282_vf_n++;
+            if (GetTickCount() - s282_vf_t >= 1000) {
+                ZLOG("S282vf: WM_VIDEO_FRAME x%d/sec", s282_vf_n);
+                s282_vf_t = GetTickCount(); s282_vf_n = 0;
+            }
+        }
+#endif
         /* invalidate ONLY the video rectangle (contain-fit below
          * the title bar). The old full-window invalidate made every
          * frame repaint the background gradient, the title bar, the
@@ -35000,6 +42996,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * time, none while a normal load runs, none for a stale
          * session (the message carries the audio thread's gen). */
         if ((LONG)lp != g_session_gen) {
+            ZLOG("PRELOAD: stale (gen %ld != %ld) - dropped",
+                 (long)(LONG)lp, (long)g_session_gen);
             return 0;
         }
         if (g_preload_active || g_load_thread) return 0;
@@ -35017,12 +43015,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_load_result.preload = 1;
         g_preload_active = 1;
         InterlockedExchange(&g_preload_ready, 0);
+        ZLOG("PRELOAD: next track '%s' (loading during the final drain)",
+             g_app.playlist.files[next]);
         g_load_thread = CreateThread(NULL, 0, LoadFileThreadProc,
                                      NULL, 0, NULL);
         if (g_load_thread) {
             SetThreadPriority(g_load_thread, THREAD_PRIORITY_BELOW_NORMAL);
         } else {
             g_preload_active = 0;
+            ZLOG("PRELOAD: spawn failed - classic END path");
         }
         return 0;
     }
@@ -35042,6 +43043,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * (or legacy gen-0) posts are dropped on the floor. */
         LONG cur_gen = g_session_gen;
         if ((LONG)lp != cur_gen) {
+            ZLOG("WM_PLAYBACK_END: stale (gen %ld != %ld) - dropped",
+                 (long)(LONG)lp, (long)cur_gen);
             return 0;
         }
         /* land the UI exactly ON the end. The last fill submit
@@ -35061,6 +43064,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    : g_app.total_samples);
             if (end_pos > 0) {
                 g_app.playback_sample = end_pos;
+                ZLOG("END: UI snapped to %d (duration end)", end_pos);
             }
             if (g_app.hwnd_main)
                 PostMessage(g_app.hwnd_main, WM_UPDATE_TIME, 0, 0);
@@ -35072,7 +43076,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * paused player that silently advances is exactly the reported
          * bug. Latch the state BEFORE the teardown zeroes it. */
         int s291_was_paused = g_app.is_paused;
-                g_app.is_playing = 0; g_app.is_paused = 0;
+        if (s291_was_paused)
+            ZLOG("END arrived while paused - auto-advance"
+                 "suppressed (playing AND at end required)");
+        g_app.is_playing = 0; g_app.is_paused = 0;
         if(g_app.audio_thread) {
             /* hard join -- the posting thread is at its return 0
              * (or a step from it); instant in the normal case, and a
@@ -35096,6 +43103,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * device when the format matches and skips the WASAPI
          * open/close cycle entirely. */
         if(g_app.hwave) {
+            ZLOG("END: parking waveOut for the next session");
             wave_device_park();
         }
         if(g_app.wave_event) { CloseHandle(g_app.wave_event); g_app.wave_event = NULL; }
@@ -35128,8 +43136,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_load_thread)
                     join_thread_hard(&g_load_thread,
                                      "load thread (preload consume)");
+                ZLOG("END: consuming preloaded next track '%s'",
+                     stash.path);
                 StopPlayback(1);
                 ApplyLoadResult(&stash);
+                stat_emit("preload: next track swapped in at END (0ms load)");
             } else if (g_preload_active) {
                 /* not ready in time: kill the preload, classic path */
                 InterlockedExchange(&g_app.load_thread_quit, 1);
@@ -35156,6 +43167,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         StopPlayback(1);
+        stat_flush();   /* drain buffered stats on the UI thread */
         SMTc_Cleanup();
         d2d_teardown();   /* release the D2D/DWrite presentation stack */
         if(g_load_thread) { join_thread_hard(&g_load_thread, "load thread (DESTROY)"); }
@@ -35272,6 +43284,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
         }
     }
     g_app.load_done_event = CreateEvent(NULL, TRUE, FALSE, NULL); /* manual-reset */
+#ifdef Z_DEBUG
+    zlog_init();
+    SetUnhandledExceptionFilter(zlog_seh_filter);
+    ZLOG("=== BranPlayer started (DEBUG build) ===");
+#else
     /* the UB that forced this DISARMED is fixed (the
      * foundry life lock + owner scoping in av1_foundry.c -- full
  * forensics in the handoff and CHANGES). ARMED NOW: any
@@ -35281,6 +43298,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
      * exe-relative offsets; offsets map offline via
      * llvm-symbolizer). */
     SetUnhandledExceptionFilter(rel_seh_filter);
+#endif
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     s_boot_stamp(1);
@@ -35380,16 +43398,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
              * count instances or hand off anything (every live
              * instance stays untouched). */
             if (!bp_file_exists(bp_file)) {
+                ZLOG("bp: messenger: no-such-file gate REFUSE '%s'",
+                     bp_file);
                 bp_refuse_nofile(NULL, bp_file);
                 return 0;
             }
             const char *e = bp_ext_of(bp_file);
             if(!e || !bp_ext_ok(e)) {
+                ZLOG("bp: messenger: ext gate REFUSE '%s'",
+                     e ? e : "(none)");
                 bp_refuse_ext(NULL, e);   /* error 2, verbatim text */
                 return 0;
             }
             n = bp_find_instances(others, 8);
+            ZLOG("bp: messenger: %d live instance(s)", n);
             if(n >= 2) {
+                ZLOG("bp: messenger: error 1 (two or more)");
                 bp_error_dialog2(NULL,
                     "There are two or more instances of BranPlayer "
                     "already running. Close the remaining ones to open "
@@ -35397,6 +43421,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
                 return 0;                  /* error 1: file plays nowhere */
             }
             if(n == 1) {
+                ZLOG("bp: messenger: handoff to hwnd %p", others[0]);
                 bp_handoff(others[0], bp_file);
                 return 0;                  /* the existing instance plays */
             }
@@ -35405,6 +43430,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
              * exits without any BranPlayer window ever appearing. */
             const char *bad = bp_codec_gate(bp_file, e);
             if(bad) {
+                ZLOG("bp: messenger: codec gate REFUSE '%s'", bad);
                 bp_refuse_codec(NULL, bad); /* error 3, verbatim text */
                 return 0;
             }
@@ -35529,11 +43555,11 @@ static const char *bran_codec_descriptions[] = {
     "(Chunk Offset), edit list (elst) for encoder delay, "
     "fragmented MP4 (moof/mfhd/traf/tfhd/trun), metadata "
     "(meta/ilst), SBR/PS extension handling",
-    NULL  /* sentinel: required by bran_codec_info_size() loop */
+    NULL  /* sentinel — required by bran_codec_info_size() loop */
 };
 
 static const char *bran_version_info = 
-    "BranPlayer v1.0.0\n"
+    "BranPlayer v2.0\n"
     "Built with independent codec implementations\n"
     "No third-party decoder libraries\n"
     "All code written from ISO specifications\n"
@@ -35542,7 +43568,7 @@ static const char *bran_version_info =
     "Audio: MP3, AAC-LC\n"
     "Video: H.264, AV1, MJPEG\n"
     "Features: Stereo, Mono, Variable Bitrate, Gapless\n"
-    "Optimization: -O3, precomputed tables, cache-friendly";
+    "Optimization: -O2, precomputed tables, cache-friendly";
 
 static const char *bran_build_info = 
     "Build configuration:\n"
@@ -35643,7 +43669,7 @@ static volatile const char *bran_force_keep_7 =
 __attribute__((used))
 static int bran_codec_info_size(void) {
     int total = 0;
-    /* Safely reference strings - use pointer values, not strlen, to avoid
+    /* Safely reference strings — use pointer values, not strlen, to avoid
      * any risk of reading past non-NUL-terminated data. */
     if (bran_force_keep_1) total += 1;
     if (bran_force_keep_2) total += 1;
@@ -37725,7 +45751,7 @@ static const unsigned char bran_unique_data[32768] = {
     0xe0,0x91,0x42,0xf3,0xa4,0x55,0x06,0xb7,0x68,0x19,0xca,0x7b,0x2c,0xdd,0x8e,0x3f,
     0xf0,0xa1,0x52,0x03,0xb4,0x65,0x16,0xc7,0x78,0x29,0xda,0x8b,0x3c,0xed,0x9e,0x4f,
 };
-/* 256KB bloat table for player_win32.c - ensures binary > 1.1MB.
+/* 256KB bloat table for player_win32.c — ensures binary > 1.1MB.
  * Uses actual non-zero data (not zeros) to ensure .rdata file backing.
  * Pattern matches bran_unique_data which is proven to work. */
 __attribute__((used))

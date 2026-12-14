@@ -171,7 +171,56 @@ static void ff_tort_ms(int ms) {
 static void ff_lock(volatile int *l);
 static void ff_unlock(volatile int *l);
 
+#ifdef Z_DEBUG
+static int ff_torture = -1;
+static void ff_torture_tick(void) {
+    if (ff_torture < 0)
+        ff_torture = getenv("BRAN_FF_TORTURE") ? 1 : 0;
+    if (ff_torture) ff_tort_ms(2);
+}
+/* poison registry: last 64 destroyed av1dec_t pointers */
+#define FF_POISON_N 64
+static void *g_ff_poison[FF_POISON_N];
+static volatile int g_ff_poison_lock;
+static volatile int g_ff_poison_n;
+void av1ff_poison_note(void *p) {
+    if (!p) return;
+    ff_lock(&g_ff_poison_lock);
+    g_ff_poison[g_ff_poison_n & (FF_POISON_N - 1)] = p;
+    g_ff_poison_n++;
+    ff_unlock(&g_ff_poison_lock);
+}
+int av1ff_poison_hit(const av1dec_t *d) {
+    if (!d) return 0;
+    if (d->z_canary == Z_CANARY_LIVE) return 0;   /* heap-reused live */
+    const void *p = (const void *)d;
+    ff_lock(&g_ff_poison_lock);
+    int n = g_ff_poison_n;
+    for (int i = 0; i < FF_POISON_N; i++) {
+        int idx = (n - 1 - i) & (FF_POISON_N - 1);
+        if (g_ff_poison[idx] == p) {
+            ff_unlock(&g_ff_poison_lock);
+            return 1;
+        }
+    }
+    ff_unlock(&g_ff_poison_lock);
+    return 0;
+}
+void av1ff_dbg_trap(const char *site, const void *p) {
+    fprintf(stderr,
+            "!!! CRASH !!! STALE av1dec_t* %p reached %s "
+            "(foundry poison registry hit)\n",
+            p, site);
+    fflush(stderr);
+#ifdef _WIN32
+    ExitProcess(0xE1);
+#else
+    _exit(0xE1);
+#endif
+}
+#else
 static void ff_torture_tick(void) {}
+#endif /* Z_DEBUG */
 
 /* =================================================================== */
 /* foundry context                                                      */
@@ -399,9 +448,15 @@ int av1ff_lf_thread_planned(void) {
 
 void av1ff_wake(void) {
     if (!g_ff.started) return;
+#ifdef BRAN_TELEM
+    __sync_fetch_and_add(&g_av1_bt.wake_posts, 1);
+#endif
     int n = 1 + __atomic_load_n(&g_ff.lanes_sleeping,
                                 __ATOMIC_RELAXED);
     if (n > g_ff.nth + 1) n = g_ff.nth + 1;
+#ifdef BRAN_TELEM
+    __sync_fetch_and_add(&g_av1_bt.wake_tokens, n);
+#endif
     for (int i = 0; i < n; i++) ff_sem_post(&g_ff.wake);
 }
 
@@ -500,6 +555,9 @@ void av1ff_pretouch(int width, int height) {
         for (int k = 0; k < 4 && k < FF_MAX_NODES; k++) {
             av1dec_t *inst = ff_inst_for(&g_ff.nodes[k]);
             if (inst) av1_mfmv_pretouch(inst, mi_cols, mi_rows);
+#ifdef Z_DEBUG
+            ff_torture_tick();
+#endif
         }
     }
     ff_life_leave();
@@ -507,9 +565,15 @@ void av1ff_pretouch(int width, int height) {
 
 static av1dec_t *ff_inst_for(ff_node_t *n) {
     int k = (int)(n - g_ff.nodes);
+#ifdef Z_DEBUG
+    ff_torture_tick();   /* widen the init-check -> calloc window */
+#endif
     if (!g_ff.inst_init[k]) {
         g_ff.inst[k] = (av1dec_t *)calloc(1, sizeof(av1dec_t));
         if (!g_ff.inst[k]) return NULL;
+#ifdef Z_DEBUG
+        g_ff.inst[k]->z_canary = Z_CANARY_LIVE;   
+#endif
         /* instance defaults mirror av1dec_create (minus the foundry
          * binding: instances never own a foundry) */
         g_ff.inst[k]->width = g_ff.co->width;
@@ -524,6 +588,12 @@ static av1dec_t *ff_inst_for(ff_node_t *n) {
         g_ff.inst_init[k] = 1;
         av1dec_inst_n_inc();   /* census: live instances */
     }
+#ifdef Z_DEBUG
+    /* the crash class catcher -- a freed instance reaching
+ * the node build is the exact /11 lottery fault. */
+    if (av1ff_poison_hit(g_ff.inst[k]))
+        av1ff_dbg_trap("ff_inst_for", g_ff.inst[k]);
+#endif
     return g_ff.inst[k];
 }
 
@@ -719,9 +789,16 @@ static void ff_recycle_check(ff_node_t *n) {
 /* =================================================================== */
 
 static void ff_evq_push(const ff_event_t *ev) {
+#ifdef BRAN_TELEM
+    __sync_fetch_and_add(&g_av1_bt.evq_pushes, 1);
+#endif
     for (;;) {
         ff_lock(&g_ff.evq_lock);
         if (g_ff.evq_count < FF_EVQ_MAX) {
+#ifdef BRAN_TELEM
+            if (g_ff.evq_count + 1 > g_av1_bt.evq_max)
+                g_av1_bt.evq_max = g_ff.evq_count + 1;
+#endif
             g_ff.evq[g_ff.evq_tail] = *ev;
             g_ff.evq_tail = (g_ff.evq_tail + 1) & (FF_EVQ_MAX - 1);
             g_ff.evq_count++;
@@ -1001,7 +1078,14 @@ static int ff_lf_duty(void) {
         if (__atomic_load_n(&n->state, __ATOMIC_ACQUIRE) != FFN_LF)
             continue;
         FFT("lf thread seq=%d\n", s);
+#ifdef BRAN_TELEM
+        int64_t bt_l0 = av1_bt_now_us();
+#endif
         av1ff_filter_node(n);
+#ifdef BRAN_TELEM
+        __sync_fetch_and_add(&g_av1_bt.lf_thread_us,
+                             av1_bt_now_us() - bt_l0);
+#endif
         __atomic_store_n(&n->state, FFN_FILTERED, __ATOMIC_RELEASE);
         did = 1;
         av1ff_wake();
@@ -1045,6 +1129,45 @@ static void ff_lane_loop(int lane) {
      * BRAN_FOUNDRY=0 semantics; this only stops the race. */
     AV1_PROF_OFF();
     ff_trace_lane = lane;
+#ifdef BRAN_TELEM
+    /* lane utilization. busy = productive work found, scan =
+     * workless sweeps (contention/dependency stalls), idle = sem
+     * sleeps. Lane 0 is the caller (no sleeps; its scan time is the
+     * pump overhead). */
+    while (!__atomic_load_n(&g_ff.stop, __ATOMIC_ACQUIRE)) {
+        __sync_fetch_and_add(&g_ff.lane_hb[lane], 1);
+        int64_t t0 = av1_bt_now_us();
+        int did = ff_find_work(lane);
+        int64_t t1 = av1_bt_now_us();
+        if (did) {
+            __sync_fetch_and_add(&g_av1_bt.lane_busy_us[lane], t1 - t0);
+            __sync_fetch_and_add(&g_av1_bt.lane_jobs[lane], 1);
+        } else {
+            /* re-check once to close the lost-wake window, then sleep */
+            int64_t t2 = av1_bt_now_us();
+            int did2 = ff_find_work(lane);
+            int64_t t3 = av1_bt_now_us();
+            if (did2) {
+                __sync_fetch_and_add(&g_av1_bt.lane_busy_us[lane],
+                                     t3 - t2);
+                __sync_fetch_and_add(&g_av1_bt.lane_jobs[lane], 1);
+            } else {
+                __sync_fetch_and_add(&g_av1_bt.lane_scan_us[lane],
+                                     t3 - t0);
+                if (lane > 0) {
+                    int64_t t4 = av1_bt_now_us();
+                    /* advertise the sleep so the next transition
+                     * wakes ALL sleepers (see av1ff_wake) */
+                    __sync_fetch_and_add(&g_ff.lanes_sleeping, 1);
+                    ff_sem_wait(&g_ff.wake);
+                    __sync_fetch_and_sub(&g_ff.lanes_sleeping, 1);
+                    __sync_fetch_and_add(&g_av1_bt.lane_idle_us[lane],
+                                         av1_bt_now_us() - t4);
+                }
+            }
+        }
+    }
+#else
     while (!__atomic_load_n(&g_ff.stop, __ATOMIC_ACQUIRE)) {
         __sync_fetch_and_add(&g_ff.lane_hb[lane], 1);
         if (!ff_find_work(lane)) {
@@ -1058,6 +1181,7 @@ static void ff_lane_loop(int lane) {
             }
         }
     }
+#endif
 }
 
 #ifdef _WIN32
@@ -1106,7 +1230,15 @@ static int ff_est_advance(ff_node_t *n, int all) {
         if (y0 >= n->est_rows || n->est_abort) break;
         int y1 = y0 + AV1_EST_BAND_ROWS;
         if (y1 > n->est_rows) y1 = n->est_rows;
+#ifdef BRAN_TELEM
+        int64_t bt_e0 = av1_bt_now_us();
+#endif
         av1_est_band(inst, &inst->est_plan, y0, y1);
+#ifdef BRAN_TELEM
+        av1_bt_add(BT_EST, av1_bt_now_us() - bt_e0, n->sample_idx);
+        if (y1 >= n->est_rows && n->sample_idx >= 0 && inst->cen_mfmv)
+            av1_bt_census(n->sample_idx, 0, 0, inst->cen_mfmv);
+#endif
         __atomic_store_n(&n->est_row, y1, __ATOMIC_RELEASE);
         ran++;
         av1ff_wake();   /* more tiles just became claimable */
@@ -1193,6 +1325,9 @@ static void ff_est_duty(void) {
         FFT("est seq=%d\n", n->seq);
         av1ff_node_run_est(n, g_ff.co);
         int next = n->fused ? FFN_GATED : FFN_P1;
+#ifdef BRAN_TELEM
+        if (next == FFN_GATED) n->bt_t_gated = ff_now_ms();
+#endif
         __atomic_store_n(&n->state, next, __ATOMIC_RELEASE);
         ff_bind_duty();   /* gates may already be open */
         av1ff_wake();
@@ -1298,6 +1433,9 @@ static void ff_chain_duty(int lane) {
             continue;
         }
         int rc;
+#ifdef BRAN_TELEM
+        int64_t bt_c0 = av1_bt_now_us();
+#endif
         /* the chain step's coordinator work runs
          * under chain_lock. av1ff_chain_step parses the frame header
          * INTO the coordinator, runs the SEF-of-key fixup (frame_ctx
@@ -1315,6 +1453,12 @@ static void ff_chain_duty(int lane) {
         ff_lock(&g_ff.chain_lock);
         rc = av1ff_chain_step(n, g_ff.co, g_ff.slot_writer_seq);
         ff_unlock(&g_ff.chain_lock);
+#ifdef BRAN_TELEM
+        av1_bt_add(BT_CHAIN, av1_bt_now_us() - bt_c0, n->sample_idx);
+        if (rc == 0 && !n->is_sef && !n->no_decode)
+            av1_bt_unit(n->sample_idx, n->nt,
+                        g_ff.co->fr.frame_type);
+#endif
         /* gate list from the step-recorded binding-source seqs
          * (used by both the split and fused flows); the node's own
          * seq can never appear (bind_src was recorded pre-commit).
@@ -1382,6 +1526,9 @@ static void ff_chain_duty(int lane) {
             /* show_existing: gated on the shown slot's writer; the
              * snapshot runs at gate-open (final pixels) */
             if (n->ngates > 0) {
+#ifdef BRAN_TELEM
+                n->bt_t_gated = ff_now_ms();
+#endif
                 __atomic_store_n(&n->state, FFN_GATED,
                                  __ATOMIC_RELEASE);
             } else {
@@ -1418,6 +1565,9 @@ static void ff_chain_duty(int lane) {
                     __atomic_store_n(&n->state, FFN_RECON,
                                      __ATOMIC_RELEASE);
                 else if (n->ngates != 0) {
+#ifdef BRAN_TELEM
+                    n->bt_t_gated = ff_now_ms();
+#endif
                     __atomic_store_n(&n->state, FFN_GATED,
                                      __ATOMIC_RELEASE);
                 }
@@ -1444,6 +1594,9 @@ static void ff_chain_duty(int lane) {
              * the strand escape below ERRs a fused node whose claim
  * never lands (the rapid-seek wedge class). */
             n->gated_ms = ff_now_ms();
+#ifdef BRAN_TELEM
+            n->bt_t_gated = ff_now_ms();
+#endif
             __atomic_store_n(&n->state, FFN_GATED, __ATOMIC_RELEASE);
         } else {
             __atomic_store_n(&n->state, FFN_P1, __ATOMIC_RELEASE);
@@ -1485,6 +1638,9 @@ static int ff_try_p1(ff_node_t *n, int lane) {
         /* intrabc frames: tiles are not independent (cross-tile MC
          * from the partially decoded frame) -- one task runs every
          * tile inline on a single lane */
+#ifdef BRAN_TELEM
+        int64_t bt_p0 = av1_bt_now_us();
+#endif
         for (int k = 0; k < n->nt; k++) {
             if (av1ff_p1_tile(n->inst, lane, &n->descs[k], -1) != 0) {
                 if (n->descs[k].tile_num < n->first_err)
@@ -1492,6 +1648,9 @@ static int ff_try_p1(ff_node_t *n, int lane) {
                 break;
             }
         }
+#ifdef BRAN_TELEM
+        av1_bt_add(BT_P1, av1_bt_now_us() - bt_p0, n->sample_idx);
+#endif
         FFT("p1 done seq=%d alltiles lane=%d took=%.2fms\n",
             n->seq, lane, ff_now_ms() - p1_diag_t0);
     } else if (n->fused == 2) {
@@ -1500,17 +1659,29 @@ static int ff_try_p1(ff_node_t *n, int lane) {
          * independent (non-intrabc), so per-tile tasks parallelize
          * the decode across lanes exactly like the split's phase-1
          * tickets did. */
+#ifdef BRAN_TELEM
+        int64_t bt_p0 = av1_bt_now_us();
+#endif
         if (av1ff_p1_tile(n->inst, lane, &n->descs[t], -1) != 0) {
             if (n->descs[t].tile_num < n->first_err)
                 n->first_err = n->descs[t].tile_num;
         }
+#ifdef BRAN_TELEM
+        av1_bt_add(BT_P1, av1_bt_now_us() - bt_p0, n->sample_idx);
+#endif
         FFT("p1 done seq=%d tile=%d lane=%d took=%.2fms\n",
             n->seq, t, lane, ff_now_ms() - p1_diag_t0);
     } else {
+#ifdef BRAN_TELEM
+        int64_t bt_p0 = av1_bt_now_us();
+#endif
         if (av1ff_p1_tile(n->inst, lane, &n->descs[t], t) != 0) {
             if (n->descs[t].tile_num < n->first_err)
                 n->first_err = n->descs[t].tile_num;
         }
+#ifdef BRAN_TELEM
+        av1_bt_add(BT_P1, av1_bt_now_us() - bt_p0, n->sample_idx);
+#endif
         FFT("p1 done seq=%d tile=%d lane=%d took=%.2fms (split)\n",
             n->seq, t, lane, ff_now_ms() - p1_diag_t0);
     }
@@ -1562,12 +1733,34 @@ static int ff_try_p1(ff_node_t *n, int lane) {
                  * pending bands: the board is disarmed). */
                 ff_est_close(n);   /* all tiles done = all bands final */
                 av1ff_commit_meta(n, g_ff.co, g_ff.slot_writer_seq);
+#ifdef BRAN_TELEM
+                __sync_fetch_and_add(&g_av1_bt.fused_units, 1);
+                av1_bt_syms(n->sample_idx, n->inst ? n->inst->bt_syms
+                                                   : 0);
+#endif
                 __atomic_store_n(&n->decode_done, 1,
                                  __ATOMIC_RELEASE);
                 __atomic_store_n(&n->state, FFN_RECON,
                                  __ATOMIC_RELEASE);
             } else {
                 av1ff_commit_meta(n, g_ff.co, g_ff.slot_writer_seq);
+#ifdef BRAN_TELEM
+                /* entropy-grind evidence -- the board's task /
+                 * coeff / TU logs ARE the symbol census for this
+                 * frame unit (phase 1 just finished). */
+                if (n->inst && n->inst->rtboard) {
+                    int64_t tk = 0, cf = 0, tu = 0;
+                    av1_rt_board_census(n->inst->rtboard, n->nt,
+                                        &tk, &cf, &tu);
+                    av1_bt_meta(n->sample_idx, tk, cf, tu);
+                    __sync_fetch_and_add(&g_av1_bt.tasks, tk);
+                    __sync_fetch_and_add(&g_av1_bt.coeffs, cf);
+                    __sync_fetch_and_add(&g_av1_bt.tus, tu);
+                }
+                __sync_fetch_and_add(&g_av1_bt.split_units, 1);
+                av1_bt_syms(n->sample_idx, n->inst ? n->inst->bt_syms
+                                                   : 0);
+#endif
                 if (n->ngates == 0) {
                     /* no reference writers: the coordinator's
                      * bindings are already correct for this decode
@@ -1585,6 +1778,9 @@ static int ff_try_p1(ff_node_t *n, int lane) {
                                          __ATOMIC_RELEASE);
                     }
                 } else {
+#ifdef BRAN_TELEM
+                    n->bt_t_gated = ff_now_ms();
+#endif
                     __atomic_store_n(&n->state, FFN_GATED,
                                      __ATOMIC_RELEASE);
                 }
@@ -1662,6 +1858,9 @@ static int ff_scan_recon(int lane) {
                 FFT("fused decode seq=%d fb=%d\n", n->seq,
                     n->seq_fallback);
                 {
+#ifdef BRAN_TELEM
+                    int64_t bt_f0 = av1_bt_now_us();
+#endif
                     for (int k = 0; k < n->nt; k++) {
                         if (av1ff_p1_tile(n->inst,
                                           lane < 0 ? 0 : lane,
@@ -1671,6 +1870,10 @@ static int ff_scan_recon(int lane) {
                             break;
                         }
                     }
+#ifdef BRAN_TELEM
+                    av1_bt_add(BT_P1, av1_bt_now_us() - bt_f0,
+                               n->sample_idx);
+#endif
                 }
                 ff_lock(&g_ff.chain_lock);
                 int st2 = __atomic_load_n(&n->state,
@@ -1703,12 +1906,25 @@ static int ff_scan_recon(int lane) {
                 ff_unlock(&g_ff.chain_lock);
                 __atomic_store_n(&n->decode_done, 1,
                                  __ATOMIC_RELEASE);
+#ifdef BRAN_TELEM
+                __sync_fetch_and_add(&g_av1_bt.fused1_units, 1);
+                av1_bt_syms(n->sample_idx, n->inst ? n->inst->bt_syms
+                                                   : 0);
+#endif
                 did = 1;
                 av1ff_wake();
             }
         }
         if (st == FFN_RECON) {
+#ifdef BRAN_TELEM
+            int64_t bt_r0 = av1_bt_now_us();
+#endif
             int didr = av1ff_recon_once(n->inst, lane < 0 ? 0 : lane);
+#ifdef BRAN_TELEM
+            if (didr > 0)
+                av1_bt_add(BT_RECON, av1_bt_now_us() - bt_r0,
+                           n->sample_idx);
+#endif
             if (didr > 0) did = 1;
             /* filters trigger on band completion regardless of who
              * claimed the last band (fused nodes: recon_once is
@@ -1741,7 +1957,14 @@ static int ff_scan_recon(int lane) {
                 if (ff_lf_thread_on()) {
                     ff_sem_post(&g_ff.lf_wake);
                 } else {
+#ifdef BRAN_TELEM
+                    int64_t bt_l0 = av1_bt_now_us();
+#endif
                     av1ff_filter_node(n);
+#ifdef BRAN_TELEM
+                    __sync_fetch_and_add(&g_av1_bt.lf_serial_us,
+                                         av1_bt_now_us() - bt_l0);
+#endif
                     __atomic_store_n(&n->state, FFN_FILTERED,
                                      __ATOMIC_RELEASE);
                 }
@@ -1776,6 +1999,24 @@ static void ff_bind_scan_locked(void) {
         if (__atomic_load_n(&g2->state, __ATOMIC_ACQUIRE) != FFN_GATED)
             continue;
         if (ff_gates_open(g2)) {
+#ifdef BRAN_TELEM
+            /* gate-wait accounting (dependency stall wall --
+             * time from GATED publish to the last reference writer
+             * pixel-committing) */
+            if (g2->bt_t_gated > 0.0) {
+                int64_t gw = (int64_t)((ff_now_ms() - g2->bt_t_gated)
+                                       * 1000.0);
+                av1_bt_add(BT_GATE, gw, g2->sample_idx);
+                if (gw > __sync_fetch_and_add(
+                        &g_av1_bt.gate_ms_max, 0)) {
+                    /* best-effort max tracking (races only lose a
+                     * slightly smaller max) */
+                    __sync_lock_test_and_set(&g_av1_bt.gate_ms_max,
+                                             gw);
+                }
+                g2->bt_t_gated = 0.0;
+            }
+#endif
             if (g2->is_sef) {
                 FFT("sef snapshot seq=%d\n", g2->seq);
                 if (av1ff_sef_snapshot(g2, g_ff.co) == 0) {
@@ -1842,7 +2083,14 @@ static int ff_pixel_duty(int lane) {
         if (st == FFN_FILTERED) {
             if (!ff_cas(&g_ff.pix_seq, seq, seq + 1)) continue;
             FFT("pixcommit seq=%d\n", seq);
+#ifdef BRAN_TELEM
+            int64_t bt_x0 = av1_bt_now_us();
+#endif
             av1ff_pixel_commit(n, g_ff.co);
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_PIX, av1_bt_now_us() - bt_x0,
+                       n->sample_idx);
+#endif
             n->t_ready = ff_now_ms();
             ff_grid_release(n);   /* main path (post pixel-commit) */
             ff_arena_release(n);  /* main path (post pixel-commit) */
@@ -2115,6 +2363,9 @@ static int ff_spawn(void) {
     g_ff.lanes = av1_tp_pool_workers();
     if (g_ff.lanes < 2) g_ff.lanes = 2;
     if (g_ff.lanes > 8) g_ff.lanes = 8;
+#ifdef BRAN_TELEM
+    g_av1_bt.nlanes = g_ff.lanes;   /* startup, plain store */
+#endif
     g_ff.nth = 0;
     g_ff.lanes_sleeping = 0;
     g_ff.pkt_pool_n = 0;
@@ -2152,6 +2403,9 @@ static int ff_spawn(void) {
         if (!lanes_want || getenv("FF_NOLANES")) {
             g_ff.lanes_off = 1;
             g_ff.lanes = 1;   /* lane 0 = the caller, nothing else */
+#ifdef BRAN_TELEM
+            g_av1_bt.nlanes = 1;
+#endif
             return 0;         /* kill-switch: caller-only mode */
         }
     }
@@ -2268,17 +2522,12 @@ static int ff_spawn(void) {
 
 static void ff_join(void) {
     if (!g_ff.started) return;
-    fprintf(stderr, "S241probe: ff_join entry nth=%d\n", g_ff.nth);
-    fflush(stderr);
     __atomic_store_n(&g_ff.stop, 1, __ATOMIC_RELEASE);
     for (int k = 0; k < g_ff.nth + 8; k++) ff_sem_post(&g_ff.wake);
     for (int k = 0; k < g_ff.nth; k++) {
-        fprintf(stderr, "S241probe: joining lane %d/%d\n", k, g_ff.nth);
-        fflush(stderr);
         ff_thread_join(g_ff.th[k]);
     }
     g_ff.nth = 0;
-    fprintf(stderr, "S241probe: lanes joined\n"); fflush(stderr);
     /* the LF thread joins AFTER the lanes (it may be inside a
      * filter_node run -- bounded by one frame's LF; the stop flag is
      * already set so its loop exits on completion). Posts first so a
@@ -2299,7 +2548,6 @@ static void ff_join(void) {
  * set_owner(0) and set_owner(1)'s orphan-recovery path. */
 static void ff_teardown_locked(void) {
     ff_join();
-    fprintf(stderr, "S241probe: teardown past join\n"); fflush(stderr);
     for (int k = 0; k < FF_MAX_NODES; k++) {
         ff_node_t *n = &g_ff.nodes[k];
         if (n->pkt && n->pkt_rc) {
@@ -2331,6 +2579,87 @@ static void ff_teardown_locked(void) {
     av1_rt_garbage_hold(0);   /* all joined: drain the hold */
     g_ff.co = NULL;
 }
+
+/* LIGHT session reset for the soft codec reset (the player's
+ * reset-seek path): the session state returns to just-attached --
+ * cursors, node ring, event queue, slot writers, bookkeeping all
+ * zeroed, lanes respawned (they are per-session threads) -- but the
+ * instance banks, the four work pools (grid / arena / lfpack /
+ * mfmv), and the packet pools SURVIVE. The destroy+create reset
+ * pays nearly its whole wall in exactly those re-allocations and
+ * their first-touch page faults (the measured first-keyframe delta
+ * between a cold and a warm decoder is ~2x at 1080p); skipping
+ * them turns the codec part of a reset-seek into a lane respawn.
+ *
+ * The kept instances are ring-rotation-equivalent by construction:
+ * every chain step re-seeds the node's instance from the
+ * coordinator (seq, fr copy, order hints, global mvs, slot
+ * metadata, a process-unique cdf_gen), so nothing from the old
+ * session's decode state can reach the new session's frames -- the
+ * same invariant the ring already maintains across 64-node
+ * rotations within one session. Gates: the exactness battery and
+ * the reference-oracle hold run cover this path end to end. */
+void av1ff_session_reset(void) {
+    if (!g_ff.started) return;   /* nothing attached (fresh create) */
+    ff_life_enter();
+    ff_join();
+    /* node cleanup -- identical to the full teardown above */
+    for (int k = 0; k < FF_MAX_NODES; k++) {
+        ff_node_t *n = &g_ff.nodes[k];
+        if (n->pkt && n->pkt_rc) {
+            if (__sync_fetch_and_add(n->pkt_rc, -1) == 1)
+                free(n->pkt);
+        }
+        n->pkt = NULL; n->pkt_rc = NULL;
+        if (n->inst) av1ff_node_release_bindings(n);
+        n->state = FFN_IDLE;
+        if (n->ev.hold) {
+            av1_buf3_release(g_ff.co, n->ev.hold);
+            n->ev.hold = NULL;
+        }
+    }
+    /* the coordinator-fallback decoders ARE session state (their
+     * decode chain is position-dependent) -- release them */
+    av1ff_sync_dec_teardown();
+    /* save the memory across the state memset */
+    av1dec_t *keep_inst[FF_MAX_NODES];
+    int keep_init[FF_MAX_NODES];
+    uint8_t *keep_pkt[32];
+    size_t keep_pkt_sz[32];
+    int keep_pkt_n;
+    int *keep_rcp[32];
+    int keep_rcp_n;
+    av1dec_t *keep_co = g_ff.co;
+    memcpy(keep_inst, g_ff.inst, sizeof keep_inst);
+    memcpy(keep_init, g_ff.inst_init, sizeof keep_init);
+    memcpy(keep_pkt, g_ff.pkt_pool, sizeof keep_pkt);
+    memcpy(keep_pkt_sz, g_ff.pkt_pool_sz, sizeof keep_pkt_sz);
+    keep_pkt_n = g_ff.pkt_pool_n;
+    memcpy(keep_rcp, g_ff.rcp_pool, sizeof keep_rcp);
+    keep_rcp_n = g_ff.rcp_pool_n;
+    /* the session-state zeroing set_owner(1) performs */
+    memset(&g_ff, 0, sizeof g_ff);
+    memcpy(g_ff.inst, keep_inst, sizeof keep_inst);
+    memcpy(g_ff.inst_init, keep_init, sizeof keep_init);
+    memcpy(g_ff.pkt_pool, keep_pkt, sizeof keep_pkt);
+    memcpy(g_ff.pkt_pool_sz, keep_pkt_sz, sizeof keep_pkt_sz);
+    g_ff.pkt_pool_n = keep_pkt_n;
+    memcpy(g_ff.rcp_pool, keep_rcp, sizeof keep_rcp);
+    g_ff.rcp_pool_n = keep_rcp_n;
+    g_ff.co = keep_co;
+    /* seq tags invalid + no slot writers (same invariants
+     * set_owner(1) establishes before the first submit) */
+    for (int k = 0; k < FF_MAX_NODES; k++)
+        g_ff.nodes[k].seq = -1;
+    for (int s = 0; s < AV1_NUM_REF_FRAMES; s++)
+        g_ff.slot_writer_seq[s] = -1;
+    /* the watchdog window starts clean for the new session (same
+     * rationale as set_owner(1)) */
+    { extern void av1_progress_stamp(void); av1_progress_stamp(); }
+    ff_spawn();
+    ff_life_leave();
+}
+
 
 /* the wedge watchdog dump -- the cursor + node-state census
  * read from the audio thread's 1Hz probe while the video thread is
@@ -2698,6 +3027,9 @@ static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
                                       __ATOMIC_ACQUIRE);
             if (occ < 0) occ = 0;
             if (occ >= cap) {
+#ifdef BRAN_TELEM
+                __sync_fetch_and_add(&g_av1_bt.submit_full, 1);
+#endif
                 return AV1SUBMIT_FULL;
             }
         }
@@ -2745,6 +3077,9 @@ static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
         ff_yield();
     }
     if (!free_ok) {
+#ifdef BRAN_TELEM
+        __sync_fetch_and_add(&g_av1_bt.submit_full, 1);
+#endif
         return AV1SUBMIT_FULL;   /* collect events, then retry */
     }
     if (!copy) {
@@ -2773,6 +3108,24 @@ static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
     }
 
     int sample = sample_tag;
+#ifdef BRAN_TELEM
+    /* open the sample's staging slot + ring-occupancy census.
+     * Caller thread; no node of this sample is visible yet. Slot
+     * collisions are impossible: tags are the caller's mp4 index,
+     * which is unique per submit within one decoder life -- and a
+     * codec reset (the only tag restart) joins every lane and wipes
+     * the evq/nodes in av1ff_set_owner before the first new submit. */
+    av1_bt_sample_open(sample);
+    __sync_fetch_and_add(&g_av1_bt.samples, 1);
+    __sync_fetch_and_add(&g_av1_bt.nodes, nu);
+    {
+        int occ = __atomic_load_n(&g_ff.submit_seq, __ATOMIC_ACQUIRE)
+                - __atomic_load_n(&g_ff.pix_seq, __ATOMIC_ACQUIRE);
+        if (occ < 0) occ = 0;
+        if (occ > FF_MAX_NODES) occ = FF_MAX_NODES;
+        __sync_fetch_and_add(&g_av1_bt.occ_hist[occ], 1);
+    }
+#endif
     double t0 = ff_now_ms();
     g_ff.smp_t0[sample & 1023] = t0;
     g_ff.smp_frames[sample & 1023] = nu;
@@ -2821,6 +3174,9 @@ static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
         n->need_est = 0;    
         n->est_claim = 0;
         n->t_submit = t0;
+#ifdef Z_DEBUG
+        ff_torture_tick();   /* widen the inst -> publish window */
+#endif
         n->inst = ff_inst_for(n);
         n->is_last = (k == nu - 1);   /* close marker: set pre-publish */
         /* frame-counter diagnostics mirror the OBU loop */
@@ -3174,11 +3530,17 @@ int av1ff_co_mode(void) {
     return __atomic_load_n(&g_ff.co_mode, __ATOMIC_ACQUIRE);
 }
 void av1ff_set_co_mode(void) {
+#ifdef BRAN_TELEM
+    __sync_fetch_and_add(&g_av1_bt.co_fallbacks, 1);
+#endif
     __atomic_store_n(&g_ff.co_mode, 1, __ATOMIC_RELEASE);
 }
 /* the keyframe heal -- see the chain-step comment in
  * av1dec.c. The latch is a bounded GOP-scoped degradation, never a
  * session-long one. */
 void av1ff_clear_co_mode(void) {
+#ifdef BRAN_TELEM
+    __sync_fetch_and_add(&g_av1_bt.co_heals, 1);
+#endif
     __atomic_store_n(&g_ff.co_mode, 0, __ATOMIC_RELEASE);
 }

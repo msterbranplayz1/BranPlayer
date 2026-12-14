@@ -291,6 +291,7 @@ static inline __attribute__((always_inline)) void sx_copy(void *dst,
     if (n & 1) d[0] = s[0];
 }
 
+
 /* round 2: the 4K census found the hot libc-call traffic ABOVE
  * sx_fill's 128-byte switch (itx dead batches 256..2048B, grid-reset
  * border strips, tile entropy-context rows) -- but round 1's

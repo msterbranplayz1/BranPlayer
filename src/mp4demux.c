@@ -24,7 +24,7 @@
  *              stss   (sync samples / keyframes, optional)
  *        edts
  *          elst       (edit list - PTS offset / composition shift)
- *    mdat            (the actual sample bytes - accessed via offsets)
+ *    mdat            (the actual sample bytes — accessed via offsets)
  *
  *  After mp4_open(), every track has:
  *    - sample_sizes[]: per-sample byte size
