@@ -43,6 +43,10 @@
  *       final) and released at node recycle (buf3 refcounts)
  *     - output events are pushed and emitted in decode order
  * - the sync path is preserved verbatim (BRAN_FOUNDRY=0)*/
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* r25: pthread_tryjoin_np (the bounded join) --
+                         * before ANY glibc header */
+#endif
 #include "av1_internal.h"
 #include "av1_profile.h"
 
@@ -53,6 +57,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+/* _GNU_SOURCE was defined at the top of the file (before the first
+ * glibc header) for pthread_tryjoin_np */
 #include <pthread.h>
 #include <semaphore.h>
 #include <sched.h>
@@ -264,6 +270,7 @@ typedef struct {
     /* event queue (FIFO, decode-ordered pushes) */
     ff_event_t evq[FF_EVQ_MAX];
     volatile int evq_head, evq_tail, evq_count;
+    volatile long evq_drops;   /* r25: events dropped at stop/deadline */
     volatile int evq_lock;
 
     /* sample bookkeeping (player logging) */
@@ -337,6 +344,121 @@ typedef struct {
 } ff_ctx_t;
 
 static ff_ctx_t g_ff;
+
+/* =================================================================== */
+/* THE WEDGE LATCH (r24)                                                *
+ *                                                                     *
+ * The field's freeze class ("most 1080p files instantly freeze the    *
+ * player and do not open; some show the first frame and freeze; some  *
+ * play audio with only the first frame; seeking at any point          *
+ * instantly freezes and hangs it" -- always and ONLY files at or      *
+ * below the monitor's resolution, i.e. the NATIVE decode lane with    *
+ * the wide foundry alive; 4K/DFD files keep playing) decomposes       *
+ * into one root mechanism: a foundry session stops making progress    *
+ * (a dependency-stuck node graph -- gates never open, lanes idle,     *
+ * submit bounces FULL forever) and the TWO unbounded caller loops     *
+ * spin forever: the sync decode's collect-wait (the UI-thread open    *
+ * probe and the audio thread's silent lane) and, on the video         *
+ * thread, the submit-FULL retry.  The in-unit spins were already      *
+ * covered by av1_progress_dead(); the dependency-stuck shape has NO   *
+ * running unit, so nothing called it.  Every later UI join of a       *
+ * wedged worker (video thread, grind) then hung the UI inside its     *
+ * handler: the permanent "(Not Responding)".                          *
+ *                                                                     *
+ * The latch is the class kill, exactly the r23 drain-cap playbook     *
+ * applied to the decode side:                                        *
+ *   1. av1ff_wedge_mark() -- set ONCE per process, with the census    *
+ *      (node states, cursor gaps, lane + LF hearts) captured at the   *
+ *      moment of the wedge; the field log names the stuck structure   *
+ *      in one line.                                                   *
+ *   2. av1ff_enabled() returns 0 once latched: every decoder          *
+ *      created from then on is the SEQUENTIAL lane (the documented    *
+ *      BRAN_FOUNDRY=0 twin -- slower, always-correct).                *
+ *   3. av1ff_submit() refuses (AV1SUBMIT_WEDGED) so the video         *
+ *      thread stops feeding the dead foundry and runs its             *
+ *      recovery (hard codec reset at the previous keyframe; the       *
+ *      recreated decoder is sequential via 2).                        *
+ *   4. The sync collect loop in av1dec_decode_frame aborts on the     *
+ *      latch (fail-fast) and on its own no-progress deadline          *
+ *      (the first detector -- see av1dec.c).                          *
+ * One wedge per process costs at most one bounded stall; playback     *
+ * continues on the sequential lane; the UI can never hang on the      *
+ * foundry again.                                                      *
+ * =================================================================== */
+static volatile int g_ff_wedge = 0;
+static char g_ff_wedge_census[1536];
+void av1ff_stall_dump(void);   /* defined below (the FF_STALLDUMP
+                               * instrument; the census reuses it) */
+
+int av1ff_wedged(void) {
+    return __atomic_load_n(&g_ff_wedge, __ATOMIC_ACQUIRE);
+}
+
+/* R29: is d the coordinator a wedge's frozen detach left pinned?
+ * (see av1_internal.h -- av1dec_destroy skips every free for it) */
+int av1ff_owner_is_frozen(av1dec_t *d) {
+    return d && __atomic_load_n(&g_ff_wedge, __ATOMIC_ACQUIRE)
+             && g_ff.co == d;
+}
+
+const char *av1ff_wedge_census_text(void) {
+    return g_ff_wedge_census;
+}
+
+void av1ff_wedge_mark(const char *who) {
+    if (__sync_fetch_and_add(&g_ff_wedge, 1) > 0) return;  /* once */
+    /* R27: kill the banded board too -- a lane / the LF thread
+     * leaked by the bounded join may still be inside its claim /
+     * driver loop, and the session that owns those nodes is about
+     * to be abandoned. The claimer skips pending job bodies and
+     * the driver breaks + retires (see av1_filter.c g_bb_abort). */
+    { extern void av1_bb_abort_set(int on); av1_bb_abort_set(1); }
+    /* the census: node states + cursor gaps + the hearts.  Bounded
+     * (FF_MAX_NODES) and race-tolerant (a tearing read can only
+     * produce a wrong count in the log line, never a wrong
+     * decision -- the decision is the latch itself). */
+    int stc[16] = { 0 };
+    int live = 0;
+    for (int k = 0; k < FF_MAX_NODES; k++) {
+        int st = __atomic_load_n(&g_ff.nodes[k].state,
+                                 __ATOMIC_ACQUIRE);
+        if (st == FFN_IDLE) continue;
+        live++;
+        if (st >= 0 && st < 16) stc[st]++;
+    }
+    long hb[8];
+    for (int k = 0; k < 8; k++)
+        hb[k] = (k <= g_ff.nth && g_ff.lane_hb)
+            ? __atomic_load_n(&g_ff.lane_hb[k], __ATOMIC_RELAXED)
+            : -1;
+    int n = snprintf(g_ff_wedge_census, sizeof g_ff_wedge_census,
+        "live=%d st[WAIT=%d EST=%d P1=%d GATED=%d RECON=%d LF=%d "
+        "FILT=%d READY=%d ERR=%d] gap(chain=%d pix=%d ev=%d "
+        "sub=%d) lanes=%d hb=%ld/%ld/%ld/%ld lfhb=%ld stop=%d "
+        "evq_drops=%ld",
+        live,
+        stc[1], stc[2], stc[3], stc[4], stc[5], stc[6],
+        stc[7], stc[8], stc[9],
+        (int)(g_ff.submit_seq - g_ff.chain_seq),
+        (int)(g_ff.submit_seq - g_ff.pix_seq),
+        (int)(g_ff.submit_seq - g_ff.ev_seq),
+        (int)g_ff.submit_seq,
+        g_ff.nth, hb[0], hb[1], hb[2], hb[3],
+        (long)__atomic_load_n(&g_ff.lf_hb, __ATOMIC_RELAXED),
+        (int)__atomic_load_n(&g_ff.stop, __ATOMIC_ACQUIRE),
+        (long)g_ff.evq_drops);
+    (void)n;
+    /* r25 -- one compact line.  The old two-part stderr blob (the
+     * census + the full per-node FF_STALLDUMP) never reached the
+     * field anyway: the player writes its log only on a clean
+     * close, and a force-close after a hang takes the log with it.
+     * The census STRING survives for the player's one [FFWEDGE]
+     * line; the per-node dump stays behind FF_STALLDUMP (rig). */
+    fprintf(stderr,
+            "FFWEDGE latch set by %s (%s) -- every later decoder "
+            "runs the sequential lane\n",
+            who ? who : "?", g_ff_wedge_census);
+}
 
 /* FF_TRACE=1: one line per state transition (stderr)
  * FF_TRACE=2: same, with a monotonic-ms timestamp + lane id.
@@ -501,6 +623,15 @@ int av1ff_enabled(void) {
 #if defined(AV1_BLKDBG) || defined(AV1_CANARY)
     return 0;   /* debug builds: instrumented statics are not shared */
 #else
+    /* THE WEDGE LATCH (r24): once a session has wedged, the
+     * foundry is dead for the whole process -- every decoder
+     * created after the mark binds NO foundry and decodes on the
+     * sequential lane (the BRAN_FOUNDRY=0 twin: slower, always
+     * correct, and structurally immune to the wedge class).  The
+     * check sits AFTER the cache so a latch set mid-process flips
+     * the answer for every later create without rebuilding the
+     * env-derived part. */
+    if (av1ff_wedged()) return 0;
     static int cached = -1;
     if (cached < 0) {
         cached = 0;
@@ -521,6 +652,129 @@ static ff_node_t *ff_node_seq(int want) {
     ff_node_t *n = &g_ff.nodes[want & (FF_MAX_NODES - 1)];
     return __atomic_load_n(&n->seq, __ATOMIC_ACQUIRE) == want ? n
                                                               : NULL;
+}
+
+/* region-gated recon: the filtered frontier of writer node `seq`.
+ * -1 = no fence needed (writer recycled / errored / committed);
+ * the value is the writer's filt_rows (acquire-paired with the
+ * filter thread's per-band release stores). A writer that has not
+ * reached FFN_LF yet reports 0 -- the gate only opened because
+ * every gate_seq writer was at LF-or-later, so this can only race
+ * a recycled-ID miss (treated as done, same as the gate). */
+static int ff_rgate_env(void);   /* the kill switch (defined below) */
+
+/* the field-log predicate: is the region gate eligible in this
+ * session's shape (the wide foundry: the LF-thread plan, the v4
+ * native geometry, the split armed, the kill switch off)? Mirrors
+ * the per-node rgate decision's shape terms so the [DECODE] banner
+ * names what actually runs. */
+int av1ff_region_gated(void) {
+    if (ff_rgate_env()) return 0;
+    return av1ff_lf_thread_planned() ? 1 : 0;
+}
+
+int av1ff_frontier_rows(int seq) {
+    ff_node_t *w = ff_node_seq(seq);
+    if (!w) return -1;
+    int st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    if (st == FFN_IDLE || st == FFN_ERR) return -1;
+    if (st >= FFN_READY) return w->filt_h ? w->filt_h : (1 << 30);
+    if (!w->rgate || st < FFN_LF) return 0;
+    return __atomic_load_n(&w->filt_rows, __ATOMIC_ACQUIRE);
+}
+
+/* region-gated recon: the BRAN_NORGATE kill switch (the A/B twin
+ * that restores the classic whole-frame gate + whole-frame filter
+ * stage). Cached once; read on the chain-step and LF paths. */
+static int ff_rgate_env(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("BRAN_NORGATE");
+        cached = (e && *e && strcmp(e, "0")) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* region-gated recon: the writer-side arm, published at the LF
+ * claim BEFORE the FFN_LF state store (the store is the release;
+ * a gate-open scan that sees FFN_LF acquires everything below).
+ * Determines the FINAL plane triple (the one whose rows the filter
+ * stage makes final, progressively) and zeroes the frontier; a
+ * frame whose loop filters are a no-op publishes the full height
+ * immediately (its pixels are final straight out of recon). */
+static void av1ff_lf_arm(ff_node_t *n) {
+    av1dec_t *inst = n->inst;
+    av1_frame_t *fr;
+    int dbOn, cdefRun, lrRun;
+    if (!inst) return;
+    fr = &inst->fr;
+    n->filt_h = fr->frame_height > 0 ? fr->frame_height : 0;
+    n->final_b = inst->cur_b;
+    n->final_p[0] = inst->cur[0];
+    n->final_p[1] = inst->cur[1];
+    n->final_p[2] = inst->cur[2];
+    if (!n->rgate) {
+        n->filt_rows = n->filt_h;   /* not publishing: satisfy any
+                                     * late fence check instantly */
+        return;
+    }
+    av1_lf_stage_plan(inst, &dbOn, &cdefRun, &lrRun);
+    {
+        static int dbg = -1;
+        if (dbg < 0) dbg = getenv("RGATE_DEBUG") ? 1 : 0;
+        if (dbg)
+            fprintf(stderr, "RGATE arm seq=%d rgate=%d h=%d "
+                    "db=%d cdef=%d lr=%d lrtype=%d%d%d\n",
+                    n->seq, n->rgate, n->filt_h, dbOn, cdefRun,
+                    lrRun,
+                    fr->lr_type[0] ? 1 : 0,
+                    fr->lr_type[1] ? 1 : 0,
+                    fr->lr_type[2] ? 1 : 0);
+    }
+    if (!dbOn && !cdefRun && !lrRun) {
+        /* nothing will filter: recon is already final */
+        n->filt_rows = n->filt_h;
+        return;
+    }
+    if (cdefRun && !lrRun && inst->buf3_on) {
+        /* CDEF will run and SWAP (no LR): the final pixels land in
+         * the CDEF scratch triple. Make sure it exists NOW (the
+         * whole-frame stage's capacity-checked acquire keeps the
+         * one we take here) so the published pointer stays valid
+         * through the swap -- the swap only relabels the roles. */
+        if (!inst->cdef_b ||
+            inst->cdef_b->y_stride != inst->y_stride ||
+            inst->cdef_b->buf_h < inst->buf_h) {
+            if (inst->cdef_b)
+                av1_buf3_release(inst, inst->cdef_b);
+            inst->cdef_b = av1_buf3_acquire_exact(inst,
+                                                  inst->y_stride,
+                                                  inst->buf_h);
+        }
+        if (inst->cdef_b) {
+            n->final_b = inst->cdef_b;
+            n->final_p[0] = inst->cdef_b->p[0];
+            n->final_p[1] = inst->cdef_b->p[1];
+            n->final_p[2] = inst->cdef_b->p[2];
+        }
+    }
+    n->filt_rows = 0;
+}
+
+/* region-gated recon: the writer lookup for the region bind
+ * (av1dec.c's av1ff_bind_refs_region): 1 = this writer is
+ * region-capable and has its final triple published (bind THAT);
+ * 0 = bind the coordinator bank slot as before. */
+int av1ff_writer_final(int seq, av1_buf3_t **out_final_b) {
+    ff_node_t *w = ff_node_seq(seq);
+    if (!w) return 0;
+    int st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    if (!w->rgate || st == FFN_IDLE || st == FFN_ERR)
+        return 0;
+    if (!(st == FFN_LF || st == FFN_FILTERED)) return 0;
+    if (!w->final_b) return 0;
+    *out_final_b = w->final_b;
+    return 1;
 }
 
 /* hybrid: does any of this node's binding-source writers still
@@ -584,10 +838,91 @@ static av1dec_t *ff_inst_for(ff_node_t *n) {
         g_ff.inst[k]->seq.subsampling_y = 1;
         g_ff.inst[k]->buf3_on = 1;   /* plane sharing required */
         g_ff.inst[k]->pool_owner = g_ff.co;   /* shared pool */
+        g_ff.inst[k]->fit_sh = g_ff.co->fit_sh;   /* DFD lane */
+        g_ff.inst[k]->fit_out = g_ff.co->fit_out; /* DFD v4 lane */
+        g_ff.inst[k]->dfd_v4 = g_ff.co->dfd_v4;   /* v4 latch decision */
+        g_ff.inst[k]->dfd_v6 = g_ff.co->dfd_v6;   /* DFD v6: the lane
+         * pin MUST ride -- the v6 per-plane geometry helpers read
+         * it at every pixel site (av1_pfit, the chroma layout); an
+         * instance with dfd_v6==0 would FOLD its chroma against
+         * the coordinator's cfull slot bindings (the heap-write
+         * class). Instances are calloc'd so the default IS 0 -- this
+         * mirror is load-bearing, unlike the inert-on-v4 dfd_v3. */
+        g_ff.inst[k]->dfd_v7 = g_ff.co->dfd_v7;   /* DFD v7: the
+         * filter-time LF-skip gate (av1_apply_loop_filters) reads
+         * the INSTANCE's flag -- without this mirror a v7 session's
+         * instances run the v6 folded-LF walk instead of the skip
+         * (the rig's 3x filter disaster). */
+        g_ff.inst[k]->fit_req = g_ff.co->fit_req; /* DFD GEOMETRY: the
+                                    * request must ride or the first
+                                    * parse that touches the latch
+                                    * disarms the instance */
+        g_ff.inst[k]->fit_w = g_ff.co->fit_w;   /* DFD v4 EMIT GEOMETRY
+                                    * -- the sixth report's root cause:
+                                    * the v4 emit fold (dfdv4_emit_fold)
+                                    * keys on d->fit_w to recognize its
+                                    * 2x source; an instance with
+                                    * fit_w==0 (the pre-fix calloc
+                                    * default) can NEVER fold, its
+                                    * emit degrades to the native
+                                    * compact copy clamped into the
+                                    * fit-sized ring, and (with the
+                                    * unclamped claim the hold emit
+                                    * then published) the present
+                                    * reader walked 4x past the slot
+                                    * -- the open-of-z.mp4
+                                    * ACCESS_VIOLATION in the cc_fit
+                                    * chroma stage (j~1904, R9 row
+                                    * ~960-stride). fit_w/fit_h are
+                                    * what make the fold actually fire
+                                    * on THIS lane (the v4 battery ran
+                                    * the sync lane, whose coordinator
+                                    * got them from av1dec_set_fit --
+                                    * five rounds of PASS while the
+                                    * shipped foundry lane never folded
+                                    * once). */
+        g_ff.inst[k]->fit_h = g_ff.co->fit_h;
+        /* NOTE: dfd_v3 deliberately does NOT ride (the fold_ab
+         * regression this round): the v3/v2 pins are A/B twins
+         * whose INSTANCE lane historically runs dfd_v3==0 (the
+         * calloc default) -- two rounds of FOLDHASH gates certified
+         * THAT shape, and mirroring co->dfd_v3 onto the instances
+         * flipped their alloc lane (av1_alloc_refs' v3 native-ref
+         * exception) under the BRAN_DFDV3=1 pin and crashed the
+         * half-res MC in av1_predict_inter (write through a NULL
+         * binding). dfd_v3 is inert on the default v4 lane (every
+         * read is fit_sh-gated and v4 keeps fit_sh==0), so the
+         * field fix does not need it. The g_ff_sync_dec twin DOES
+         * mirror it -- that twin parses headers itself and needs
+         * the full lane state; instances never do. */
         av1_rt_board_alloc(g_ff.inst[k]);
         g_ff.inst_init[k] = 1;
         av1dec_inst_n_inc();   /* census: live instances */
     }
+    /* DFD: re-mirror every fetch -- the coordinator's latch can move
+     * (av1dec_set_fit before the first chain step, or an in-band
+     * sequence header re-parse); the chain is the serial point where
+     * no lane is decoding THIS instance yet. */
+    g_ff.inst[k]->fit_sh = g_ff.co->fit_sh;
+    g_ff.inst[k]->fit_out = g_ff.co->fit_out;   /* DFD v4 re-mirror */
+    g_ff.inst[k]->dfd_v6 = g_ff.co->dfd_v6;     /* DFD v6 re-mirror
+     * (every fetch: the instance geometry helpers must never see a
+     * stale lane) */
+    g_ff.inst[k]->dfd_v7 = g_ff.co->dfd_v7;     /* DFD v7 re-mirror
+     * (every fetch: same staleness contract -- the filter-time
+     * skip must follow the coordinator's CURRENT lane) */
+    g_ff.inst[k]->dfd_v10 = g_ff.co->dfd_v10;   /* DFD v10 re-mirror
+     * (the fifteenth round: the exact-inter tier's keying must
+     * reach the instances with the same staleness contract -- the
+     * inter MC path, the ref-slot alloc exception and the emit
+     * composition all read it per frame; the adaptive arm flips
+     * the coordinator at a keyframe boundary and the next fetch
+     * carries it) */
+    g_ff.inst[k]->fit_req = g_ff.co->fit_req;
+    g_ff.inst[k]->fit_w = g_ff.co->fit_w;
+    g_ff.inst[k]->fit_h = g_ff.co->fit_h;
+    /* dfd_v3 does NOT ride -- see the creation-block note (the
+     * instance lane's v3-pin shape is dfd_v3==0, gate-certified). */
 #ifdef Z_DEBUG
     /* the crash class catcher -- a freed instance reaching
  * the node build is the exact /11 lottery fault. */
@@ -730,6 +1065,7 @@ static void ff_recycle(ff_node_t *n) {
     av1ff_node_release_bindings(n);
     ff_est_close(n);   /* join a band runner + end the borrow */
     ff_grid_release(n);   /* catch-all (ERR / any missed path) */
+    if (n->inst) av1ff_pack_down(n->inst); /* the r16 belt-and-suspenders */
     if (n->pkt && n->pkt_rc) {
         if (__sync_fetch_and_add(n->pkt_rc, -1) == 1) {
             /* pool the copy + free the refcount int (the 
@@ -761,6 +1097,15 @@ static void ff_recycle(ff_node_t *n) {
     n->needs_collect = n->collected = 0;
     __atomic_store_n(&n->ev_pushed, 0, __ATOMIC_RELEASE);
     n->lf_claim = 0;
+    /* region-gated recon: clear the publication state (a reused
+     * node slot must never answer a fence with a stale frontier;
+     * seq-gated readers cannot see it, this is hygiene) */
+    n->rgate = 0;
+    n->filt_rows = 0;
+    n->filt_h = 0;
+    n->final_b = NULL;
+    n->final_p[0] = n->final_p[1] = n->final_p[2] = NULL;
+    if (n->inst) n->inst->rgate_on = 0;
 }
 
 static int ff_recyclable(ff_node_t *n) {
@@ -793,6 +1138,29 @@ static void ff_evq_push(const ff_event_t *ev) {
     __sync_fetch_and_add(&g_av1_bt.evq_pushes, 1);
 #endif
     for (;;) {
+        /* r25 -- THE TEARDOWN-PUSH EXIT.  A queued event must
+         * NEVER out-spin the join: the old loop spun politely on a
+         * full queue FOREVER, ignoring g_ff.stop -- and ff_join
+         * (every destroy: seek soft reset, next-open StopPlayback,
+         * the r24 hard-reset recovery) joins each lane under
+         * g_life_lock.  A collector stalled a few seconds (present
+         * backpressure, a slow driver paint) on hidden-frame-rich
+         * content fills the queue (hidden nodes recycle at READY
+         * while their CLOSE markers linger, so the queue
+         * accumulates past the ring depth); every lane then parks
+         * HERE; the join never returns; the thread that joined
+         * holds g_life_lock forever; every later decoder call from
+         * the UI thread deadlocks INSTANTLY -- the field's
+         * permanent "(Not Responding)" in all three modes.  At
+         * teardown the session is dying: drop the event and let
+         * the lane exit at its stop check. */
+        if (__atomic_load_n(&g_ff.stop, __ATOMIC_ACQUIRE)) {
+            __sync_fetch_and_add(&g_ff.evq_drops, 1);
+            if (ev->kind == FFV_SEF && ev->hold) {
+                av1_buf3_release(g_ff.co, ev->hold);
+            }
+            return;
+        }
         ff_lock(&g_ff.evq_lock);
         if (g_ff.evq_count < FF_EVQ_MAX) {
 #ifdef BRAN_TELEM
@@ -809,6 +1177,29 @@ static void ff_evq_push(const ff_event_t *ev) {
          * keep decoding (nodes recycle on collection only when they
          * carry output; hidden frames proceed) -- spin politely. */
         ff_unlock(&g_ff.evq_lock);
+        /* r25 -- THE COLLECTOR-DEAD BOUND.  A healthy collector pops
+         * continuously; a queue that stays full past the same
+         * no-progress deadline every other wait honors means the
+         * collector is GONE (wedged/deadlocked ring), and a lane
+         * spinning here wedges every join in the process.  Drop the
+         * event (a lost frame or close marker degrades one sample;
+         * a spinning lane hangs the player) and mark the wedge so
+         * the recovery paths run the sequential lane.  The dropped
+         * event's node recycles HERE (its collected flag set) so
+         * the ring cannot leak slots one dropped frame at a time. */
+        if (av1_progress_dead()) {
+            __sync_fetch_and_add(&g_ff.evq_drops, 1);
+            if (ev->kind == FFV_SEF && ev->hold) {
+                av1_buf3_release(g_ff.co, ev->hold);
+            }
+            av1ff_wedge_mark("evq full (collector dead)");
+            if (ev->node && ev->kind == FFV_FRAME) {
+                __atomic_store_n(&ev->node->collected, 1,
+                                 __ATOMIC_RELEASE);
+                ff_recycle_check(ev->node);
+            }
+            return;
+        }
         ff_yield();
     }
 }
@@ -958,6 +1349,7 @@ static void ff_ev_walk(void) {
 
 static void ff_chain_duty(int lane);
 static void ff_bind_duty(void);
+static int ff_bind_duty_quiet(void);
 static void ff_est_duty(void);   
 static int  ff_try_p1(ff_node_t *n, int lane);
 static int  ff_scan_recon(int lane);
@@ -971,11 +1363,12 @@ static void ff_est_wait(ff_node_t *n);
 
 static int ff_find_work_ex(int lane, int flags) {
     int did = 0;
-    /* 0.: the LF job board -- a lane holding filter_node
-     * published a ticket machine; helping here replaces the private
-     * LF pool's worker set with the (otherwise sleeping) lanes.
-     * Runs FIRST so an LF dispatch always finds eager workers. */
-    if (av1_lf_board_help_all()) did = 1;
+    /* [LF-board help was HERE through the ninth round; the tenth
+     * round moved it BELOW the P1 tickets -- the chain head's
+     * entropy tiles must preempt multi-ms LF/recon band jobs or
+     * they stack one-per-lane-slice (the field [HEAVY] anatomy:
+     * p1 ~= tp1_sum, e.g. p1=345.5ms tile sum/max=341.4/20.5 --
+     * four independent tiles that ran serially). See step 2b. */
     /* 1. chain duty: the decode-order critical path.
  * A1: E-lanes (lane >= pw) never take it -- the spine must
      * not run at E-core speed; they stick to parallel tickets. */
@@ -997,7 +1390,12 @@ static int ff_find_work_ex(int lane, int flags) {
     /* 2. phase-1 tickets, newest ARMED node first (the chain head).
      * Under commit-advancing chain semantics the chain cursor sits
      * ON the armed-but-uncommitted node: armed P1 nodes live in
-     * [chain_seq, submit_seq). */
+     * [chain_seq, submit_seq). THE TENTH ROUND: this step moved
+     * ABOVE the LF/recon help (see the top-of-function note) --
+     * P1 is the chain's serial floor, it preempts. Correctness is
+     * order-free: tiles are independent (private CDF + scratch,
+     * LPT claim order, error aggregation by absolute tile number),
+     * so WHICH lane takes WHICH tile WHEN cannot change bytes. */
     int chn = __atomic_load_n(&g_ff.chain_seq, __ATOMIC_ACQUIRE);
     int sub = __atomic_load_n(&g_ff.submit_seq, __ATOMIC_ACQUIRE);
     for (int s = sub - 1; s >= chn; s--) {
@@ -1007,6 +1405,26 @@ static int ff_find_work_ex(int lane, int flags) {
             if (ff_try_p1(n, lane)) { did = 1; break; }
         }
     }
+    /* 2b. the LF job board (was step 0 through the ninth round):
+     * a lane holding filter_node published a ticket machine;
+     * helping here replaces the private LF pool's worker set with
+     * the lanes that remain after the P1 tickets -- the LF thread
+     * still ALWAYS drains its own jobs, so the worst case remains
+     * the certified sequential filter shape. The BANDED board
+     * (region-gated nodes) has the same contract -- its band jobs
+     * run on whichever lanes arrive. */
+    if (av1_lf_board_help_all()) did = 1;
+    if (av1_bb_help_all()) did = 1;
+    /* 2.5: the gate-bind scan (region-gated recon): a writer's
+     * FFN_LF/FILTERED window is exactly when a GATED reader's gate
+     * can open early -- run the (light, pix_lock'd) scan every
+     * pass so the window is never missed between chain steps and
+     * pixel commits. SILENT: the per-pass wake would be a token
+     * storm (the foundry measured 2x wall when every pass posted);
+     * a pass that actually opened a gate is followed by scan_recon
+     * in THIS pass, and the opened node's own LF-claim/commit sites
+     * post the real wakes. */
+    ff_bind_duty_quiet();
     /* 3. gates / recon bands / loop filters (oldest first) */
     if (ff_scan_recon(lane)) did = 1;
     /* 4. pixel commits (decode-order chain) */
@@ -1015,6 +1433,39 @@ static int ff_find_work_ex(int lane, int flags) {
 }
 
 static int ff_find_work(int lane) {
+    /* r24 TEST HOOKS (rig + dev validation; production-inert, same
+     * shape as BRAN_DBG_COLLECTMS).  Two knobs, one clock:
+     *
+     * BRAN_FFTESTWEDGE=<seconds> stops every lane (and the caller
+     * pump) from finding work once the process is older than that
+     * -- the dependency-stuck wedge class (no unit runs, gates
+     * never open).  0 wedges from the first call (the open-probe
+     * path: the 10s sync bound marks the latch, the probe's retry
+     * round creates a SEQUENTIAL decoder, the file opens).  NOTE:
+     * the coordinator fallback (co_pending) absorbs a LATE wedge on
+     * wide shapes -- an existing defense; the t=0 form (sample 0
+     * stuck before any fallback engages) is the reproducible one.
+     *
+     * BRAN_FFTESTWEDGE_LATCH=<seconds> marks the latch at that age
+     * with the lanes still healthy -- the deterministic exercise of
+     * the video thread's recovery leg (submit -> AV1SUBMIT_WEDGED
+     * -> the hard codec reset at the previous keyframe -> the
+     * sequential lane), no 35s detector wait needed.
+     *
+     * Stop is unaffected by either: lanes sleep, the stop tokens
+     * wake them, the loop top exits. */
+    static double wedge_at_s = -2.0, latch_at_s = -2.0, t0 = -1.0;
+    if (wedge_at_s == -2.0) {
+        const char *e = getenv("BRAN_FFTESTWEDGE");
+        const char *l = getenv("BRAN_FFTESTWEDGE_LATCH");
+        wedge_at_s = (e && *e) ? atof(e) : -1.0;
+        latch_at_s = (l && *l) ? atof(l) : -1.0;
+        t0 = ff_now_ms();
+    }
+    if (latch_at_s >= 0.0 && ff_now_ms() - t0 > latch_at_s * 1000.0)
+        av1ff_wedge_mark("test-latch");
+    if (wedge_at_s >= 0.0 && ff_now_ms() - t0 > wedge_at_s * 1000.0)
+        return 0;
     return ff_find_work_ex(lane, 0);
 }
 
@@ -1487,6 +1938,20 @@ static void ff_chain_duty(int lane) {
                         n->gate_seq[n->ngates++] = wseq;
                 }
             }
+            /* REGION GATE eligibility, decided once here (the chain
+             * step has settled the fused class and the board arm):
+             * the task-split path only (fused==0, the default lane),
+             * the v4 NATIVE geometry only (fit_sh==0 -- the folded
+             * pins v2/v3/v6 keep the whole-frame gate), no lfpipe
+             * bracket (that is the narrow-foundry overlap shape and
+             * owns the filter scheduling), no coordinator fallback,
+             * no SEF, and the BRAN_NORGATE kill switch off. */
+            n->rgate = (n->fused == 0 && n->inst &&
+                        n->inst->fit_sh == 0 &&
+                        !n->inst->lfpipe.armed &&
+                        av1ff_lf_thread_planned() &&
+                        !n->seq_fallback &&
+                        !ff_rgate_env()) ? 1 : 0;
         }
         if (rc == 1) {
             /* geometry change: flush every earlier node to READY,
@@ -1535,6 +2000,7 @@ static void ff_chain_duty(int lane) {
                 if (av1ff_sef_snapshot(n, g_ff.co) == 0) {
                     ff_grid_release(n);   
                     ff_arena_release(n); 
+                    if (n->inst) av1ff_pack_down(n->inst); /* r16 */
                     n->t_ready = ff_now_ms();
                     __atomic_store_n(&n->state, FFN_READY,
                                      __ATOMIC_RELEASE);
@@ -1548,6 +2014,7 @@ static void ff_chain_duty(int lane) {
         } else if (n->no_decode) {
             ff_grid_release(n);   /* no-decode nodes are done */
             ff_arena_release(n); /* (no-op: never decoded) */
+            if (n->inst) av1ff_pack_down(n->inst); /* no-op: no maps */
             n->t_ready = ff_now_ms();
             __atomic_store_n(&n->state, FFN_READY, __ATOMIC_RELEASE);
             chain_done = 1;
@@ -1629,6 +2096,31 @@ static int ff_try_p1(ff_node_t *n, int lane) {
     int t = ff_p1_claim(n);   /* frontier-aware ticket */
     if (t < 0) return 0;   /* nothing claimable yet */
     FFT("p1 claim seq=%d tile=%d lane=%d\n", n->seq, t, lane);
+    /* THE ELEVENTH ROUND, part A -- the first-ticket stamp + the
+     * first-ticket WAKE. The stamp (CAS 0->now) is the honest p1
+     * wall's origin; the last finisher publishes now-stamp into
+     * the sample telemetry (av1_bt_p1wall). The WAKE: the FIRST
+     * handout of a node's tickets posts one wake -- every sleeping
+     * lane learns the tickets exist NOW, whatever path armed them
+     * (the chain step's FFN_P1, the quiet scan's fused-split gate
+     * open, the hybrid board arm). One post per node, not per
+     * ticket: no storm. On the 2-core rig the oversubscribed lanes
+     * never sleep, so a missed wake there costs nothing -- on the
+     * field's 6 idle cores a missed wake is the whole frame's
+     * entropy serializing onto one lane. */
+    {
+#ifdef BRAN_TELEM
+        int64_t now_us = av1_bt_now_us();
+        if (__sync_bool_compare_and_swap(&n->p1_t_first_us, 0,
+                                         now_us))
+            av1ff_wake();
+#else
+        /* non-TELEM builds (the public exe) still get the wake (it
+         * is behavior, not telemetry) -- the sentinel stamp is 1. */
+        if (__sync_bool_compare_and_swap(&n->p1_t_first_us, 0, 1))
+            av1ff_wake();
+#endif
+    }
     /* diag: tile-wall trace (FF_TRACE=2 shows claim + done with
      * timestamps, so the overlap -- or the lack of it -- between one
      * node's two tile tickets is directly readable from the log; the
@@ -1690,6 +2182,22 @@ static int ff_try_p1(ff_node_t *n, int lane) {
     int p1l = __sync_sub_and_fetch(&n->p1_left, 1);
     FFT("p1 seq=%d left=%d\n", n->seq, p1l);
     if (p1l == 0) {
+        /* THE ELEVENTH ROUND, part B -- publish the honest p1 wall
+         * (first ticket handout -> last tile done; the units of one
+         * sample accumulate -- see av1_bt_p1wall). The player prints
+         * wall/max-tile as tpw= : 1.0 = the tiles ran fully wide, N
+         * = fully serial. Guarded by p1_t_first_us != 0 (a node
+         * that never handed a ticket -- the skip_p1 class -- reads
+         * as no wall). */
+#ifdef BRAN_TELEM
+        {
+            int64_t t0p = __atomic_load_n(&n->p1_t_first_us,
+                                          __ATOMIC_RELAXED);
+            if (t0p > 0)
+                av1_bt_p1wall(n->sample_idx,
+                              av1_bt_now_us() - t0p);
+        }
+#endif
         ff_lock(&g_ff.chain_lock);
         int st = __atomic_load_n(&n->state, __ATOMIC_ACQUIRE);
         {
@@ -1815,7 +2323,20 @@ static int ff_gates_open(ff_node_t *n) {
         if (!g) continue;              /* slot recycled: done */
         int st = __atomic_load_n(&g->state, __ATOMIC_ACQUIRE);
         if (st == FFN_IDLE || st == FFN_ERR) continue;
-        if (st < FFN_READY) return 0;
+        if (st < FFN_READY) {
+            /* REGION GATE (the v1.0.6 pipeline round): a writer at
+             * FFN_LF/FFN_FILTERED has its FINAL TRIPLE published
+             * (final_b) and its filtered frontier advancing -- the
+             * gate may open for a region-capable reader; the band
+             * claims then fence on the frontier instead. Only when
+             * BOTH sides are region-capable (reader rgate + writer
+             * rgate); otherwise the classic whole-frame READY
+             * requirement stands. */
+            if (n->rgate && g->rgate &&
+                (st == FFN_LF || st == FFN_FILTERED))
+                continue;
+            return 0;
+        }
     }
     return 1;
 }
@@ -1893,6 +2414,7 @@ static int ff_scan_recon(int lane) {
                          * everything; the frame's pixels are final */
                         ff_grid_release(n);   
                         ff_arena_release(n); 
+                        if (n->inst) av1ff_pack_down(n->inst); /* r16 */
                         n->t_ready = ff_now_ms();
                         __atomic_store_n(&n->state, FFN_READY,
                                          __ATOMIC_RELEASE);
@@ -1936,6 +2458,7 @@ static int ff_scan_recon(int lane) {
                 __atomic_load_n(&n->state, __ATOMIC_ACQUIRE)
                     == FFN_RECON) {
                 FFT("lf seq=%d\n", n->seq);
+                av1ff_lf_arm(n);
                 __atomic_store_n(&n->state, FFN_LF,
                                  __ATOMIC_RELEASE);
                 /* no global lf_lock -- the filter scratch is
@@ -1990,7 +2513,10 @@ static int ff_scan_recon(int lane) {
 /* bind every gated node whose gates are satisfied. Caller holds
  * pix_lock (serialized with all pixel commits: the decode-position
  * contract for co->ref_b reads holds). */
-static void ff_bind_scan_locked(void) {
+/* returns the number of GATED nodes this pass transitioned (the
+ * quiet caller wakes on >0 -- see ff_bind_duty_quiet) */
+static int ff_bind_scan_locked(void) {
+    int opened_n = 0;
     int from = __atomic_load_n(&g_ff.ev_seq, __ATOMIC_ACQUIRE);
     int to = __atomic_load_n(&g_ff.submit_seq, __ATOMIC_ACQUIRE);
     for (int s = from; s < to && s - from < FF_MAX_NODES; s++) {
@@ -1999,6 +2525,7 @@ static void ff_bind_scan_locked(void) {
         if (__atomic_load_n(&g2->state, __ATOMIC_ACQUIRE) != FFN_GATED)
             continue;
         if (ff_gates_open(g2)) {
+            opened_n++;
 #ifdef BRAN_TELEM
             /* gate-wait accounting (dependency stall wall --
              * time from GATED publish to the last reference writer
@@ -2041,7 +2568,7 @@ static void ff_bind_scan_locked(void) {
                  * not at the chain step -- a GATED node holds no
                  * planes, so deep rings cost no buf3 triples */
                 if (av1ff_alloc_cur(g2->inst) == 0 &&
-                    av1ff_bind_refs(g2, g_ff.co) == 0) {
+                    av1ff_bind_refs_region(g2, g_ff.co) == 0) {
                     if (g2->fused == 2) {
                         /* fused-split: arm the per-tile inline
                          * decode tasks (p1_ticket/p1_left were set at
@@ -2061,6 +2588,7 @@ static void ff_bind_scan_locked(void) {
             }
         }
     }
+    return opened_n;
 }
 
 /* standalone entry for paths that just produced a GATED node */
@@ -2069,6 +2597,26 @@ static void ff_bind_duty(void) {
     ff_bind_scan_locked();
     ff_unlock(&g_ff.pix_lock);
     av1ff_wake();
+}
+
+/* the lane-loop entry: the same scan, but it never wakes on a
+ * QUIET pass -- find_work runs it every pass, and an unconditional
+ * per-pass wake is a token storm that pins every lane in its
+ * loop (measured 2x wall on the pipe probe). THE ELEVENTH ROUND
+ * AMENDMENT: a pass that actually OPENED something (the fused-split
+ * GATED->FFN_P1 arm, a SEF/READY transition) posts ONE wake -- the
+ * opened P1 tickets exist NOW and every sleeping lane must learn
+ * of them in this window, or the tickets serialize onto the one
+ * lane that ran the scan (the field's serial-entropy class; the
+ * rig's oversubscribed lanes never sleep, so the pipe A/B could
+ * not see it). One wake per actual transition is the quiet-pass
+ * budget's exact intent: no storm, no missed tickets. */
+static int ff_bind_duty_quiet(void) {
+    ff_lock(&g_ff.pix_lock);
+    int opened = ff_bind_scan_locked();
+    ff_unlock(&g_ff.pix_lock);
+    if (opened > 0) av1ff_wake();
+    return 1;
 }
 
 static int ff_pixel_duty(int lane) {
@@ -2356,6 +2904,16 @@ int av1ff_topo_masks(uint64_t *mask_lo, uint64_t *emask_lo,
 #endif
 
 static int ff_spawn(void) {
+    /* R27: a fresh session re-arms the board (the wedge latch
+     * guarantees no leaked board thread from the previous session
+     * is alive when a spawn runs -- the frozen detach never respawns
+     * once latched). R29 belt: the guard itself -- a wedged process
+     * must never re-arm the board under a leaked board thread; the
+     * set_owner(1) wedge checks below make this unreachable, the
+     * gate is defense in depth (the abort flag is the only thing
+     * keeping a leaked claimer out of stale bodies). */
+    if (av1ff_wedged()) return 0;
+    { extern void av1_bb_abort_set(int on); av1_bb_abort_set(0); }
     if (g_ff.started) return 0;
     g_ff.started = 1;
     ff_sem_init(&g_ff.wake);
@@ -2520,12 +3078,173 @@ static int ff_spawn(void) {
     return 0;
 }
 
+/* r25 -- THE ACTIVE QUIESCE.  Every park a lane can take polls a
+ * forceable flag (est_abort for the est band runner, the rt tile's
+ * error for recon bands and the LF/replay claimers, the node's ERR
+ * for the gates, stop for the loops).  Forcing them ALL unparks any
+ * lane no matter which structure it is waiting on -- the join then
+ * completes.  Called by the bounded join below every round; safe
+ * under g_life_lock (plain/atomic flag stores only). */
+static void ff_quiesce_parks(void) {
+    for (int k = 0; k < FF_MAX_NODES; k++) {
+        ff_node_t *n = &g_ff.nodes[k];
+        int st = __atomic_load_n(&n->state, __ATOMIC_ACQUIRE);
+        if (st == FFN_IDLE) continue;
+        n->est_abort = 1;   /* the est band runner's per-band check */
+        if (st != FFN_ERR && st != FFN_READY) {
+            /* a GATED/RECON node whose reference pixels never arrive
+             * would wait forever -- ERR it (the corrupt-packet
+             * semantics: gates open on ERR, the span conceals, the
+             * resync machinery re-lands).  READY/ERR nodes keep
+             * their state (their events are already drained). */
+            __atomic_store_n(&n->state, FFN_ERR,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ff.smp_err[n->sample_idx & 1023], 1,
+                             __ATOMIC_RELAXED);
+        }
+        /* the node instance's rt board: error every tile (the recon
+         * band runners + the replay/LF claimers poll it) */
+        if (n->inst && n->inst->rtboard)
+            av1_rt_board_error_all(n->inst->rtboard);
+    }
+}
+
+/* r25 -- THE BOUNDED JOIN.  Wait up to `budget_ms` for the thread,
+ * actively quiescing every parkable structure each round.  Returns 0
+ * on a clean join, -1 on expiry (the caller leaks the thread: the
+ * foundry is dead for the process -- the wedge latch -- so no later
+ * session ever reuses g_ff; the lane keeps polling stop against the
+ * intact structure, exits at its next check, and the OS reaps it.
+ * A bounded leak on an unreachable path beats a permanent UI hang --
+ * the field lesson of r22/r23/r24.) */
+/* R29: the leak injector's aiming context. The field crash needs the
+ * leak discovered BY ff_teardown_locked's own join -- a leak at the
+ * seek path's (guarded) session_reset disarms the owner instead and
+ * defuses every later teardown. ff_teardown_locked marks itself
+ * around its ff_join; the injector fires only in that context (or
+ * "anywhere" for chaos runs). */
+static int ff_join_in_teardown = 0;
+
+static int ff_thread_join_bounded(ff_th_t t, const char *who,
+                                  long long budget_ms) {
+    /* R29 LEAK FAULT-INJECTOR (the field reproduction harness): the
+     * r28 bench storms could not reach the leak state -- the field
+     * box (7 real cores) starves a mid-body LF thread past the 12s
+     * join budget, while the oversubscribed 2-core bench serializes
+     * the same threads instead (every join exits in budget; 6/6
+     * "clean" storms proved nothing about the leak paths).
+     * BRAN_FFLEAKINJECT=lf|lane declares the matching join leaked
+     * INSTANTLY when called from ff_teardown_locked (the field
+     * shape: close/switch/error-recovery destroy whose join gives
+     * up on a starved mid-body thread, then releases anyway);
+     * =all fires at ANY join, anywhere (chaos); =teardown leaks the
+     * first teardown join of any kind. The thread keeps running,
+     * the wedge marks, the caller proceeds -- the exact post-leak
+     * state the field reaches after a real 12s starvation. A test
+     * knob only; never set in the field. */
+    {
+        static int inj_mode = -1;
+        if (inj_mode < 0) {
+            const char *e = getenv("BRAN_FFLEAKINJECT");
+            inj_mode = (e && *e && strcmp(e, "0")) ? 1 : 0;
+        }
+        if (inj_mode) {
+            const char *e = getenv("BRAN_FFLEAKINJECT");
+            int hit = !strcmp(e, "all") ||
+                      (ff_join_in_teardown &&
+                       (!strcmp(e, "teardown") || strstr(who ? who : "", e)));
+            if (hit) {
+                { extern int av1_bb_inflight(void);
+                  fprintf(stderr, "FFJOIN-INJECT %s declared leaked"
+                          " (fault injection; thread still running;"
+                          " bb_inflight=%d)\n",
+                          who ? who : "?", av1_bb_inflight()); }
+                av1ff_wedge_mark("leak inject");
+#ifdef _WIN32
+                CloseHandle(t);
+#else
+                pthread_detach(t);
+#endif
+                return -1;
+            }
+        }
+    }
+    /* R29: once the wedge is latched, the process decodes
+     * sequentially for the rest of its life -- the remaining
+     * stragglers' 12s budgets only stall the caller (the r28 field
+     * "hang"/"freeze" classes: up to 8 lanes + the LF thread x 12s
+     * on the close/open and wedge-recovery paths). The frozen
+     * detach below (ff_teardown_locked) skips every release for a
+     * wedged foundry, so declaring the remaining stragglers leaked
+     * at 500ms is free. The FIRST leak keeps the full budget (that
+     * 12s bar is what separates a slow box from a wedged one). */
+    if (av1ff_wedged() && budget_ms > 500) budget_ms = 500;
+#ifdef _WIN32
+    DWORD waited = 0;
+    while (waited < (DWORD)budget_ms) {
+        DWORD step = 2000;
+        if (WaitForSingleObject(t, step) == WAIT_OBJECT_0) {
+            CloseHandle(t);
+            return 0;
+        }
+        waited += step;
+        ff_quiesce_parks();
+    }
+    fprintf(stderr, "FFJOIN-LEAK %s still alive after %lldms"
+            " (quiesced; leaking the thread, foundry dead)\n",
+            who ? who : "?", budget_ms);
+    /* the leaked lane still touches g_ff: the foundry must be dead
+     * for the process so no later session memsets/reuses it under
+     * the abandoned thread (the wedge latch's sequential fallback
+     * is the designed degradation). */
+    av1ff_wedge_mark("join leak");
+    CloseHandle(t);   /* handle closed, thread keeps running */
+    return -1;
+#else
+    long long t0 = -1;
+    for (;;) {
+        if (pthread_tryjoin_np(t, NULL) == 0) return 0;
+        if (t0 < 0) t0 = ff_now_ms();
+        else if (ff_now_ms() - t0 > budget_ms) {
+            fprintf(stderr, "FFJOIN-LEAK %s still alive after %lldms"
+                    " (quiesced; leaking the thread)\n",
+                    who ? who : "?", budget_ms);
+            av1ff_wedge_mark("join leak (posix)");
+            pthread_detach(t);
+            return -1;
+        }
+        struct timespec req = { 0, 2 * 1000 * 1000 };
+        nanosleep(&req, NULL);
+        ff_quiesce_parks();
+    }
+#endif
+}
+
 static void ff_join(void) {
     if (!g_ff.started) return;
     __atomic_store_n(&g_ff.stop, 1, __ATOMIC_RELEASE);
+    /* r25 -- DRAIN THE EVENT QUEUE BEFORE JOINING.  A lane that
+     * entered ff_evq_push before stop was published completes
+     * instantly against the drained queue (or drops at the stop
+     * check) instead of spinning against a full one while the
+     * join below waits -- the teardown deadlock's second half.
+     * The pop releases SEF holds (buf3 refcounts); nodes and
+     * their instances are swept by the caller's teardown pass. */
+    for (;;) {
+        ff_event_t ev;
+        if (!ff_evq_pop(&ev)) break;
+        if (ev.kind == FFV_SEF && ev.hold) {
+            av1_buf3_release(g_ff.co, ev.hold);
+        }
+    }
     for (int k = 0; k < g_ff.nth + 8; k++) ff_sem_post(&g_ff.wake);
     for (int k = 0; k < g_ff.nth; k++) {
-        ff_thread_join(g_ff.th[k]);
+        /* r25 -- the bounded join with active quiesce: a lane that
+         * still holds a park after the stop flag + the forced aborts
+         * is leaked (see ff_thread_join_bounded) instead of hanging
+         * the caller's join forever -- the freeze's terminal shape
+         * was ALWAYS "a join that never returned". */
+        ff_thread_join_bounded(g_ff.th[k], "foundry lane", 12000);
     }
     g_ff.nth = 0;
     /* the LF thread joins AFTER the lanes (it may be inside a
@@ -2535,7 +3254,7 @@ static void ff_join(void) {
      * consumable by it. */
     if (g_ff.lf_th_on) {
         for (int k = 0; k < 4; k++) ff_sem_post(&g_ff.lf_wake);
-        ff_thread_join(g_ff.lf_th);
+        ff_thread_join_bounded(g_ff.lf_th, "foundry lf thread", 12000);
         g_ff.lf_th_on = 0;
         ff_sem_destroy(&g_ff.lf_wake);
     }
@@ -2547,7 +3266,38 @@ static void ff_join(void) {
 /* full session teardown, caller holds g_life_lock. Shared by
  * set_owner(0) and set_owner(1)'s orphan-recovery path. */
 static void ff_teardown_locked(void) {
+    /* the injector's aiming context (see ff_thread_join_bounded) */
+    ff_join_in_teardown = 1;
     ff_join();
+    ff_join_in_teardown = 0;
+    /* R29 THE FROZEN DETACH (the teardown twin of the r27
+     * session_reset guard -- the field crash this closes):
+     * ff_join LEAKS a lane / the LF thread that would not exit
+     * inside its budget, and the r25 "keep going" policy let THIS
+     * path release anyway. The node-binding release below
+     * (av1ff_node_release_bindings: inst->cur[] = NULL) and the
+     * instance destroys are exactly what a leaked thread's
+     * in-flight banded job dereferences: bb_lr_fn re-loads
+     * d->cur[p] PER ROW of its fallback copy, so a release landing
+     * inside one body turns the next row's dest into NULL +
+     * i*stride -- the r28 field crash (ff_lf_thread -> ff_lf_duty
+     * -> av1_lf_run_banded -> bb_claim_one -> bb_lr_fn -> memcpy,
+     * WRITE to 0x0/0xE100, RAX=0, reproduced 6/6 on the rig with
+     * the R29 fault injectors). The wedge-recovery destroy+create
+     * path lands HERE with the leaked thread still running -- the
+     * recovery itself was never safe. Once latched: disarm the
+     * owner (its later set_owner(0) no-ops), leave every structure
+     * EXACTLY as the leaked thread sees it (nodes, bindings,
+     * instances, pools, the board), and return. The leaked thread
+     * finishes its body against INTACT memory, polls its stop
+     * flag, and exits; the process decodes sequentially for the
+     * rest of its life (the latch's designed degradation). The
+     * parked nodes keep their instances pinned -- the bounded,
+     * one-time cost the latch always bought. */
+    if (av1ff_wedged()) {
+        if (g_ff.co) g_ff.co->ff_owner = 0;
+        return;
+    }
     for (int k = 0; k < FF_MAX_NODES; k++) {
         ff_node_t *n = &g_ff.nodes[k];
         if (n->pkt && n->pkt_rc) {
@@ -2568,6 +3318,14 @@ static void ff_teardown_locked(void) {
             av1dec_destroy(g_ff.inst[k]);
             g_ff.inst[k] = NULL;
             g_ff.inst_init[k] = 0;
+            /* R17: the spawn-side av1dec_inst_n_inc() finally gets
+             * its payback -- the counter grew +64 per decoder
+             * lifetime before (one full instance bank per file
+             * swap, never decremented), so a long session's census
+             * read hundreds of ghost instances x sizeof(av1dec_t)
+             * and the player's live backstop drained the runway on
+             * phantom bytes. */
+            av1dec_inst_n_dec();
         }
     }
     av1ff_grid_pool_flush();   /* free pooled grids (threads
@@ -2575,6 +3333,7 @@ static void ff_teardown_locked(void) {
     av1_rt_arena_pool_flush(); /* free pooled arena sets */
     av1_lfpack_pool_flush();   /* free pooled lfpack sets */
     av1_mfmv_pool_flush();     /* free pooled mfmv buffers */
+    av1ff_ecmap_pool_flush();  /* free pooled exact-map families */
     av1ff_sync_dec_teardown();
     av1_rt_garbage_hold(0);   /* all joined: drain the hold */
     g_ff.co = NULL;
@@ -2603,6 +3362,33 @@ void av1ff_session_reset(void) {
     if (!g_ff.started) return;   /* nothing attached (fresh create) */
     ff_life_enter();
     ff_join();
+    /* THE R27 FROZEN-DETACH: ff_join LEAKS a lane / the LF thread
+     * that would not exit inside its 12s budget (the r25 policy:
+     * close the handle, mark the wedge, keep going). A leaked
+     * thread is STILL RUNNING against these structures -- the r25
+     * comment promised "no later session ever reuses g_ff", but
+     * THIS reset is exactly that later reuse: the node-binding
+     * release below (inst->cur[] = NULL) is what the leaked LF
+     * thread's in-flight banded jobs dereference -- the field's
+     * seek crash (bb_lr_fn's LrFrame=CdefFrame memcpy writing to
+     * NULL + i*stride, frame pw=960/stride=960 -- a 1920-wide
+     * native-lane file), and the respawned session then races the
+     * leaked driver for the board's global ticket ring (the
+     * follow-on hang class). Once the latch is set there is no
+     * safe way to reuse anything: leave every structure EXACTLY as
+     * the leaked thread sees it (nodes, bindings, pools, the
+     * board), detach the owner so its decoder serves everything
+     * sequentially (the latch already forces that for every later
+     * create), and return. The leaked thread keeps polling its
+     * stop flag against INTACT structures and exits on its own;
+     * its parked nodes keep their instances' triples pinned (a
+     * bounded, one-time cost -- the degradation the latch always
+     * bought). */
+    if (av1ff_wedged()) {
+        if (g_ff.co) g_ff.co->ff_owner = 0;
+        ff_life_leave();
+        return;
+    }
     /* node cleanup -- identical to the full teardown above */
     for (int k = 0; k < FF_MAX_NODES; k++) {
         ff_node_t *n = &g_ff.nodes[k];
@@ -2749,6 +3535,14 @@ void av1ff_set_owner(av1dec_t *d, int on) {
         fprintf(stderr, "S-owner: d=%p on=%d started=%d co=%p\n",
                 (void*)d, on, g_ff.started, (void*)g_ff.co);
     if (on) {        ff_life_enter();
+        /* R29: a wedged process never attaches again. The create-side
+         * av1ff_enabled() gate closes the common window, but a
+         * concurrent join-leak can latch the wedge between that check
+         * and this call -- the memset+spawn below would then run under
+         * the leaked thread (the follow-on crash/hang class). Both
+         * guards leave d->ff_owner at 0: the decoder runs sequential,
+         * the latch's designed degradation. */
+        if (av1ff_wedged()) { ff_life_leave(); return; }
         /* a second create while ANOTHER decoder still owns the
          * foundry must never memset under that session's live lanes.
          * Recover the orphan exactly like the (0) path: disarm its
@@ -2759,6 +3553,10 @@ void av1ff_set_owner(av1dec_t *d, int on) {
             av1dec_t *old = g_ff.co;
             old->ff_owner = 0;   /* stale-owner disarm */
             ff_teardown_locked();
+            /* R29: the orphan teardown's own join may have latched
+             * the wedge (its leaked lane / LF thread) -- the memset
+             * below must not run under that leaked thread either */
+            if (av1ff_wedged()) { ff_life_leave(); return; }
         }
         ff_torture_tick();
         memset(&g_ff, 0, sizeof g_ff);
@@ -2878,6 +3676,7 @@ static void ff_co_pending_run(void) {
                 sd->co_sef_out = 0;
                 ff_grid_release(n);   
                 ff_arena_release(n); 
+                if (n->inst) av1ff_pack_down(n->inst); /* r16 */
                 n->t_ready = ff_now_ms();
                 __atomic_store_n(&n->state, FFN_READY,
                                  __ATOMIC_RELEASE);
@@ -3002,6 +3801,22 @@ static int ff_node_cap(void) {
     return FF_MAX_NODES;   /* unlimited by default */
 }
 
+/* THE R20 LIVE-BYTES SUBMIT BUDGET: the same census the player's
+ * live-bytes backstop feeds (buf3 + grids + ecmaps + arena pool +
+ * lfpack pool + scratch + instances), with the SAME BRAN_FRONTMB
+ * pin and the same folded-lane default (768MB). 0 (the standing
+ * kill switch) disables the byte gate. */
+static long long ff_live_budget(void) {
+    static long long bud = -2;
+    if (bud == -2) {
+        const char *e = getenv("BRAN_FRONTMB");
+        bud = (e && *e) ? (long long)atoll(e) : 768;
+        if (bud < 0) bud = 0;
+        bud <<= 20;
+    }
+    return bud;
+}
+
 static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
                              int sample_tag) {
     if (!g_ff.started) return -1;
@@ -3027,6 +3842,100 @@ static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
                                       __ATOMIC_ACQUIRE);
             if (occ < 0) occ = 0;
             if (occ >= cap) {
+#ifdef BRAN_TELEM
+                __sync_fetch_and_add(&g_av1_bt.submit_full, 1);
+#endif
+                return AV1SUBMIT_FULL;
+            }
+        }
+    }
+
+    /* THE R20 LIVE-BYTES SUBMIT CAP: the r19 unlimited window let a
+     * behind-real-time pipeline hold the whole foundry ring live at
+     * once (the field's 2.3GB S4 ride, the 20:08 log: the player's
+     * lead clamp drains the FRONTIER but the ring refills
+     * independently -- the same log held ~2GB even at lead 2-3,
+     * riding 2.0-2.36GB through the 22s window). Gate the submit on
+     * the SAME census the live-bytes backstop feeds: when the
+     * censused live set exceeds the budget, refuse with
+     * AV1SUBMIT_FULL (the standing backpressure contract -- the
+     * caller pumps lanes, collects, frees nodes, retries). Unlike
+     * the r14-era 16-NODE cap this binds ONLY where the live set
+     * actually rides: a keeping-up box never sees it (the drained
+     * shape sits far under the budget), so the throughput class the
+     * node-count revert protected is untouched.
+     *
+     * THE FLOOR ESCAPE (the 300MB mechanism test): a budget below
+     * the session's submit-time census floor (the fixed costs plus
+     * the admitted batch -- measured 315MB at frame 1 on the rig
+     * while the collect-time census read ~290) can never be
+     * satisfied and the refusal loop froze the pipeline at frame 1
+     * for 140s. Track the drain: while the census keeps falling the
+     * refusal holds (real progress); once it stalls for this many
+     * consecutive refusals, decide by the IN-FLIGHT WINDOW, not the
+     * census alone.
+     *
+     * THE R21 ESCAPE FIX (why the field still rode 2GB on r20): the
+     * old rule passed through after 200 stalls no matter WHAT was
+     * holding the bytes. On a behind-real-time pipeline (the field
+     * S4 shape: the present consumes slower than the decode
+     * produces) the census stalls ABOVE the budget forever -- the
+     * nodes are held by uncollected events, the census cannot fall
+     * until the present eats them -- so every 200 refusals the cap
+     * surrendered, the ring refilled, the census rose, and the cycle
+     * repeated: the cap never bound anything (the r19 posture with
+     * extra thrash). THE RULE NOW: the escape may fire ONLY when the
+     * in-flight window (submit_seq - pix_seq) has drained to near
+     * empty -- i.e. the census floor is the FIXED COSTS (the frame-1
+     * freeze class: a budget below the session's banks), which is
+     * the one case the passthrough was built for. While nodes still
+     * hold the ring, the refusal HOLDS: the decode slows to the
+     * present's pace, the live set rides at the budget, and the lag
+     * is the honest cost of a box that cannot keep up -- the RAM
+     * never rides wherever it wants again. */
+    {
+        long long lb = ff_live_budget();
+        if (lb > 0) {
+            long long live_bb =
+                (long long)av1dec_buf3_live_bytes()
+                + (long long)av1dec_grid_live_bytes()
+                + (long long)av1dec_ecmaps_live_bytes()
+                + (long long)av1_rt_arena_pool_bytes()
+                + (long long)av1_lfpack_pool_bytes()
+                + (long long)av1dec_scratch_bytes()
+                + (long long)av1dec_inst_n()
+                  * (long long)av1dec_t_size();
+            int refuse = (live_bb > lb);
+            static long long stall_live = -1;
+            static int stall_n = 0;
+            if (refuse) {
+                if (stall_live < 0
+                    || live_bb < stall_live - (1LL << 20)) {
+                    /* the census is still falling: keep holding */
+                    stall_live = live_bb;
+                    stall_n = 0;
+                } else if (++stall_n > 200) {
+                    /* the escape: ONLY a drained in-flight window.
+                     * A full window means the present is the
+                     * bottleneck and the nodes will free only at
+                     * its pace -- holding here is the whole point. */
+                    int inflight = __atomic_load_n(&g_ff.submit_seq,
+                                                  __ATOMIC_ACQUIRE)
+                                 - __atomic_load_n(&g_ff.pix_seq,
+                                                   __ATOMIC_ACQUIRE);
+                    if (inflight < 0) inflight = 0;
+                    if (inflight <= 2) {
+                        refuse = 0;   /* the fixed-cost floor class */
+                        stall_live = -1;
+                    }
+                    /* else: keep refusing. stall_n keeps counting;
+                     * a later drain still escapes. */
+                }
+            } else {
+                stall_live = -1;
+                stall_n = 0;
+            }
+            if (refuse) {
 #ifdef BRAN_TELEM
                 __sync_fetch_and_add(&g_av1_bt.submit_full, 1);
 #endif
@@ -3203,6 +4112,12 @@ static int ff_submit_locked(av1dec_t *d, const uint8_t *pkt, size_t size,
 
 int av1ff_submit(av1dec_t *d, const uint8_t *pkt, size_t size,
                  int sample_tag) {
+    /* THE WEDGE LATCH (r24): a latched foundry accepts no work.
+     * The video thread reads AV1SUBMIT_WEDGED and runs its recovery
+     * (the hard codec reset at the previous keyframe -- the
+     * recreated decoder is sequential, so playback CONTINUES
+     * instead of bouncing off a dead ring forever). */
+    if (av1ff_wedged()) return AV1SUBMIT_WEDGED;
     ff_life_enter();
     int rc = ff_submit_locked(d, pkt, size, sample_tag);
     ff_life_leave();
@@ -3264,6 +4179,13 @@ static int ff_collect_locked(av1dec_t *d, uint8_t *rgb_out, int *rgb_valid,
 int av1ff_collect(av1dec_t *d, uint8_t *rgb_out, int *rgb_valid,
                   int *closed, int *sample_idx, int *nf,
                   double *wall_ms) {
+    /* R27: a wedged (frozen) session serves no events -- its nodes
+     * are parked forever and its coordinator may already be gone
+     * (the frozen detach keeps structures for the leaked thread,
+     * but g_ff.co is not one of them once the player's recovery
+     * destroys the decoder). Returning empty lets every caller's
+     * normal "no event" path run its recovery. */
+    if (av1ff_wedged()) return 0;
     ff_life_enter();
     int rc = ff_collect_locked(d, rgb_out, rgb_valid, closed, sample_idx,
                                nf, wall_ms);
@@ -3273,6 +4195,10 @@ int av1ff_collect(av1dec_t *d, uint8_t *rgb_out, int *rgb_valid,
 
 int av1ff_all_done(void) {
     if (!g_ff.started) return 1;
+    /* R27: a wedged session is done by definition -- its stuck
+     * nodes never reach IDLE and every waiter must proceed to its
+     * recovery instead of polling forever. */
+    if (av1ff_wedged()) return 1;
     if (__atomic_load_n(&g_ff.evq_count, __ATOMIC_ACQUIRE) > 0) return 0;
     int sub = __atomic_load_n(&g_ff.submit_seq, __ATOMIC_ACQUIRE);
     if (sub == 0) return 1;
@@ -3317,6 +4243,7 @@ int av1ff_collect_yuv(av1dec_t *d,
                       int *wrote, int *closed, int *sample_idx,
                       int *nf, double *wall_ms,
                       int *out_w, int *out_h) {
+    if (av1ff_wedged()) return 0;   /* R27: see av1ff_collect */
     ff_event_t ev;
     if (!ff_evq_pop(&ev)) return 0;
     int wrote_l = 0, w_l = 0, h_l = 0;
@@ -3401,6 +4328,7 @@ int av1ff_collect_yuv_hold(av1dec_t *d,
                            int *wrote, int *closed, int *sample_idx,
                            int *nf, double *wall_ms,
                            int *out_w, int *out_h) {
+    if (av1ff_wedged()) return 0;   /* R27: see av1ff_collect */
     ff_event_t ev;
     if (!ff_evq_pop(&ev)) return 0;
     int wrote_l = 0, w_l = 0, h_l = 0;
@@ -3423,14 +4351,89 @@ int av1ff_collect_yuv_hold(av1dec_t *d,
         if (w <= 0 || h <= 0) { w = g_ff.co->w; h = g_ff.co->h; }
         if (w > g_ff.co->width) w = g_ff.co->width;
         if (h > g_ff.co->height) h = g_ff.co->height;
-        if (ev.hold && ev.y &&
-            !(g_ff.co->seq.film_grain_params_present &&
-              (ev.apply_grain || g_ff.co->gout[0]))) {
-            /* clean SEF snapshot: zero-copy, hold ownership moves */
+        /* DFD GEOMETRY FIX -- the ring clamp on the zero-copy path.
+         * The old branch bounded w/h only by the CONTAINER dims
+         * (3840x2160), so a poisoned slot's SEF snapshot (native
+         * metadata over half-res planes) rode out as a zero-copy hold
+         * claiming 3840x2160 into a 1920x1080 ring slot -- the
+         * present read then wraps the half-res plane exactly 4x (the
+         * video "splits into 4 at the screen corners" field report).
+         * Oversized frames now degrade to the compact copy path,
+         * which clamps both the bytes and the entry dims. */
+        if (ev.hold && ev.y
+            && w <= maxw && h <= maxh
+            && !av1dec_dfv6_active(g_ff.co)
+            && !(g_ff.co->seq.film_grain_params_present &&
+                 (ev.apply_grain || g_ff.co->gout[0]))) {
+            /* clean SEF snapshot: zero-copy, hold ownership moves.
+             * DFD v6: the v6 lane NEVER takes this branch -- its
+             * slot planes are (fit luma, CODED chroma) and the
+             * ring's 4:2:0 expects half-size chroma; the zero-copy
+             * would publish coded chroma bytes over a 960x540
+             * geometry (the measured SEF-frame chroma blowup).
+             * The compact copy below runs the v6 chroma fold. */
             hy = ev.y; hu = ev.u; hv = ev.v;
             hys = ev.ys; hcs = ev.cs;
             w_l = w; h_l = h;
             hold_l = ev.hold;   /* caller releases */
+        } else if (ev.hold && ev.y && ev.u
+                   && av1dec_dfv6_active(g_ff.co)
+                   && g_ff.co->chroma_pt
+                   && w <= maxw && h <= maxh
+                   && !(g_ff.co->seq.film_grain_params_present &&
+                        (ev.apply_grain || g_ff.co->gout[0]))) {
+            /* THE R17 CHROMA PASSTHROUGH, SEF TWIN: stage a CFULL
+             * triple (fit-folded luma + the slot's CODED chroma
+             * verbatim) and hand it out with the hold -- the SEF's
+             * shown frame presents with the SAME 1:1 chroma the
+             * direct frames get (the folded-420 SEF would flicker
+             * soft against its sharp neighbors on every altref
+             * show). The luma folds through the coordinator's
+             * sef_fold scratch (the v10 native-slot case) or passes
+             * 1:1 (already-fit slots); the chroma copies row-by-row
+             * at the coded geometry. OOM degrades to the compact
+             * 420 path below (never a crash). */
+            const uint8_t *sy3 = ev.y, *su3 = ev.u, *sv3 = ev.v;
+            int sys3 = ev.ys, scs3 = ev.cs;
+            int fold_ok = 1;
+            if (g_ff.co->fit_sh && g_ff.co->dfd_v10
+                && !g_ff.co->dfd_v3 && ev.ys >= (w << g_ff.co->fit_sh))
+                fold_ok = av1_dfdv10_sef_fold_pub(g_ff.co, ev.y, ev.ys,
+                                                  w, h, &sy3, &sys3);
+            if (fold_ok) {
+                int sb = 128;
+                int bw = (w + sb - 1) & ~(sb - 1);
+                int bh = (h + sb - 1) & ~(sb - 1);
+                av1_buf3_t *b = av1_buf3_acquire(g_ff.co, bw, bh);
+                if (b) {
+                    for (int r = 0; r < h; r++)
+                        memcpy(b->p[0] + (size_t)r * b->y_stride,
+                               sy3 + (size_t)r * sys3, w);
+                    for (int r = 0; r < h; r++) {
+                        memcpy(b->p[1] + (size_t)r * b->c_stride,
+                               su3 + (size_t)r * scs3, w);
+                        memcpy(b->p[2] + (size_t)r * b->c_stride,
+                               sv3 + (size_t)r * scs3, w);
+                    }
+                    hy = b->p[0]; hu = b->p[1]; hv = b->p[2];
+                    hys = b->y_stride; hcs = b->c_stride;
+                    w_l = w; h_l = h;
+                    hold_l = b;
+                    /* the slot's own hold dies here (ours replaces it) */
+                    av1_buf3_release(g_ff.co, ev.hold);
+                } else {
+                    av1ff_emit_sef_yuv(&ev, g_ff.co, dy, du, dv, dst_ys,
+                                       dst_cs, maxw, maxh, &w_l, &h_l);
+                    av1_buf3_release(g_ff.co, ev.hold);
+                }
+            } else {
+                /* the luma fold's scratch failed (a mid-session
+                 * geometry change): the compact 420 path, never a
+                 * partial-stage handoff */
+                av1ff_emit_sef_yuv(&ev, g_ff.co, dy, du, dv, dst_ys,
+                                   dst_cs, maxw, maxh, &w_l, &h_l);
+                av1_buf3_release(g_ff.co, ev.hold);
+            }
         } else {
             av1ff_emit_sef_yuv(&ev, g_ff.co, dy, du, dv, dst_ys,
                                dst_cs, maxw, maxh, &w_l, &h_l);

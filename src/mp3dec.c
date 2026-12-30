@@ -4203,8 +4203,27 @@ static const uint8_t *walk_need(z_walk_span_t *s, size_t off, size_t need) {
      * and return NULL+off. Historical callers always entered at 0,
      * where `0 - 0 >= need` fails and forces the pin; the guard makes
      * the invariant explicit instead of accidental. */
-    if (s->p && off >= s->base && s->len - (off - s->base) >= need)
-        return s->p + (off - s->base);
+    /* THE MP3 CRASH FIX (r21): the scan loops JUMP the cursor --
+     * `offset += frame_size` on non-layer-3 skips, `offset += 10 + sz`
+     * past an ID3 tag (megabytes in one hop). A jump can land BEYOND
+     * the pinned span's end, and the size_t subtraction below then
+     * UNDERFLOWS to a huge value, so `>= need` passes and the fast
+     * path hands out `s->p + (off - base)` -- a pointer PAST the
+     * mapped view. The very next `p[0]` read (the sync byte-scan)
+     * walks off the view's end page: ACCESS_VIOLATION, the field's
+     * "this file and similar files crash BranPlayer" (reproduced
+     * deterministically under wine on the uploaded 683996.mp3, RIP
+     * in the byte-scan of z_mp3dec_scan_info_src_map; disappears
+     * with a window >= the file, which is why huge-window runs and
+     * every contiguous (VFS) lane were immune). The `rel < s->len`
+     * term makes an overshoot fall through to the re-pin, which
+     * slides the window to the cursor's own 64KB block exactly as
+     * a sequential walk would have. */
+    if (s->p && off >= s->base) {
+        size_t rel = off - s->base;
+        if (rel < s->len && s->len - rel >= need)
+            return s->p + rel;
+    }
     size_t n = need;
     if (off + n > s->size) n = s->size - off;
     const uint8_t *p = s->pin(s->ctx, off, n, &s->len);

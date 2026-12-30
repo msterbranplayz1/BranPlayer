@@ -152,6 +152,13 @@ struct mp4_t {
      * HandBrake & friends); Matroska: the muxing/writing app filled
      * in by the caller.  "" when the file carries nothing. */
     char encoder_tool[64];
+
+    /* (r37) the embedded cover: a validated offset+size VIEW into
+     * `data` (moov.udta.meta.ilst."covr".data) -- the bytes are NOT
+     * copied here; mp4_cover_data() hands the view out and the
+     * caller copies before anything unmaps.  cover_size 0 = none. */
+    size_t cover_off;
+    size_t cover_size;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -699,6 +706,30 @@ static void mp4_mdhd_language(const uint8_t *p, char *out /* [8] */) {
  * accepted as a fallback. */
 #define FOURCC_ctoo 0xA9746F6Fu      /* (c)too */
 #define FOURCC_cswr 0xA9737772u      /* (c)swr */
+#define FOURCC_covr 0x636F7672u      /* covr (the embedded cover) */
+
+/* (r37) capture the covr item: its 'data' box carries 4 bytes of
+ * type indicator (13 = JPEG, 14 = PNG) + 4 bytes of locale, then
+ * the image bytes.  Bounds are validated against the mapped size;
+ * the first covr item wins. */
+static void mp4_covr_capture(mp4_t *m, const uint8_t *base,
+                             const box_t *ib, size_t item_end) {
+    if (m->cover_size > 0) return;
+    rd_t dr = { base, item_end, ib->data_off };
+    while (dr.pos < dr.size) {
+        box_t db;
+        if (read_box(&dr, &db) != 0) break;
+        if (mp4_is_fourcc(db.type, "data") && db.data_size > 8) {
+            size_t off = db.data_off + 8;
+            size_t len = db.data_size - 8;
+            if (off + len <= dr.size) {
+                m->cover_off  = off;
+                m->cover_size = len;
+            }
+            return;
+        }
+    }
+}
 
 static void mp4_parse_udta(mp4_t *m, const uint8_t *base, size_t n) {
     rd_t r = { base, n, 0 };
@@ -719,37 +750,43 @@ static void mp4_parse_udta(mp4_t *m, const uint8_t *base, size_t n) {
                 while (ir.pos < ir.size) {
                     box_t ib;
                     if (read_box(&ir, &ib) != 0) break;
-                    if (ib.type != FOURCC_ctoo && ib.type != FOURCC_cswr)
-                        continue;
-                    size_t too_end = ir.pos;
-                    rd_t dr = { base, too_end, ib.data_off };
-                    while (dr.pos < dr.size) {
-                        box_t db;
-                        if (read_box(&dr, &db) != 0) break;
-                        if (mp4_is_fourcc(db.type, "data") &&
-                            db.data_size > 8 &&
-                            m->encoder_tool[0] == 0) {
-                            size_t sl = db.data_size - 8;
-                            if (sl >= sizeof m->encoder_tool)
-                                sl = sizeof m->encoder_tool - 1;
-                            const uint8_t *dp = base + db.data_off + 8;
-                            size_t k = 0;
-                            for (size_t i = 0; i < sl; i++) {
-                                unsigned c = dp[i];
-                                if (c < 0x20 && c != '\n' && c != '\t')
-                                    c = ' ';
-                                m->encoder_tool[k++] = (char)c;
+                    if (ib.type == FOURCC_covr) {
+                        /* (r37) the cover rides the same ilst walk:
+                         * the walk keeps going until BOTH the tool and
+                         * the cover are found (the r36 early-returns
+                         * would have missed a covr after a (c)too). */
+                        mp4_covr_capture(m, base, &ib, ir.pos);
+                    } else if (ib.type == FOURCC_ctoo
+                               || ib.type == FOURCC_cswr) {
+                        size_t too_end = ir.pos;
+                        rd_t dr = { base, too_end, ib.data_off };
+                        while (dr.pos < dr.size) {
+                            box_t db;
+                            if (read_box(&dr, &db) != 0) break;
+                            if (mp4_is_fourcc(db.type, "data") &&
+                                db.data_size > 8 &&
+                                m->encoder_tool[0] == 0) {
+                                size_t sl = db.data_size - 8;
+                                if (sl >= sizeof m->encoder_tool)
+                                    sl = sizeof m->encoder_tool - 1;
+                                const uint8_t *dp = base + db.data_off + 8;
+                                size_t k = 0;
+                                for (size_t i = 0; i < sl; i++) {
+                                    unsigned c = dp[i];
+                                    if (c < 0x20 && c != '\n' && c != '\t')
+                                        c = ' ';
+                                    m->encoder_tool[k++] = (char)c;
+                                }
+                                m->encoder_tool[k] = 0;
+                                while (k && m->encoder_tool[k-1] == ' ')
+                                    m->encoder_tool[--k] = 0;
                             }
-                            m->encoder_tool[k] = 0;
-                            while (k && m->encoder_tool[k-1] == ' ')
-                                m->encoder_tool[--k] = 0;
-                            if (m->encoder_tool[0]) return;
                         }
                     }
                 }
-                if (m->encoder_tool[0]) return;
+                if (m->encoder_tool[0] && m->cover_size) return;
             }
-            if (m->encoder_tool[0]) return;
+            if (m->encoder_tool[0] && m->cover_size) return;
         }
         r.pos = meta_end;            /* continue after the meta box */
     }
@@ -1065,6 +1102,17 @@ mp4_t *mp4_from_tracks(const uint8_t *data, size_t size,
 
 const char *mp4_encoder_tool(const mp4_t *m) {
     return m ? m->encoder_tool : "";
+}
+
+/* (r37) the embedded cover art view (moov.udta.meta.ilst."covr".data):
+ * a pointer into the mp4's OWN mapped bytes -- the mapping must stay
+ * alive until the caller copies them out; NULL when the file carries
+ * no cover. */
+const uint8_t *mp4_cover_data(const mp4_t *m, size_t *sz) {
+    if (!m || !m->cover_size || !sz) return NULL;
+    if (m->cover_off + m->cover_size > m->size) return NULL;
+    *sz = m->cover_size;
+    return m->data + m->cover_off;
 }
 
 int mp4_track_count(const mp4_t *m) { return m ? m->track_count : 0; }

@@ -125,6 +125,12 @@ mp4_t *mp4_from_tracks(const uint8_t *data, size_t size,
  * "" when the file carries none). */
 const char *mp4_encoder_tool(const mp4_t *m);
 
+/* (r37) the embedded cover art (moov.udta.meta.ilst."covr".data): a
+ * pointer into the mp4's OWN mapped bytes -- the mapping must stay
+ * alive until the caller copies them out; NULL when the file carries
+ * no cover. */
+const uint8_t *mp4_cover_data(const mp4_t *m, size_t *sz);
+
 /* Track enumeration. */
 int mp4_track_count(const mp4_t *mp4);
 const mp4_track_t *mp4_get_track(const mp4_t *mp4, int i);

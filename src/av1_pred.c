@@ -10,12 +10,17 @@
  * Clean-room: written from the spec text only.*/
 #include "av1_internal.h"
 #include "av1_smallxfer.h"   /* sx_copy inline spans */
+#include "av1_tile.h"      /* av1_tile_t: the exact-edge cache bind */
 
 #define AR_OFF 4   /* AboveRow/LeftCol index offset (support -4 .. 259) */
 /* per-thread scratch (tile-parallel decoding gives each worker its own) */
 static _Thread_local int16_t AboveRow[264];
 static _Thread_local int16_t LeftCol[264];
 static _Thread_local int16_t pred_buf[64 * 64];
+/* round-12 forensics: which left-col gather branch ran (0 none,
+ * 1 exact colsh, 2 legacy fit-plane) + the above-row branch. */
+static _Thread_local int g_pred_gather_left;
+static _Thread_local int g_pred_gather_above;
 #ifdef AV1_CANARY
 uint32_t av1p_can0 = 0xC0FFEE11u, av1p_can1 = 0xC0FFEE11u, av1p_can2 = 0xC0FFEE11u;
 #endif
@@ -238,12 +243,16 @@ static void directional_predict(av1dec_t *d, int plane, int x, int y,
                                 int w, int h, int angleDelta,
                                 int have_above_right, int have_below_left,
                                 int filterType) {
-    int maxX = d->mi.mi_cols * AV1_MI_SIZE - 1;
-    int maxY = d->mi.mi_rows * AV1_MI_SIZE - 1;
-    if (plane > 0) {
-        maxX = ((d->mi.mi_cols * AV1_MI_SIZE) >> d->seq.subsampling_x) - 1;
-        maxY = ((d->mi.mi_rows * AV1_MI_SIZE) >> d->seq.subsampling_y) - 1;
-    }
+    /* DFD: x/y arrive in HALF-plane coordinates and the bounds are
+     * the HALF-plane frame edge (the kernels and the edge arrays
+     * still run at native block dims -- see av1_predict_intra). */
+    int fit_sh = av1_pfit(d, plane);   /* DFD v6: per-plane (the
+     * chroma intra bounds are its NATIVE extents -- the shift is
+     * the plane's own fold shift) */
+    int shX = (plane ? d->seq.subsampling_x : 0) + fit_sh;
+    int shY = (plane ? d->seq.subsampling_y : 0) + fit_sh;
+    int maxX = ((d->mi.mi_cols * AV1_MI_SIZE) >> shX) - 1;
+    int maxY = ((d->mi.mi_rows * AV1_MI_SIZE) >> shY) - 1;
     (void)have_above_right; (void)have_below_left;
 
     int pAngle = av1_mode_to_angle[mode] + angleDelta * AV1_ANGLE_STEP;
@@ -262,15 +271,17 @@ static void directional_predict(av1dec_t *d, int plane, int x, int y,
             if (haveAbove) {
                 int strength = edge_filter_strength(w, h, filterType,
                                                     pAngle - 90);
-                int numPx = (w < maxX - x + 1 ? w : maxX - x + 1) +
-                            (pAngle < 90 ? h : 0) + 1;
+                int avail = (maxX - x + 1) << fit_sh;   /* native reach */
+                int numPx = (w < avail ? w : avail)
+                            + (pAngle < 90 ? h : 0) + 1;
                 edge_filter(numPx, strength, 0);
             }
             if (haveLeft) {
                 int strength = edge_filter_strength(w, h, filterType,
                                                     pAngle - 180);
-                int numPx = (h < maxY - y + 1 ? h : maxY - y + 1) +
-                            (pAngle > 180 ? w : 0) + 1;
+                int avail = (maxY - y + 1) << fit_sh;
+                int numPx = (h < avail ? h : avail)
+                            + (pAngle > 180 ? w : 0) + 1;
                 edge_filter(numPx, strength, 1);
             }
         }
@@ -566,6 +577,104 @@ static void pred_store_avx2(uint8_t *p, int stride, int w, int h) {
         }
         for (; j < w; j++)
             row[j] = (uint8_t)av1_clip_pix8(pred_buf[(size_t)i * w + j]);
+    }
+}
+
+/* DFD SPEED ROUND -- the fold-store's BRAN_NO_AVX2FOLD twin gate
+ * (shared with av1_tile.c's residual fold-add so one env pins the
+ * whole fold family to the scalar lanes for hash-compare). */
+static int getenv_no_avx2_fold(void) {
+    static _Thread_local int cached = -1;
+    if (cached < 0)
+        cached = (getenv && getenv("BRAN_NO_AVX2FOLD")) ? 1 : 0;
+    return cached;
+}
+
+/* DFD fold-store AVX2 twin: the 2x2 area-average of pred_buf onto the
+ * half-res plane. 16 fold groups per iteration (32 int16 per source
+ * row pair). Per-group math is the scalar loop's exactly:
+ *   s = r0[2j] + r0[2j+1] + r1[2j] + r1[2j+1]
+ *   clip_pix8((s + 2) >> 2), with the ROUND-HALF-TO-EVEN tie
+ *   adjustment ((s&3)==2 && q odd -> q--) -- the v1.0.6 bleed round:
+ *   the old round-half-up carried a +0.125/op mean DC bias that the
+ *   causal intra edge chain COMPOUNDED (see the scalar fold-store
+ *   note). Both twins mirror the adjustment bit-exactly, so the
+ *   BRAN_NO_AVX2FOLD hash A/B still holds.
+ * Lane choreography (pred_buf holds prediction samples -- pair sums
+ * are far inside int16 range, so epi16 hadd cannot wrap):
+ *   t = hadd_epi16(r0lo, r0hi) pairs each row's groups: per 128-lane
+ *   the low 4 lanes are the FIRST operand's pairs, the next 4 the
+ *   SECOND's (r0 groups j..j+3, j+8..j+11 in the low half, j+4..j+7,
+ *   j+12..j+15 in the high);
+ *   S = t_row0 + t_row1 has qword order [j..j+3, j+8..j+11, j+4..j+7,
+ *   j+12..j+15] -- the 0xD8 qword permute makes it [0..15]
+ *   contiguous; q = srai_epi16(s + 2, 2), tie = (s&3)==2,
+ *   q -= tie & (q&1); packus_epi16 (== clip_pix8 for
+ *   in-range int16) + the mandatory POST-PACK 0xD8 permute (the
+ *   256-bit pack's low128 is packus(s.low, s.low) -- see the inline
+ *   note), store 16 bytes. The scalar tail covers w%32 and small
+ *   blocks. Bit-exact with the scalar fold by construction; the
+ *   fold A/B gate hash-compares the two lanes (BRAN_NO_AVX2FOLD=1). */
+/* DFD v9: rq (non-NULL) receives the fold's rounding residue
+ * delta = s - 4*v per fit cell (the CFL-exact box-sum input --
+ * see the ec_qres field block); NULL skips the side store (the
+ * lanes without the residue plane pay nothing). */
+__attribute__((target("avx2")))
+static void pred_fold_store_avx2(uint8_t *p, int stride, int w, int h,
+                                 int8_t *rq, int qrs) {
+    int hw = w >> 1, hh = h >> 1;
+    for (int i = 0; i < hh; i++) {
+        uint8_t *rp = p + (size_t)i * stride;
+        int8_t *rqp = rq ? rq + (size_t)i * qrs : NULL;
+        const int16_t *r0 = &pred_buf[(size_t)(2 * i) * w];
+        const int16_t *r1 = r0 + w;
+        int j = 0;
+        for (; j + 16 <= hw; j += 16) {
+            __m256i a = _mm256_loadu_si256((const __m256i *)(r0 + 2 * j));
+            __m256i b = _mm256_loadu_si256((const __m256i *)(r0 + 2 * j + 16));
+            __m256i c = _mm256_loadu_si256((const __m256i *)(r1 + 2 * j));
+            __m256i d = _mm256_loadu_si256((const __m256i *)(r1 + 2 * j + 16));
+            __m256i t0 = _mm256_hadd_epi16(a, b);
+            __m256i t1 = _mm256_hadd_epi16(c, d);
+            __m256i s = _mm256_add_epi16(t0, t1);
+            s = _mm256_permute4x64_epi64(s, 0xD8);
+            __m256i q = _mm256_srai_epi16(
+                _mm256_add_epi16(s, _mm256_set1_epi16(2)), 2);
+            __m256i tie = _mm256_cmpeq_epi16(
+                _mm256_and_si256(s, _mm256_set1_epi16(3)),
+                _mm256_set1_epi16(2));
+            __m256i adj = _mm256_and_si256(
+                tie, _mm256_and_si256(q, _mm256_set1_epi16(1)));
+            q = _mm256_sub_epi16(q, adj);
+            __m256i pk = _mm256_packus_epi16(q, q);
+            /* the 256-bit pack's low128 is packus(s.low, s.low) -- the
+             * [q0,q2,q1,q3] qword permute the store kernels all use
+             * reorders it to [S0..S15]; without it the 16-byte store
+             * duplicated the first 8 fold values (the fold A/B gate
+             * caught it at the first content frame). */
+            pk = _mm256_permute4x64_epi64(pk, 0xD8);
+            _mm_storeu_si128((__m128i *)(rp + j),
+                             _mm256_castsi256_si128(pk));
+            if (rqp) {
+                /* DFD v9: delta = s - 4*q in {-2..+2}; packs_epi16
+                 * (signed) can never saturate at these magnitudes;
+                 * the same post-pack 0xD8 permute as the value
+                 * store, then the 16-byte int8 side store. */
+                __m256i dl = _mm256_sub_epi16(
+                    s, _mm256_slli_epi16(q, 2));
+                __m256i dp = _mm256_packs_epi16(dl, dl);
+                dp = _mm256_permute4x64_epi64(dp, 0xD8);
+                _mm_storeu_si128((__m128i *)(rqp + j),
+                                 _mm256_castsi256_si128(dp));
+            }
+        }
+        for (; j < hw; j++) {
+            int s = r0[2 * j] + r0[2 * j + 1] + r1[2 * j] + r1[2 * j + 1];
+            int v = (s + 2) >> 2;
+            if ((s & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+            rp[j] = (uint8_t)av1_clip_pix8(v);
+            if (rqp) rqp[j] = (int8_t)(s - 4 * v);
+        }
     }
 }
 
@@ -946,67 +1055,331 @@ static int dir_pred_avx2_core(int w, int h, int pAngle) {
 }
 #endif /* x86-64 */
 
+/* ------------------------------------------------------------------ */
+/* DFD exact-edge cache (the v1.0.6 bleed round; the design and the
+ * race-freedom argument live in the ec_row/ec_col field block in
+ * av1_tile.h). This file owns the PRED-side of the cache: the edge
+ * GATHER (the native boundary row/col instead of the half-plane's
+ * phase-mixed fold groups), the pred-only strip write at the
+ * fold-store (skip / eob-0 intra TUs), the CfL native-AC amendment,
+ * and the pred_buf view for av1_tile.c's recon-side strip write.    */
+
+/* the current thread's TU prediction buffer (av1_tile.c's
+ * nec_write_recon reads it while the TU's pred is still live). */
+int16_t *av1_pred_buf(void) { return pred_buf; }
+
+/* ---- row access helpers (the ODD-ROW SHADOW; see the ec_shadow
+ * field block in av1_internal.h and the design note in
+ * av1_tile.h): native row R (odd) lives at shadow row R>>1,
+ * direct-mapped, no slots or eviction. The write variant returns
+ * the row pointer for strip stores; both are no-ops without the fit
+ * lane / the shadow bind. */
+const uint8_t *av1_pred_ec_row_find(av1dec_t *d, int plane, int rowY) {
+    /* round-12: PER-PLANE gate (av1_pfit, not the lane's fit_sh) --
+     * the v6/v7 chroma runs at native geometry and must NEVER read
+     * the folded-index shadow machinery; the ungated call sites
+     * (the main above-row gather, the no-left-with-above corner)
+     * leaked the chroma onto the shadows for 16,917 TUs/frame on
+     * the sealed clip -- the +-1 poison seed of the chroma edge
+     * chain (the ~12.6-MAD regional chroma wash). */
+    if (!av1_pfit(d, plane) || !d->ec_shadow[plane] || (rowY & 1) == 0 ||
+        (rowY >> 1) >= d->ec_sh)
+        return NULL;
+    return d->ec_shadow[plane] + (size_t)(rowY >> 1) * d->ec_sstride[plane];
+}
+
+uint8_t *av1_pred_ec_row_slot(av1dec_t *d, int plane, int rowY) {
+    if (!av1_pfit(d, plane) || !d->ec_shadow[plane] || (rowY & 1) == 0 ||
+        (rowY >> 1) >= d->ec_sh)   /* round-12: per-plane (see above) */
+        return NULL;
+    return d->ec_shadow[plane] + (size_t)(rowY >> 1) * d->ec_sstride[plane];
+}
+
+void av1_pred_ec_strips(av1_tile_t *t, int plane, int x, int y,
+                        int w, int h) {
+    av1dec_t *d = t->d;
+    if (!av1_pfit(d, plane)) return;   /* round-12: per-plane -- the
+     * v6/v7 CHROMA is native geometry; its strip writes would go
+     * through the folded-index shadow machinery (the v2-era design)
+     * and poison the chroma edge chain */
+    if (!d->ec_shadow[plane] || !d->ec_colsh[plane]) return;
+    /* Edge TUs legally extend past the frame (the last 64x64 TX at a
+     * 2160-tall frame covers rows 2112..2175); the planes carry
+     * padding for that, the caches do not -- and never needs it: the
+     * edge gather clamps to the plane dims, so samples past the
+     * frame are never read. Clamp the writes to the same dims. */
+    int subXN = plane ? d->seq.subsampling_x : 0;
+    int subYN = plane ? d->seq.subsampling_y : 0;
+    int pw = (d->mi.mi_cols * AV1_MI_SIZE) >> subXN;
+    int ph = (d->mi.mi_rows * AV1_MI_SIZE) >> subYN;
+    /* ROUND-13 STRIP-WRITE REDUCTION (take 2): the odd rows
+     * <r % 4 == 3> only. Every ec_shadow read lands on such a row:
+     * the reader's top row 2y is 4-aligned (the TX grid steps by
+     * 4), so the read row 2y-1 == 3 (mod 4) -- covering the corner
+     * (2y-1, 2x-1) and the above-right reach that the round-12
+     * bottom-row-only attempt missed on taller neighbors (their
+     * INTERIOR rows own the reader's boundary row; forensics: the
+     * corner at (23,863) read the 128 alloc fill). The right
+     * column below stays full-height (the below-left reach reads
+     * down it, both parities of row). */
+    /* ROUND-15 (the v10 lesson): the rebuild lanes (v3 / v10) read
+     * EVERY odd native row at the slot refresh -- full odd-row
+     * coverage under them (the r%4==3 reduction serves only the
+     * intra edge gathers of the folded lanes). */
+    int rfull = d->dfd_v3 || d->dfd_v10;
+    for (int r = rfull ? 1 : 3; r < h; r += rfull ? 2 : 4) {
+        if (y + r >= ph) break;
+        uint8_t *rowc = d->ec_shadow[plane]
+            + (size_t)((y + r) >> 1) * d->ec_sstride[plane];
+        const int16_t *prow = pred_buf + (size_t)r * w;
+        /* DFD v3 direct-slot: mirror the odd row into the slot */
+        uint8_t *drow = NULL;
+        if (av1_v3ds_live(d)) {
+            drow = d->v3_dslot[plane] +
+                (size_t)(y + r) * (plane ? d->v3_dstride / 2
+                                          : d->v3_dstride) + x;
+        }
+        for (int j = 0; j < w && x + j < pw; j++) {
+            uint8_t v = (uint8_t)av1_clip_pix8(prow[j]);
+            rowc[x + j] = v;
+            if (drow) drow[j] = v;
+        }
+    }
+    if (x + w - 1 < pw) {
+        uint8_t *colp = d->ec_colsh[plane] + (size_t)((x + w - 1) >> 1);
+        for (int r = 0; r < h && y + r < ph; r++)
+            colp[(size_t)(y + r) * d->ec_csstride[plane]] =
+                (uint8_t)av1_clip_pix8(
+                    pred_buf[(size_t)r * w + (w - 1)]);;
+    }
+    /* DFD v3: the even rows -- DIRECT into the live slot's even
+     * rows when the single-slot direct mode is armed (the rebuild
+     * never runs), else the even-row plane (the rebuild's source). */
+    if (av1_v3ds_live(d)) {
+        int ds = plane ? d->v3_dstride / 2 : d->v3_dstride;
+        for (int r = 0; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rr = d->v3_dslot[plane] + (size_t)(y + r) * ds + x;
+            const int16_t *prow = pred_buf + (size_t)r * w;
+            for (int c = 0; c < w && x + c < pw; c++)
+                rr[c] = (uint8_t)av1_clip_pix8(prow[c]);
+        }
+    } else if ((d->dfd_v3 || d->dfd_v10) && d->ec_row2[plane]) {
+        /* round-12: the even-row plane exists ONLY for the v3 (and,
+         * since the fifteenth round, the v10) quad-phase rebuild;
+         * skip its writes on the live lanes */
+        for (int r = 0; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rr = d->ec_row2[plane] +
+                (size_t)((y + r) >> 1) * d->ec_r2stride[plane];
+            const int16_t *prow = pred_buf + (size_t)r * w;
+            for (int c = 0; c < w && x + c < pw; c++)
+                rr[x + c] = (uint8_t)av1_clip_pix8(prow[c]);
+        }
+    }
+}
+
 /* Main intra prediction entry (spec 7.11.2.1) */
-void av1_predict_intra(av1dec_t *d, int plane, int x, int y,
+void av1_predict_intra(av1_tile_t *t, int plane, int x, int y,
                        int have_left, int have_above,
                        int have_above_right, int have_below_left,
                        int mode, int log2w, int log2h,
                        const av1_intra_ctx_t *ictx) {
+    av1dec_t *d = t->d;
+    /* DFD v2: the intra kernels run at the TU's NATIVE block dims
+     * into pred_buf; the half-res plane provides the edges (each
+     * half sample replicated across its 2x2 native footprint) and
+     * receives the 2x2 AREA-AVERAGE of the native prediction -- the
+     * same fold the residual fold-add applies, so recon_half =
+     * fold(pred_native) + fold(res_native) ~= the 2x-downscaled
+     * native recon by construction. (The old lane shrank the blocks
+     * and ran the kernels at half geometry: the directional angles'
+     * slope, the smooth/edge-filter selection and the tiny-block
+     * blend all operated at the WRONG scale -- real-content keyframes
+     * decoded to garbage (chroma MAD ~115, luma degrading
+     * left-to-right as the error compounded through the causal edge
+     * chain); only the trivial black lead-in stayed bit-exact.) */
+    g_pred_gather_left = 0; g_pred_gather_above = 0;
+    int fit_sh = av1_pfit(d, plane);   /* DFD v6: per-plane -- the
+     * v6 LUMA keeps the v2 folded-intra machinery (half-plane
+     * position, native-dims kernels, fold store, the shadows);
+     * the v6 CHROMA takes fit_sh==0 == the native lane verbatim
+     * (real native chroma neighbors; no shadows needed). */
+    if (fit_sh) {
+        x >>= 1; y >>= 1;   /* the HALF-plane position; dims stay native */
+    }
     int w = 1 << log2w, h = 1 << log2h;
     int stride;
     uint8_t *p = plane_ptr(d, plane, x, y, &stride);
-    int maxX = d->mi.mi_cols * AV1_MI_SIZE - 1;
-    int maxY = d->mi.mi_rows * AV1_MI_SIZE - 1;
+    int maxX = (d->mi.mi_cols * AV1_MI_SIZE) >> fit_sh;
+    int maxY = (d->mi.mi_rows * AV1_MI_SIZE) >> fit_sh;
     if (plane > 0) {
-        maxX = ((d->mi.mi_cols * AV1_MI_SIZE) >> d->seq.subsampling_x) - 1;
-        maxY = ((d->mi.mi_rows * AV1_MI_SIZE) >> d->seq.subsampling_y) - 1;
+        maxX = ((d->mi.mi_cols * AV1_MI_SIZE) >>
+                (d->seq.subsampling_x + fit_sh));
+        maxY = ((d->mi.mi_rows * AV1_MI_SIZE) >>
+                (d->seq.subsampling_y + fit_sh));
     }
+    maxX -= 1;
+    maxY -= 1;
 
-    /* Build AboveRow / LeftCol (spec 7.11.2.1) */
+    /* Build AboveRow / LeftCol (spec 7.11.2.1). Under fit, with the
+     * exact-edge cache bound, the arrays hold the TRUE native edges:
+     * the boundary row is the odd native row 2y-1 (each entry the
+     * single native sample, no fold mixing) and the boundary col the
+     * odd native col 2x-1. Without the cache (native lane, or a
+     * scratch allocation failure) the legacy half-plane gather runs
+     * unchanged. The two REPLICATE branches (one edge missing) read
+     * the CURRENT row's left sample / current col's above sample:
+     * the half plane's fold would phase-mix the row below / col to
+     * the right, so the cache's exact boundary sample is used. */
     if (!have_above && have_left) {
         /* replicate the left column sample CurrFrame[y][x-1] */
-        int lv = p[-1];
+        int lv;
+        if (fit_sh && d->ec_colsh[plane] && (x << fit_sh) >= 1) {
+            /* the TRUE (2y, 2x-1) from the odd-col shadow */
+            lv = d->ec_colsh[plane][
+                (size_t)(y << fit_sh) * d->ec_csstride[plane] +
+                (((x << fit_sh) - 1) >> 1)];
+        } else
+            lv = p[-1];
         for (int i = 0; i < w + h; i++) AboveRow[AR_OFF + i] = (int16_t)lv;
     } else if (!have_above && !have_left) {
         for (int i = 0; i < w + h; i++) AboveRow[AR_OFF + i] = 127;
     } else {
+        const uint8_t *ecr =
+            av1_pred_ec_row_find(d, plane, (y << fit_sh) - 1);
+        if (ecr) {
+            g_pred_gather_above = 1;   /* round-12: exact shadow row */
+        /* exact-edge: the above row = odd native row 2y-1, assembled
+         * column-wise by every TU that ends at it (see the field
+         * block in av1_tile.h); the reach mirrors the legacy lim. */
+        int subXN = plane ? d->seq.subsampling_x : 0;
+        int maxXN = (d->mi.mi_cols * AV1_MI_SIZE) >> subXN;
+        int nx = x << fit_sh;
+        int lastX = maxXN - 1;
+        int limX = have_above_right ? (nx + 2 * w - 1) : (nx + w - 1);
+        if (limX < lastX) lastX = limX;
+        for (int i = 0; i < w + h; i++) {
+            int cx = nx + i;
+            if (cx > lastX) cx = lastX;
+            AboveRow[AR_OFF + i] = ecr[cx];
+        }
+        } else {
+        g_pred_gather_above = 2;   /* round-12: legacy fit-plane row */
         int aboveLimit = maxX;
-        int lim = x + (have_above_right ? 2 * w : w) - 1;
+        int lim = x + ((have_above_right ? 2 * w : w) >> fit_sh) - 1;
         if (lim < aboveLimit) aboveLimit = lim;
         for (int i = 0; i < w + h; i++) {
-            int cx = x + i;
+            int cx = ((x << fit_sh) + i) >> fit_sh;
             if (cx > aboveLimit) cx = aboveLimit;
             AboveRow[AR_OFF + i] = p[-stride - x + cx];
+        }
         }
     }
 
     if (!have_left && have_above) {
-        int tv = p[-stride];
+        int tv;
+        const uint8_t *ecr =
+            av1_pred_ec_row_find(d, plane, (y << fit_sh) - 1);
+        if (ecr) {
+            tv = ecr[x << fit_sh];   /* the TRUE (2y-1, 2x) */
+        } else
+            tv = p[-stride];
         for (int i = 0; i < w + h; i++) LeftCol[AR_OFF + i] = (int16_t)tv;
     } else if (!have_left && !have_above) {
         for (int i = 0; i < w + h; i++) LeftCol[AR_OFF + i] = 129;
+    } else if (fit_sh && d->ec_colsh[plane] && (x << fit_sh) >= 1) {
+        /* exact-edge: the left col = odd native col 2x-1 from the
+         * ODD-COL SHADOW (direct-mapped, full height -- the rolling
+         * single-column cache it replaced served foreign values to
+         * every Z-order BL/BR block); the below-left reach reads
+         * down the same column. */
+        g_pred_gather_left = 1;   /* round-12: exact branch taken */
+        const uint8_t *colb = d->ec_colsh[plane];
+        int cs = d->ec_csstride[plane];
+        int ci = ((x << fit_sh) - 1) >> 1;
+        int subYN = plane ? d->seq.subsampling_y : 0;
+        int maxYN = (d->mi.mi_rows * AV1_MI_SIZE) >> subYN;
+        int ny = y << fit_sh;
+        int lastY = maxYN - 1;
+        int limY = have_below_left ? (ny + 2 * h - 1) : (ny + h - 1);
+        if (limY < lastY) lastY = limY;
+        for (int i = 0; i < w + h; i++) {
+            int cy = ny + i;
+            if (cy > lastY) cy = lastY;
+            LeftCol[AR_OFF + i] = colb[(size_t)cy * cs + ci];
+        }
     } else {
         int leftLimit = maxY;
-        int lim = y + (have_below_left ? 2 * h : h) - 1;
+        int lim = y + ((have_below_left ? 2 * h : h) >> fit_sh) - 1;
         if (lim < leftLimit) leftLimit = lim;
+        if (have_left) g_pred_gather_left = 2;   /* round-12: legacy */
         for (int i = 0; i < w + h; i++) {
-            int cy = y + i;
+            int cy = ((y << fit_sh) + i) >> fit_sh;
             if (cy > leftLimit) cy = leftLimit;
             LeftCol[AR_OFF + i] = p[(size_t)(cy - y) * stride - 1];
         }
     }
 
     /* corner (-1) */
-    if (have_above && have_left) {
-        AboveRow[AR_OFF - 1] = p[-stride - 1];
-    } else if (have_above) {
-        AboveRow[AR_OFF - 1] = p[-stride];
-    } else if (have_left) {
-        AboveRow[AR_OFF - 1] = p[-1];
-    } else {
-        AboveRow[AR_OFF - 1] = 128;
+    {
+        const uint8_t *ecr =
+            (have_above && fit_sh)
+                ? av1_pred_ec_row_find(d, plane, (y << fit_sh) - 1) : NULL;
+        const uint8_t *ecc =
+            (fit_sh && !have_above && d->ec_colsh[plane] &&
+             (x << fit_sh) >= 1)
+                ? d->ec_colsh[plane] +
+                  (size_t)(y << fit_sh) * d->ec_csstride[plane] +
+                  (((x << fit_sh) - 1) >> 1)
+                : NULL;
+        if (ecr && have_left) {
+            /* exact-edge corner: (2x-1, 2y-1) from the boundary row */
+            AboveRow[AR_OFF - 1] = ecr[(x << fit_sh) - 1];
+        } else if (ecr) {
+            AboveRow[AR_OFF - 1] = ecr[x << fit_sh];
+        } else if (ecc && have_left) {
+            AboveRow[AR_OFF - 1] = ecc[0];
+        } else if (have_above && have_left) {
+            AboveRow[AR_OFF - 1] = p[-stride - 1];
+        } else if (have_above) {
+            AboveRow[AR_OFF - 1] = p[-stride];
+        } else if (have_left) {
+            AboveRow[AR_OFF - 1] = p[-1];
+        } else {
+            AboveRow[AR_OFF - 1] = 128;
+        }
+        LeftCol[AR_OFF - 1] = AboveRow[AR_OFF - 1];
     }
-    LeftCol[AR_OFF - 1] = AboveRow[AR_OFF - 1];
+#ifdef AV1_PRED_DUMP
+    {
+        static int qt2_on = -1;
+        if (qt2_on < 0) qt2_on = getenv("AV1_QUIET_TULOG") ? 1 : 0;
+        if (qt2_on &&
+            d->frame_counter == atoi(getenv("AV1_QUIET_TULOG"))) {
+            /* round-12: hash the GATHERED edges (quiet, in-memory). */
+            extern void av1_qt_pred_log3(int x, int y, int w, int h,
+                                        int plane, int mode, int corner,
+                                        int gates, const int16_t *lv,
+                                        const int16_t *av);
+            int gm = (have_left ? 1 : 0) | (have_above ? 2 : 0) |
+                     (have_above_right ? 4 : 0) |
+                     (have_below_left ? 8 : 0) |
+                     (g_pred_gather_left << 4) |
+                     (g_pred_gather_above << 6) |
+                     (d->fit_sh ? 256 : 0) |
+                     (d->ec_colsh[plane] ? 512 : 0) |
+                     (d->ec_shadow[plane] ? 1024 : 0);
+            int16_t lv[8], av[8];
+            for (int i = 0; i < 8; i++) {
+                lv[i] = LeftCol[AR_OFF + i];
+                av[i] = AboveRow[AR_OFF + i];
+            }
+            av1_qt_pred_log3(x, y, w, h, plane, mode,
+                             AboveRow[AR_OFF - 1], gm, lv, av);
+        }
+    }
+#endif
 #ifdef AV1_PRED_DUMP
     {
         static int ip_on = -1;
@@ -1016,6 +1389,24 @@ void av1_predict_intra(av1dec_t *d, int plane, int x, int y,
             const char *xe = getenv("AV1_DBG_IPRED_X");
             const char *ye = getenv("AV1_DBG_IPRED_Y");
             if ((!xe || x == atoi(xe)) && (!ye || y == atoi(ye))) {
+                /* round-12 forensics: AV1_DBG_IPRED_FULL dumps the
+                 * COMPLETE edge arrays (up to w+h-1 samples + the
+                 * corner), not just the first 8 -- the first
+                 * divergences live past index 7. */
+                if (getenv("AV1_DBG_IPRED_FULL")) {
+                    int nL = w + h - 1; if (nL > 132) nL = 132;
+                    fprintf(stderr, "IPREDF f%d blk(%d,%d) %dx%d mode=%d "
+                            "hl=%d ha=%d har=%d hbl=%d corner=%d L:",
+                            d->frame_counter, y, x, w, h, mode, have_left,
+                            have_above, have_above_right, have_below_left,
+                            AboveRow[AR_OFF - 1]);
+                    for (int i = 0; i < nL; i++)
+                        fprintf(stderr, "%d,", LeftCol[AR_OFF + i]);
+                    fprintf(stderr, " A:");
+                    for (int i = 0; i < nL; i++)
+                        fprintf(stderr, "%d,", AboveRow[AR_OFF + i]);
+                    fprintf(stderr, "\n");
+                } else
                 fprintf(stderr, "IPRED f%d blk(%d,%d) %dx%d mode=%d "
                         "hl=%d ha=%d har=%d hbl=%d corner=%d "
                         "L0..7=%d,%d,%d,%d,%d,%d,%d,%d "
@@ -1037,7 +1428,25 @@ void av1_predict_intra(av1dec_t *d, int plane, int x, int y,
 #endif
 
     /* prediction */
-    if (plane == 0 && ictx && ictx->use_filter_intra) {
+    if (w == 2 || h == 2) {
+        /* DFD tiny-block fallback: a full-res 4xN / Nx4 TU folding
+         * to a 2xN / Nx2 half-res block sits below every kernel
+         * table's 4x4 floor. A bilinear edge blend is the
+         * prediction at this scale -- the direction/detail it drops
+         * is sub-half-pixel, which the display-side 2x2 fold
+         * averages out anyway. */
+        int corner = AboveRow[AR_OFF - 1];
+        int den = w + h - 2;
+        if (den < 1) den = 1;
+        for (int i = 0; i < h; i++) {
+            for (int j = 0; j < w; j++) {
+                int v = (AboveRow[AR_OFF + j] * (h - 1 - i) +
+                         LeftCol[AR_OFF + i] * (w - 1 - j) +
+                         corner + (den >> 1)) / den;
+                pred_buf[i * w + j] = v;
+            }
+        }
+    } else if (plane == 0 && ictx && ictx->use_filter_intra) {
         filter_intra_predict(ictx->filter_intra_mode, w, h);
     } else if (is_directional(mode)) {
         int filterType = 0;
@@ -1099,13 +1508,101 @@ void av1_predict_intra(av1dec_t *d, int plane, int x, int y,
         paeth_predict(w, h);
     }
 
+#ifdef AV1_PRED_DUMP
+    {   /* round-12: hash pred_buf AFTER the kernel (all intra TUs,
+         * skip included -- the reconstruct-time log misses them). */
+        static int qt3_on = -1;
+        if (qt3_on < 0) qt3_on = getenv("AV1_QUIET_TULOG") ? 1 : 0;
+        if (qt3_on && plane == 0 &&
+            d->frame_counter == atoi(getenv("AV1_QUIET_TULOG"))) {
+            extern void av1_qt_out_log(int x, int y, int w, int h,
+                                       unsigned long long oh);
+            unsigned long long oh = 1469598103934665603ULL;
+            for (int i = 0; i < w * h; i++) {
+                oh ^= (unsigned)(int16_t)pred_buf[i];
+                oh *= 1099511628211ULL;
+            }
+            av1_qt_out_log(x, y, w, h, oh);
+        }
+    }
+#endif
     /* write prediction to the frame */
 #if defined(__x86_64__) || defined(_M_X64)
-    if (pred_have_avx2()) {
+    if (pred_have_avx2() && !fit_sh) {
         pred_store_avx2(p, stride, w, h);
     } else
 #endif
-    {
+    if (fit_sh && d->dfd3_nostore) {
+        /* DFD v3 interintra: the caller (compute_prediction) wants
+         * the native pred ONLY (pred_buf, preloaded into the v3
+         * scratch for the blend); no plane fold, no strips -- the
+         * blend result takes the v3 tail. */
+    } else if (fit_sh) {
+        /* DFD fold-store: the 2x2 area-average of the native
+         * prediction lands on the half plane. THE ROUNDING is
+         * ROUND-HALF-TO-EVEN, not the old (+2)>>2 round-half-up:
+         * the half-up fold carries a +0.125/op mean DC bias, and the
+         * causal intra edge chain COMPOUNDS it -- every block's
+         * edges come from the already-folded plane, so the bias each
+         * block-row injects feeds every later block's prediction
+         * (the measured keyframe U error climbed 0 -> +15
+         * top-to-bottom; the GOP drifted +0.03/frame to a chroma
+         * GAIN of 0.75 -- the field's "color bleeding with 4K on a
+         * 1080p monitor"). Breaking the tie toward the even
+         * quotient zeroes the per-op bias without giving up
+         * determinism (simulated 200-generation drift: +5.97 ->
+         * -0.13); the AVX2 twin and the residual fold-add
+         * (av1_tile.c) mirror the adjustment exactly, so the fold
+         * A/B gates' hash equality still holds and pred/residual
+         * folds still compose.
+         * DFD SPEED ROUND: the AVX2 twin (16 fold groups per
+         * iteration) is bit-exact with the scalar loop below -- the
+         * per-group value math is the same four int16 loads +
+         * (+2)>>2 + half-to-even tie + clip_pix8;
+         * BRAN_NO_AVX2FOLD=1 pins the scalar twin for the gates'
+         * hash-compare. pred_buf holds prediction samples
+         * (bounded well inside int16 pair-sum range), so the epi16
+         * horizontal adds cannot wrap. */
+#if defined(__x86_64__) || defined(_M_X64)
+        if (pred_have_avx2() && (w >> 1) >= 16 && !getenv_no_avx2_fold()) {
+            pred_fold_store_avx2(
+                p, stride, w, h,
+                (plane == 0 && d->ec_qres)
+                    ? d->ec_qres + (size_t)y * d->ec_qres_stride + x
+                    : NULL,
+                d->ec_qres_stride);
+        } else
+#endif
+        {
+        int8_t *rqp = (plane == 0 && d->ec_qres)
+            ? d->ec_qres + (size_t)y * d->ec_qres_stride + x : NULL;
+        for (int i = 0; i < h; i += 2) {
+            uint8_t *rp = p + (size_t)(i >> 1) * stride;
+            int8_t *rq2 = rqp ? rqp + (size_t)(i >> 1) * d->ec_qres_stride
+                              : NULL;
+            const int16_t *r0 = &pred_buf[(size_t)i * w];
+            const int16_t *r1 = r0 + w;
+            for (int j = 0; j < w; j += 2) {
+                int s = r0[j] + r0[j + 1] + r1[j] + r1[j + 1];
+                int v = (s + 2) >> 2;
+                if ((s & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+                rp[j >> 1] = (uint8_t)av1_clip_pix8(v);
+                /* DFD v9: the CFL-exact residue (see ec_qres) -- the
+                 * skip/eob-0 TUs' pred-only quads carry exact sums
+                 * too; reconstruct's exact intra fold overwrites
+                 * both the value and the residue when a residual
+                 * exists. */
+                if (rq2) rq2[j >> 1] = (int8_t)(s - 4 * v);
+            }
+        }
+        }
+        /* exact-edge cache: pred-only strips (skip / eob-0 TUs stop
+         * here; reconstruct's nec_write_recon overwrites with
+         * pred+res when the residual exists). The position is the
+         * TU's native top-left (TU grids are even-aligned, so
+         * (x<<1, y<<1) reproduces it exactly). */
+        av1_pred_ec_strips(t, plane, x << fit_sh, y << fit_sh, w, h);
+    } else {
     for (int i = 0; i < h; i++) {
         uint8_t *row = p + (size_t)i * stride;
         for (int j = 0; j < w; j++) {
@@ -1151,14 +1648,92 @@ void av1_predict_intra(av1dec_t *d, int plane, int x, int y,
 }
 
 /* Chroma from luma (spec 7.11.5) */
-void av1_predict_chroma_from_luma(av1dec_t *d, int plane, int start_x,
-                                  int start_y, int tx_sz, int alpha,
-                                  int max_luma_w, int max_luma_h) {
+void av1_predict_chroma_from_luma(av1_tile_t *t, int plane,
+                                  int start_x, int start_y, int tx_sz,
+                                  int alpha, int max_luma_w,
+                                  int max_luma_h) {
+    av1dec_t *d = t->d;
     int w = av1_tx_width[tx_sz], h = av1_tx_height[tx_sz];
+    /* DFD v6 (chroma-native): the chroma block, its position and
+     * the luma read extent stay at their NATIVE geometry -- but the
+     * LUMA PLANE is the fit plane (half res). The co-site identity
+     * saves the walk: the 2x2 NATIVE-luma box that spec 7.11.5
+     * averages for chroma sample (i,j) IS the single fit-luma
+     * sample at the same (i,j) (the fit luma plane is the 2x2
+     * round-half-even average of the native luma; its grid is the
+     * chroma grid). So the v6 chroma CfL reads ONE fit-luma sample
+     * per chroma sample with v = y<<3 -- the same value the native
+     * walk computes (t<<1 == (t/4)<<3 mod the fold's round-to-even,
+     * <=1 level), with the SAME lumaAvg semantics. This is one of
+     * the two luma-coupled deviation channels the v6 differential
+     * quantifies (the other is the chroma CDEF direction). */
+    int v6c = (d->fit_sh && d->dfd_v6 && !d->dfd_v3 && plane) ? 1 : 0;
+    /* DFD: the chroma block, its position, and the luma read extent
+     * all halve with the plane geometry; the chroma<->luma plane
+     * relation (<<subX) is unchanged because BOTH planes halved. */
+    if (!v6c && d->fit_sh) {
+        start_x >>= 1;
+        start_y >>= 1;
+        max_luma_w >>= 1;
+        max_luma_h >>= 1;
+        w >>= 1;
+        h >>= 1;
+    }
     int subX = d->seq.subsampling_x, subY = d->seq.subsampling_y;
     int32_t L[32 * 32];
     int64_t lumaAvg = 0;
 
+    if (v6c) {
+        /* the co-site identity walk: one fit-luma sample per chroma
+         * sample. MaxLumaW/H are the caller's NATIVE-luma bounds
+         * (compute_prediction stores the plane-0 TU's extent); the
+         * fit-luma plane is half that, so the edge clamps halve
+         * here. DFD v9 (the fourteenth round) -- TWO repairs, both
+         * found by the per-TU chroma logger (the round-14 set
+         * comparison: the first divergent chroma TU at (904,88),
+         * a CfL block with CLEAN edges and identical residual):
+         * (1) THE CLAMP OFF-BY-ONE: the native walk clamps the box
+         *     start to max_luma - 2 == the LAST VALID BOX; in fit
+         *     units that is mlw - 1 (the box at fit col c spans
+         *     native 2c..2c+1; the last box starts at 2*(mlw-1) ==
+         *     max_luma - 2). The old `mlw - 2` read ONE CELL EARLY
+         * on the last row AND column of every CfL TU that touches
+         * its luma extent's edge -- an edge-correlated luma error
+         * (alpha * 8 * the adjacent-box delta >> 6: tens of levels
+         * at sharp edges, the Umax-94 patch class), a far bigger
+         * seed than the fold rounding itself.
+         * (2) THE EXACT BOX SUM: the native walk's L = t<<1 with
+         *     t = the 2x2 box SUM of the recon; the fit sample is
+         *     round-half-even(t/4), so t == 4*fit + delta and
+         *     L == (fit<<3) + 2*delta EXACTLY. The ec_qres residue
+         *     plane (written by the exact intra fold / the pred
+         *     fold-store / the palette fold, zeroed per frame for
+         *     the inter cells) supplies delta; with it the walk's
+         *     L, lumaAvg and AC are bit-identical to the native
+         *     lane's at every intra-luma cell. The old `fit<<3`
+         *     reconstruction quantized every box sum to its
+         *     quarter, seeding every CfL block by the fold
+         *     rounding (a +-0.5-level term the causal chroma
+         *     intra chain amplified into the measured flat
+         *     ~3.5-4.2 keyframe floor). */
+        int mlw = max_luma_w >> 1, mlh = max_luma_h >> 1;
+        const int8_t *qr = d->ec_qres;
+        int qrs = d->ec_qres_stride;
+        for (int i = 0; i < h; i++) {
+            int lumaY = start_y + i;
+            if (lumaY > mlh - 1) lumaY = mlh - 1;
+            const uint8_t *yr = d->cur[0] + (size_t)lumaY * d->y_stride;
+            const int8_t *qrr = qr ? qr + (size_t)lumaY * qrs : NULL;
+            for (int j = 0; j < w; j++) {
+                int lumaX = start_x + j;
+                if (lumaX > mlw - 1) lumaX = mlw - 1;
+                int v = (yr[lumaX] << 3)
+                      + (qrr ? 2 * qrr[lumaX] : 0);
+                L[i * w + j] = v;
+                lumaAvg += v;
+            }
+        }
+    } else
     for (int i = 0; i < h; i++) {
         int lumaY = (start_y + i) << subY;
         int lim = max_luma_h - (1 << subY);
@@ -1178,7 +1753,16 @@ void av1_predict_chroma_from_luma(av1dec_t *d, int plane, int start_x,
         }
     }
     lumaAvg = av1_round2((int)lumaAvg,
-                         av1_tx_width_log2[tx_sz] + av1_tx_height_log2[tx_sz]);
+                         av1_tx_width_log2[tx_sz]
+                             + av1_tx_height_log2[tx_sz]
+                             - 2 * (v6c ? 0 : d->fit_sh));   /* DFD: the
+      * sample count halved in BOTH axes (the v6 chroma walk keeps
+      * the NATIVE count -- the shift is its native form, as the
+      * native lane). The old full-res shift divided the sum by 4x
+      * too much, collapsing lumaAvg (and with it every CFL block's
+      * chroma AC reference) toward ~1/4 of its true value: the
+      * systematic green-shifted chroma of the 4K-on-1080p field
+      * report (chroma mean ~26 where native reads ~145). */
 #ifdef AV1_PRED_DUMP
     {
         static int cfl_on = -1;
@@ -1202,6 +1786,33 @@ void av1_predict_chroma_from_luma(av1dec_t *d, int plane, int start_x,
             cp[(size_t)i * d->c_stride + j] =
                 (uint8_t)av1_clip_pix8(dc + scaledLuma);
         }
+    }
+    if (av1_pfit(d, plane)) {
+        /* exact-edge cache: the plane above already carries the
+         * fold-commuted AC (fold(alpha*(L-avg)) == alpha*(fold(L)
+         * - avg); fold(L) == the half-luma box the loop above read).
+         * The CACHE strips need the NATIVE-dims AC, and it is
+         * directly available: the native chroma sample (i,j) is
+         * co-sited with the 2x2 NATIVE-luma box whose fold IS the
+         * single half-luma sample at (scx+i, scy+j), and the scale
+         * identity L_native == half_luma<<3 (mod the fold rounding,
+         * +/-1 on L = <=0.5 chroma) holds with the SAME lumaAvg (the
+         * fold of the mean == the mean; verified scale-equal).
+         * Amend pred_buf in place (the fold-store already consumed
+         * its DC part) and refresh the pred-only strips so skip /
+         * eob-0 CfL TUs carry the full CfL pred. */
+        int wn = w << 1, hn = h << 1;
+        int sx = start_x << 1, sy = start_y << 1;   /* native chroma */
+        const uint8_t *yp = d->cur[0];
+        for (int i = 0; i < hn; i++) {
+            const uint8_t *yrow =
+                yp + (size_t)(sy + i) * d->y_stride + sx;
+            int16_t *pbr = pred_buf + (size_t)i * wn;
+            for (int j = 0; j < wn; j++)
+                pbr[j] += av1_round2_signed(
+                    alpha * (((int)yrow[j] << 3) - (int)lumaAvg), 6);
+        }
+        av1_pred_ec_strips(t, plane, sx, sy, wn, hn);
     }
 }
 

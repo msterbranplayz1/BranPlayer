@@ -31,6 +31,95 @@ av1dec_t *av1dec_create_ex(int width, int height, int no_ff);
  * never produced (pass NULL to av1dec_decode_frame). */
 void av1dec_set_entropy_only(av1dec_t *dec, int on);
 
+/* ---- DisplayFit Decode (DFD) -----------------------------------
+ * Request that the engine emit its frames at (fit_w, fit_h) when the
+ * coded stream is EXACTLY twice that size in BOTH dimensions and the
+ * profile is DFD-safe (no superres, no screen-content tools, 4:2:0
+ * 8-bit). The request latches (or is quietly refused) at the next
+ * sequence-header parse, so call this BEFORE the first decode (or
+ * before a seek-reset's set_config re-seed) and only for the YUV/hold
+ * collect lanes -- the emitted frames are (fit_w, fit_h).
+ *
+ * DFD v4 (THE DEFAULT, restored by the eleventh round): the engine
+ * decodes at FULL NATIVE geometry with the normative in-loop
+ * filters (deblock + CDEF + LR) RUNNING -- the native lane
+ * verbatim -- and the EMIT folds the finished, loop-filtered frame
+ * 2x2 (round-half-even) to (fit_w, fit_h). The emitted frame is
+ * bit-exact fold(native decode) by construction, which makes the
+ * no-color-bleed guarantee an IDENTITY (gate-checkable against the
+ * certified series) rather than a differential. The eleventh
+ * round's full-clip verification gate measured that EVERY
+ * folded-luma lane compounds chroma error through the reference
+ * chain (the CfL prediction's spec input is the native luma
+ * average; the folded lane's luma deviates and the chroma refs
+ * carry it -- U MAD climbing 2.67 -> 11.16 over one deep GOP on
+ * the sealed clip), so the pixel-lane "middle" is not reachable;
+ * the speed comes from the PIPELINE (the P1 tile preemption + the
+ * lane wakes + the tpw= telemetry that proves the entropy tiles
+ * run wide).
+ * The speed tiers remain pinned by env, each with its measured
+ * posture: the DEFAULT (no pin, since round 14) = the v7
+ * decode-1080p lane (luma at the fit grid, chroma at its coded
+ * size, the whole-frame LF skipped; v2-v3-class decode work; the
+ * round-14 chroma-exact fix -- the CfL co-site walk reads the true
+ * native box sums through the ec_qres fold-residue plane with the
+ * extent clamps repaired -- puts the keyframe chroma at the
+ * loop-filter delta of the native fold, no deep-GOP drift),
+ * BRAN_DFDV7=1 = the explicit form of the same lane, BRAN_DFDV4=1
+ * = the bit-exact identity (native decode + the display fold),
+ * BRAN_DFDV6=1 = the v6 folded-LF tier, BRAN_DFDV3=1 /
+ * BRAN_DFDV2=1 = the history lanes (on this tree the v3 pin is
+ * byte-identical to v2), and BRAN_DFD=0 = fully native (no emit
+ * fold; present-side DisplayFit still fits the window).
+ * Returns 1 if the request was accepted (pending eligibility), 0 if
+ * refused (bad target or the env pin). */
+int av1dec_set_fit(av1dec_t *dec, int fit_w, int fit_h);
+
+/* 1 = the DFD lane is active (the emitted frames carry the fit
+ * geometry -- v4 via the native decode + display fold, v3/v2 via the
+ * half-res pixel domain). */
+int av1dec_fit_active(const av1dec_t *dec);
+
+/* is the DFD v6-family lane armed (luma-fit chroma-coded: v6 and
+ * v7)? The foundry's SEF zero-copy gate reads it (these lanes' slot
+ * planes carry CODED chroma, which the ring's 4:2:0 never accepts
+ * zero-copy). */
+int av1dec_dfv6_active(const av1dec_t *dec);
+
+/* which DFD lane is armed: 4 = v4 native+fold (THE DEFAULT),
+ * 7 = v7 decode-1080p speed pin (BRAN_DFDV7=1), 6 = the v6
+ * luma-fold chroma-native pin, 3 = the v3 pin (byte-identical to
+ * v2 on this tree), 2 = the older folded pin, 0 = not armed
+ * (native). 10 = the v10 exact-inter tier (the fifteenth round;
+ * v7's geometry + the native-luma refs, BRAN_DFDV10=1 or the
+ * player's adaptive arm). For the field log's lane marker. */
+int av1dec_fit_lane(const av1dec_t *dec);
+/* DFD v10 (the fifteenth round -- the exact-inter tier): flip the
+ * decoder's live lane at a KEYFRAME boundary (the player's adaptive
+ * headroom arm; see the av1dec.c implementation note). Idempotent. */
+void av1dec_set_v10(av1dec_t *dec, int on);
+/* request the v10 flip at the next keyframe (the adaptive arm;
+ * the headroom test's entry point). on=0 cancels. */
+void av1dec_arm_v10_key(av1dec_t *dec, int on);
+/* did the lane flip adaptively? (the banner/telemetry query) */
+int av1dec_v10_adaptive(const av1dec_t *dec);
+/* is the region-gated pipeline eligible in this session's shape?
+ * (the v1.0.6 pipeline round: the foundry's LF-thread plan + the
+ * native geometry + the split -- see av1_foundry.c). The [DECODE]
+ * banner prints it as decode-fold(v4)+rgate. */
+int av1ff_region_gated(void);
+
+/* the most recently OUTPUT frame's dimensions (the DFD lane emits
+ * (w/2, h/2); a cheap probe for benches and gates). */
+void av1dec_last_out_dims(const av1dec_t *dec, int *w, int *h);
+
+/* the most recently OUTPUT frame's planes + geometry (the decode
+ * order view -- for benches that compare pixels between lanes).
+ * Returns 0 with *y set (non-NULL) when a frame is available. */
+int av1dec_last_planes(const av1dec_t *dec, const uint8_t **y,
+                        const uint8_t **u, const uint8_t **v, int *ys,
+                        int *cs, int *w, int *h);
+
 /* install the entropy-grind decoder's post-(target-1)
  * symbol-domain state into the live decoder so the landing frame
  * decodes with the EXACT entropy state. the landing is
@@ -105,6 +194,12 @@ int av1dec_last_frames(const av1dec_t *dec);
  *   av1dec_ff_done  1 when every submitted sample has closed (EOS
  *                   drain) */
 #define AV1SUBMIT_FULL (-2)
+/* r24: the foundry WEDGED (a dependency-stuck session -- lanes
+ * idle, gates never open, submit would bounce FULL forever).  The
+ * latch is process-global from this point: every decoder created
+ * after runs the sequential lane, and the caller must recover by
+ * recreating its decoder (the fresh one is foundry-less). */
+#define AV1SUBMIT_WEDGED (-3)
 int av1dec_submit(av1dec_t *dec, const uint8_t *data, size_t size,
                  int sample_idx);
 int av1dec_collect(av1dec_t *dec, uint8_t *rgb_out, int *rgb_valid,
@@ -215,6 +310,54 @@ void av1dec_yuv420_to_bgra_cc(const uint8_t *y, const uint8_t *cb,
                               int width, int height, uint8_t *bgra,
                               const av1_cc_t *cc);
 
+/* THE R17 CHROMA PASSTHROUGH converters: chroma planes at the SAME
+ * geometry as luma (c_stride is a full row stride; the DFD lanes'
+ * coded chroma maps 1:1 onto the display grid). Same color algebra
+ * as the cc twins -- the only difference is the chroma sample
+ * source (no vmix/hmix upsample). */
+void av1dec_yuv_cfull_to_rgb_cc(const uint8_t *y, const uint8_t *cb,
+                                const uint8_t *cr, int y_stride,
+                                int c_stride, int width, int height,
+                                uint8_t *rgb, const av1_cc_t *cc);
+void av1dec_yuv_cfull_to_bgra_cc(const uint8_t *y, const uint8_t *cb,
+                                 const uint8_t *cr, int y_stride,
+                                 int c_stride, int width, int height,
+                                 uint8_t *bgra, const av1_cc_t *cc);
+/* arm the emit-side passthrough on a decoder (the v6-family lanes;
+ * BRAN_NOCHROMAPT=1 pins it off). The collect handoff then carries
+ * (fit luma, coded chroma) with c_stride == y_stride; the caller
+ * detects the shape from the strides. */
+void av1dec_set_chroma_pt(av1dec_t *dec, int on);
+int  av1dec_chroma_pt(const av1dec_t *dec);   /* the arm state */
+
+/* DisplayFit present conversion (the v1.0.6 round): same planes, same
+ * color description, but converts straight to a fit_w x fit_h BGRA
+ * frame (a separable exact-area downscale folded into the same chroma
+ * upsample + color math).  fit dims are clamped per axis to [2,
+ * native] (never upscale an axis); when BOTH axes are native the call
+ * DELEGATES to av1dec_yuv420_to_bgra_cc -- byte-identical to the
+ * sealed kernel by construction, and the output is then the NATIVE
+ * frame (the caller's buffer must be native-sized in that regime; the
+ * player's governor guarantees it).  Any other fit writes exactly
+ * fit_w*fit_h*4 bytes.  cc->legacy point-samples at fit coordinates
+ * with the legacy delta math. */
+void av1dec_yuv420_to_bgra_cc_fit(const uint8_t *y, const uint8_t *cb,
+                                 const uint8_t *cr, int y_stride,
+                                 int c_stride, int width, int height,
+                                 int fit_w, int fit_h, uint8_t *bgra,
+                                 const av1_cc_t *cc);
+
+/* the fit kernel's lane-forcing twin (the ktest T7 differential):
+ * force_c == 1 pins the scalar C kernel in-process; force_c == 0 is
+ * the public dispatch (the AVX2 fold when the CPU + csp allow it).
+ * Both lanes are bit-identical by construction -- the unit gate
+ * memcmps them at every geometry. */
+void av1dec_yuv420_to_bgra_cc_fit_lane(const uint8_t *y, const uint8_t *cb,
+                                       const uint8_t *cr, int y_stride,
+                                       int c_stride, int width, int height,
+                                       int fit_w, int fit_h, uint8_t *bgra,
+                                       const av1_cc_t *cc, int force_c);
+
 /* the decoder's YUV->RGB24 converter (AVX2/SSSE3/scalar
  * dispatch), exported for the player's present-time conversion of
  * queued compact 4:2:0 triples. Identical kernel to the collect-path
@@ -227,6 +370,19 @@ void av1dec_yuv420_to_rgb(const uint8_t *y, const uint8_t *cb,
  * BRAN_FOUNDRY=0 / single-core / debug builds -- the player then
  * decodes through av1dec_decode_frame instead of submit/collect). */
 int av1dec_ff_active(void);
+/* r24 -- the wedge latch: 1 once a foundry session has wedged in
+ * this process.  Fresh decoders are sequential from then on. */
+int av1dec_ff_wedged(void);
+/* r24 -- set the latch (once per process; captures the census for
+ * the log).  Player-facing setter for the video thread's detector. */
+void av1dec_ff_wedge_mark(const char *who);
+/* r24 -- the one-line census captured at the mark (node states,
+ * cursor gaps, lane/LF hearts); "" before any mark. */
+const char *av1dec_ff_wedge_census(void);
+/* r24 -- is THIS decoder bound to the foundry?  (The recovery
+ * path's precondition: a foundry-bound decoder must be destroyed
+ * + recreated, not reused.) */
+int av1dec_ff_owner(const av1dec_t *dec);
 
 /* memory ledger (implemented in av1dec.c): live counts for the
  * player's [RAM] telemetry -- pooled mi-grid entries + their bytes,
@@ -253,6 +409,7 @@ long   av1dec_grid_live_n(void);
 long   av1dec_grid_live_bytes(void);
 long   av1dec_inst_n(void);
 void   av1dec_inst_n_inc(void);
+void   av1dec_inst_n_dec(void);   /* R17: the teardown payback */
 size_t av1dec_t_size(void);
 size_t av1dec_scratch_bytes(void);
 

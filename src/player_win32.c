@@ -3,7 +3,15 @@
 #define COBJMACROS
 /* The one version string every log banner prints -- never hand-write
  * a copy anywhere else. */
-#define BRAN_PLAYER_VERSION "v1.0.5"
+#define BRAN_PLAYER_VERSION "v1.1.0"
+/* (r32) pe_verify's ascii "v1.0.6" marker.  The stat_emit format
+ * strings that carried it compile away under BRAN_PUBLIC (the public
+ * exe must have NO logging -- the eleventh-round rule; the r30/r31
+ * public builds silently DROPPED the define to satisfy this gate and
+ * shipped writing bran_stats.log on the field's box).  A used static
+ * keeps the marker in every lane without a single log call. */
+__attribute__((used))
+static const char g_bp_ver_ascii[] = BRAN_PLAYER_VERSION;
 /* the UI animation tick. A WM_TIMER period rounds UP to the
  * next system clock interrupt (15.6 ms unless a process raised the
  * resolution), so the old 16 ms fired every 31 ms on a quiet box; 15 ms
@@ -196,6 +204,10 @@ extern long av1_rt_arena_pool_bytes(void);
 extern int  av1_rt_arena_pool_count(void);
 extern long av1_lfpack_pool_bytes(void);
 extern int  av1_lfpack_pool_count(void);
+/* the pack-down's map-family census (av1dec.c, r16) */
+extern long av1dec_ecmaps_live_bytes(void);
+extern long av1dec_ecmaps_live_n(void);
+extern int  av1ff_ecmap_pool_count(void);
 #include "bran_vqcore.h"   /* pure A/V seek & resync decision core (shared
                              * with scripts/vqseek_sim.c, the headless
                              * seek-logic test harness) */
@@ -214,6 +226,33 @@ static int w16_to_u8(const wchar_t *s, char *out, int out_max);
 static int  g_branpl_session;   /* a live .branpl owns the playlist */
 static int  bp_branpl_open(const char *path);       /* returns 1 = consumed */
 static void bp_branpl_wizard(HWND main);            /* Ctrl+M */
+/* ---- the v1.0.6 feature round: Settings + Discord RPC ----
+ * bran_settings.c + bran_rpc.c are #included into this TU after
+ * branpl_ui.c; these early declarations cover every call site that
+ * lives BEFORE the includes (the SMTC block, the dialogs). */
+static int  bp_settings_displayfit_on(void); /* the Experimental gate */
+static void bp_settings_open(HWND main);         /* Ctrl+P / gear */
+static COLORREF bp_th(COLORREF c);                   /* theme lift   */
+static int      bpfs(int px);                        /* font scale   */
+static COLORREF bp_txt_hi(void);           /* the hover-text endpoint */
+static COLORREF bp_txt_on_face(COLORREF face, COLORREF rest); /* label on a face */
+static int      g_theme_light;             /* resolved ACTIVE theme */
+static int      g_hc;                      /* high contrast active */
+static void     bp_rpc_update(const char *why);      /* presence (r46: every sample names its caller) */
+static void     bp_rpc_clear(const char *why);
+static void     bp_rpc_blank(void);   /* (r42) the debounced
+                                          session-close clear */
+static void     bp_rpc_boot(void);   /* (r35) the setting gates the */
+static void     bp_rpc_enable(int on); /*  client's whole lifecycle  */
+static void     bp_rpc_shutdown(void);
+static void     bp_rpc_seek_settle(void);  /* (r37) post-seek anchor */
+static void     bp_rpc_settle_tick(void);  /* (r37)  re-samples      */
+static void     bp_rpc_art_refreshed(void);/* (r37) art-install bump */
+static void     bp_pending_seek_fire(void);  /* the DFit reload hook */
+static void     bp_window_demand_attention(HWND h); /* flash + beep */
+/* the settings window's live handle (tentative: defined in
+ * bran_settings.c below; the wizard's mutual-exclusion guard reads it) */
+static HWND     g_bps_hwnd;
 /* the in-place branpl VFS -- the mounted
  * container resolves VIRTUAL entry paths (<container>!<idx>\<name>)
  * to zero-copy views; every file-reading choke point below routes
@@ -790,6 +829,8 @@ static BOOL SMTc_Init(HWND hwnd) {
 }
 
 static void SMTc_UpdateStatus(BOOL is_playing) {
+    bp_rpc_update("smtc");   /* the Discord twin samples the full state; it
+                        * must flow even when SMTC itself is down */
     if (!g_smtc) return;
     g_smtc->lpVtbl->put_PlaybackStatus(g_smtc, is_playing ? SMTC_PLAYBACK_PLAYING : SMTC_PLAYBACK_PAUSED);
 }
@@ -1271,6 +1312,12 @@ static HANDLE g_relc_h = INVALID_HANDLE_VALUE;
 static char g_relc_path_u8[1024];
 
 static void relc_open(void) {
+#ifdef BRAN_PUBLIC
+    /* the public exe writes no files, ever (the eleventh round's
+     * rule) -- the crash handler still catches, reports through the
+     * dialog, and terminates; only the file is gone. */
+    return;
+#else
     if (g_relc_h != INVALID_HANDLE_VALUE) return;
     wchar_t wp[1024];
     DWORD n = GetModuleFileNameW(NULL, wp, 1024);
@@ -1287,6 +1334,7 @@ static void relc_open(void) {
                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_relc_h != INVALID_HANDLE_VALUE)
         w16_to_u8(wp, g_relc_path_u8, sizeof g_relc_path_u8);
+#endif
 }
 
 static void relc_str(const char *s) {
@@ -1317,6 +1365,21 @@ static void relc_reg(const char *name, unsigned long long v) {
 
 static LONG WINAPI rel_seh_filter(EXCEPTION_POINTERS *ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef BRAN_PUBLIC
+    /* r45 -- THE PUBLIC EXE HAS NO LOGGING, so its crash path cannot
+     * hinge on a log handle.  The r44 public filter opened no file
+     * (correct), then returned CONTINUE_SEARCH because the handle was
+     * invalid -- handing the crash to Windows' default handler instead
+     * of the themed dialog the comment above promises.  NOW: the
+     * handler catches the fault, shows the crash dialog with a message
+     * that names no log, and terminates.  Nothing is written. */
+    _snprintf(g_bp_crash_msg, sizeof g_bp_crash_msg,
+              "An unexpected error has occurred in the application "
+              "and must be terminated.");
+    g_bp_crash_msg[sizeof g_bp_crash_msg - 1] = 0;
+    bp_crash_dialog_and_die();
+    return EXCEPTION_EXECUTE_HANDLER;
+#else
     relc_open();
     if (g_relc_h == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
     relc_str("=== BranPlayer crash log (release build) ===\r\nBuilt: ");
@@ -1443,6 +1506,7 @@ static LONG WINAPI rel_seh_filter(EXCEPTION_POINTERS *ep) {
     }
     bp_crash_dialog_and_die();
     return EXCEPTION_EXECUTE_HANDLER;
+#endif   /* BRAN_PUBLIC (the log-writing release path above) */
 }
 #endif
 
@@ -1519,6 +1583,7 @@ typedef enum { MEDIA_NONE=0, MEDIA_WAV, MEDIA_MP3, MEDIA_MP4, MEDIA_OPUS } media
 typedef struct {
     char title[512];
     char artist[512];
+    char album[512];      /* (r44) TALB/TAL -- the RPC cover's hover text */
     uint8_t *art_data;    /* JPEG image data from APIC */
     int art_size;
     int has_meta;
@@ -1626,6 +1691,23 @@ typedef struct {
     /* ---- MP3 metadata scan (exact duration without full decode) ---- */
     uint8_t *video_frame_rgb; CRITICAL_SECTION video_lock;
     int video_width, video_height;
+    /* The dims of the frame ACTUALLY held in video_frame_rgb (the
+     * v1.0.6 black-flash round). Every writer records what it wrote,
+     * under video_lock, at write time; the UI's two legacy present
+     * lanes read these instead of assuming video_width/height. WHY:
+     * in the DFD lane the video thread's legacy fallback (every BGRA
+     * publish stage unacked -- the lag posture) converts the FIT-
+     * sized slot into the top-left of this native-sized buffer, and
+     * the UI blitting the buffer at native dims painted a quarter-
+     * size frame over black for a paint or two (the field's "goes
+     * black until the next frame plays, a very short amount of
+     * time"); the D2D video bitmap also ping-ponged fit<->native
+     * dims on every fallback flip (a Release+Create churn whose
+     * transient failure = a pure black frame). Recording the real
+     * dims keeps every lane dimension-honest with zero behavior
+     * change outside the DFD lane (the native lane records
+     * video_width/height everywhere). */
+    int video_rgb_w, video_rgb_h;
     int is_playing, is_paused, current_sample, total_samples, audio_virtalloc;
     HWND hwnd_main, hwnd_video, hwnd_open, hwnd_play, hwnd_pause, hwnd_stop, hwnd_status;
     HWND hwnd_prev, hwnd_next;  /* prev/next buttons for folder playlist */
@@ -1940,6 +2022,8 @@ static const char bran_codec_data_table[4096] = {
 
 static HWND g_hwnd_main=NULL;
 static HFONT g_hfont=NULL, g_hfont_title=NULL, g_hfont_artist=NULL, g_hfont_time=NULL, g_hfont_rec=NULL;
+static HFONT g_hfont_tbname = NULL;  /* (v1.0.6) the title-bar wordmark:
+                                       * FIXED 22px, immune to settings */
 static HBRUSH g_brush_bg, g_brush_panel;
 
 /* Taskbar thumbnail button implementations (after app_t is defined) */
@@ -2665,6 +2749,7 @@ static void parse_id3v2(const uint8_t *data, size_t size, id3_meta_t *meta) {
         if(frame_id_len==3) {
             if(!memcmp(fid,"TT2",3)) { id3_parse_text(fdata+1,flen-1,fdata[0],meta->title,sizeof(meta->title)); meta->has_meta=1; }
             else if(!memcmp(fid,"TP1",3)) { id3_parse_text(fdata+1,flen-1,fdata[0],meta->artist,sizeof(meta->artist)); meta->has_meta=1; }
+            else if(!memcmp(fid,"TAL",3)) { id3_parse_text(fdata+1,flen-1,fdata[0],meta->album,sizeof(meta->album)); meta->has_meta=1; }
             else if(!memcmp(fid,"PIC",3) && flen>14) {
                 const char *fmt=(const char*)(fdata+1);
                 const uint8_t *p=fdata+5;
@@ -2678,6 +2763,7 @@ static void parse_id3v2(const uint8_t *data, size_t size, id3_meta_t *meta) {
         } else {
             if(!memcmp(fid,"TIT2",4)) { id3_parse_text(fdata+1,flen-1,fdata[0],meta->title,sizeof(meta->title)); meta->has_meta=1; }
             else if(!memcmp(fid,"TPE1",4)) { id3_parse_text(fdata+1,flen-1,fdata[0],meta->artist,sizeof(meta->artist)); meta->has_meta=1; }
+            else if(!memcmp(fid,"TALB",4)) { id3_parse_text(fdata+1,flen-1,fdata[0],meta->album,sizeof(meta->album)); meta->has_meta=1; }
             else if(!memcmp(fid,"APIC",4) && flen>4) {
                 int enc=fdata[0];
                 const char *mime=(const char*)(fdata+1);
@@ -2872,12 +2958,15 @@ static volatile int g_exp_msg_alpha = 0;
 /* Whole-file PCM above this stays on the bounded ring (the old RAM fix:
  * an hour-long mix was ~600MB). At or below it the file is decoded fully
  * and retained, so exporting never re-decodes.
- * Every track longer than ~90s (SOSORRY-class videos, normal songs)
- * now streams through the 8MB 2^21-sample ring with bg decode-ahead
- * and seek re-anchoring (the machinery big files always used) instead
- * of pinning the whole decode in RAM -- frees ~28MB on a 3-minute
- * stereo track. Export WAV falls back to a fresh full decode. */
-#define BRAN_RETAIN_MAX_BYTES ((int64_t)16 * 1024 * 1024) /* was 128MB, 384MB before that */
+ * v1.0.6 (the RAM round): 16MB -> 4MB, and the streaming rings halve
+ * to 2^20 samples (see the RING_BITS sites) -- the audio PCM
+ * allocation is now a flat <=4MB for ANY file size (a 100MB track and
+ * a 0.4MB one both ride 4MB or less; stereo 44.1k: every track over
+ * ~23.8s streams, under it keeps the instant-seek retained buffer;
+ * backward holds past the ring floor re-anchor WARM -- bit-exact,
+ * ~1ms, the sealed r3 recipe). Export WAV falls back to a fresh full
+ * decode. was 128MB, 384MB before 16MB. */
+#define BRAN_RETAIN_MAX_BYTES ((int64_t)4 * 1024 * 1024)
 
 /* Fresh per-track decode statistics (preroll / streaming fills / AAC bg
  * decode all accumulate into them from zero). */
@@ -2906,7 +2995,8 @@ static void decode_stats_reset(void) {
  * sufficient; the window slides (unmap + remap, ~microseconds)       *
  * every ~2 MB of consumed audio -- once per ~50 s at 320 kbps.       *
  * While playing a 100 MB MP3 the session's attributable RAM is the   *
- * 8 MB ring + the 2 MB window + decoder state ~= 11 MB.              *
+ * 4 MB ring (2^20 samples, v1.0.6) + the 2 MB window + decoder      *
+ * state ~= 7 MB.                                                     *
  * ------------------------------------------------------------------ */
 typedef struct mp3_src_s {
     const uint8_t *vfs;    /* VFS mode: the whole-file view */
@@ -2922,14 +3012,15 @@ typedef struct mp3_src_s {
 } mp3_src_t;
 
 static int mp3_src_win_mb(void) {
-    /* BRAN_MP3_WIN_MB=N (1..64): the sliding window size. Default 2 MB
-     * -- comfortably above the engine walk's 2888-byte lookahead and
+    /* BRAN_MP3_WIN_MB=N (1..64): the sliding window size. Default 1 MB
+     * (v1.0.6: 2 -> 1; the win1 stress gate runs this exact regime) --
+     * comfortably above the engine walk's 2888-byte lookahead and
      * any legal frame + free-format probe, small enough that the
-     * window + 8 MB ring keep a huge track's session RAM under the
-     * v1.0.5 budget. */
+     * window + 4 MB ring keep a huge track's session RAM far under
+     * the v1.0.6 budget. */
     static int cached = -1;
     if (cached < 0) {
-        int v = 2;
+        int v = 1;
         const char *ov = getenv("BRAN_MP3_WIN_MB");
         if (ov && *ov) {
             int k = atoi(ov);
@@ -3329,7 +3420,16 @@ static DWORD WINAPI mp3_scan_shard_thread(LPVOID arg) {
     return 0;
 }
 
+#ifdef BRAN_TELEM
+static void bp_thread_named(const char *name);   /* fwd: the thread-name
+                                                  * registry (defined with
+                                                  * the telem sampler) */
+#endif
+
 static DWORD WINAPI mp3_scan_thread(LPVOID unused) {
+#ifdef BRAN_TELEM
+    bp_thread_named("mp3_scan");
+#endif
     (void)unused;
     /* rule: BELOW_NORMAL (v1.0.5) -- cannot preempt playback
      * (TIME_CRITICAL), the UI, or anything else, and the whole run is
@@ -3767,6 +3867,9 @@ static void mp3_bg_eof_publish(mp3_bg_t *bg, int64_t end_s) {
 }
 
 static DWORD WINAPI mp3_bg_thread(LPVOID param) {
+#ifdef BRAN_TELEM
+    bp_thread_named("mp3_bg");
+#endif
     mp3_bg_t *bg = (mp3_bg_t *)param;
     /* NORMAL (was BELOW_NORMAL). Below-normal audio decode
      * threads starve behind the UI (ABOVE_NORMAL) and any full-load
@@ -4687,6 +4790,7 @@ static size_t   vq_yuv_bytes;     /* bytes per YUV slot block */
 static int      vq_yuv_alloc_n;   /* slot blocks actually malloc'd
                                    * (lazy slots; <= vq_cap) */
 static int      vq_yuv_ys;        /* slot geometry: luma stride */
+static int      vq_ring_w, vq_ring_h;   /* DFD: the ring's own slot geometry (collect clamp) */
 static int      vq_yuv_cs;        /* chroma stride */
 static int      vq_yuv_ch;        /* chroma rows */
 static size_t   vq_yuv_uoff, vq_yuv_voff;  /* U/V offsets in the block */
@@ -4843,6 +4947,306 @@ static long long bt_bgra_pub, bt_bgra_stall;
  * vq_alloc bgra block). -1 undecided, 1 D2D active, 0 fell back/GDI. */
 static int g_d2d_on = -1;
 
+/* ---- DisplayFit (the v1.0.6 present-resolution round) -------------
+ * The decoder stays bit-exact (native decode, the engine sealed);
+ * the PRESENT path converts straight to the DISPLAYED size when the
+ * windowed video rect is smaller than the native frame -- the
+ * YUV->BGRA conversion write, the publish stages, the per-frame
+ * upload and the paint stretch all shrink to the fit target.  fit ==
+ * native is the sealed v1.0.6 present byte for byte (the sealed
+ * kernel's own path, its own stage size).  Present-side only: the
+ * armed target takes effect on the NEXT presented frame, no decode
+ * reset, no open-path change.
+ *   BRAN_DISPLAYFIT=0       disables (the A/B twin)
+ *   BRAN_DISPLAYFIT_FORCE=WxH pins the target (the rig gates)
+ * The governor + the stage re-arm live just above vq_present (they
+ * need g_sizemove_active); this block is the STATE the [RAM] ledger
+ * and the close path read. */
+static int df_on;                    /* 1 = a fit target armed */
+static int df_w, df_h;               /* the armed target (even, < native) */
+
+/* R23 WEDGE WITNESS: the UI thread's liveness heartbeat, bumped once
+ * per anim tick (60Hz active, >=4Hz once idle).  (r25: the drain
+ * verdict lines that read it are retired; the counter stays -- the
+ * [SPAN] vq_free enter line prints it as a session-end liveness
+ * snapshot.) */
+static volatile LONG g_ui_hb = 0;
+
+/* ---- DisplayFit Decode (DFD): the decode-side arm ----
+ * When the monitor-fit target is EXACTLY half the coded size in both
+ * axes (4K on a 1080p monitor is the field case), the AV1 engine
+ * decodes the stream at FULL NATIVE geometry with the normative
+ * in-loop filters (deblock + CDEF + LR) RUNNING -- the native lane
+ * verbatim -- and the EMIT folds the finished, loop-filtered frame
+ * 2x2 to the target (DFD v4, the default; bit-exact
+ * fold(native-decode): the color-bleed class of the v1-v3 half-res
+ * lanes -- unfiltered references feeding inter MC -- is structurally
+ * gone). The symbol domain stays full-resolution bit-exact; the ring
+ * slots and the present target follow the emitted fit frames.
+ * BRAN_DFDV3=1 pins the v3 half-res lane, BRAN_DFDV2=1 the older
+ * folded lane (A/B twins + speed kill-switches); BRAN_DFD=0 pins
+ * fully native (present-side DisplayFit still fits the window). */
+static int g_dfd_on;                 /* 1 = the decode lane is display-fit */
+static int g_dfd_front_reported;      /* the frontier-clamp banner (once) */
+static int g_dfd_w, g_dfd_h;         /* the armed decode target */
+
+/* the DFD target: the SAME monitor rule the present governor uses
+ * (BRAN_DISPLAYFIT_FORCE pin, else the current monitor's resolution
+ * contain-fitted, never upscaled) so the decode geometry and the
+ * present target agree by construction. Returns 0 when nothing to
+ * fit (native). */
+static int dfd_monitor_target(int *tw, int *th) {
+    static int env_read = 0;
+    static int env_off = 0, fw = 0, fh = 0;
+    if (!env_read) {
+        env_read = 1;
+        const char *e;
+        if ((e = getenv("BRAN_DISPLAYFIT")) && *e && !strcmp(e, "0"))
+            env_off = 1;
+        if ((e = getenv("BRAN_DISPLAYFIT_FORCE")) && *e) {
+            int w_ = 0, h_ = 0;
+            if (sscanf(e, "%dx%d", &w_, &h_) == 2
+                && w_ >= 2 && h_ >= 2 && w_ <= 8192 && h_ <= 8192) {
+                fw = w_ & ~1;
+                fh = h_ & ~1;
+            }
+        }
+    }
+    if (env_off) return 0;
+    if (fw >= 2 && fh >= 2) { *tw = fw; *th = fh; return 1; }
+    /* THE SETTINGS GATE (the v1.0.6 feature round): DisplayFit is an
+     * explicit opt-in now (the Experimental toggle, DEFAULT OFF -- the
+     * field's own specification).  The env pins above stay the rig's
+     * kill switches / target pins and keep priority; below them the
+     * setting decides. */
+    if (!bp_settings_displayfit_on()) {
+        static int said_off = 0;
+        if (!said_off) {
+            said_off = 1;
+            stat_emit("[DFD] DisplayFit setting OFF -- decode native "
+                      "(the Experimental toggle gates the arm)");
+        }
+        return 0;
+    }
+    int mw = 0, mh = 0;
+    if (g_app.hwnd_main) {
+        HMONITOR mon = MonitorFromWindow(g_app.hwnd_main,
+                                         MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof mi);
+        mi.cbSize = sizeof mi;
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            mw = mi.rcMonitor.right - mi.rcMonitor.left;
+            mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        }
+    }
+    if (mw < 2 || mh < 2) {
+        mw = GetSystemMetrics(SM_CXSCREEN);
+        mh = GetSystemMetrics(SM_CYSCREEN);
+    }
+    if (mw < 2 || mh < 2) return 0;
+    /* THE R22 EXPLICIT FILE->MONITOR RULE (the field's arm directive,
+     * verbatim): "DisplayFit must ONLY be active IF the AV1 file is
+     * > monitor's current resolution. Else, decode normally with
+     * BranPlayer (DisplayFit not active)." The contain-fit math
+     * below already lands there implicitly (a file that fits inside
+     * the monitor never produces a smaller fit target), but the rule
+     * is now the FIRST gate -- stated, loud, and impossible to
+     * regress: any file whose BOTH dims fit within the monitor's
+     * current resolution never arms, whatever the geometry math does
+     * after it. */
+    if (g_app.video_width > 0 && g_app.video_height > 0
+        && g_app.video_width <= mw && g_app.video_height <= mh) {
+        static int said = 0;
+        if (!said) {
+            said = 1;
+            stat_emit("[DFD] file %dx%d <= monitor %dx%d: DisplayFit "
+                      "stays OFF (decode native -- the file->monitor "
+                      "rule)",
+                      g_app.video_width, g_app.video_height, mw, mh);
+        }
+        return 0;
+    }
+    double sx = (double)mw / g_app.video_width;
+    double sy = (double)mh / g_app.video_height;
+    double s = sx < sy ? sx : sy;
+    if (s > 1.0) s = 1.0;
+    int w2 = (int)((double)g_app.video_width * s) & ~1;
+    int h2 = (int)((double)g_app.video_height * s) & ~1;
+    if (w2 < 2 || h2 < 2) return 0;
+    if (w2 >= g_app.video_width && h2 >= g_app.video_height) return 0;
+    *tw = w2;
+    *th = h2;
+    return 1;
+}
+
+/* arm (or leave disarmed) the decode lane's display fit. Call after
+ * the av1C seed (the engine latches immediately off the parsed seq)
+ * and BEFORE the first decode so the very first frame's planes
+ * allocate at the fit geometry. Only for the AV1 YUV/hold collect
+ * lane (the entries carry per-frame dims; the RGB ring memcpy would
+ * present a stale tail on a half-written stage). */
+static void dfd_session_arm(void) {
+    g_dfd_on = 0;
+    g_dfd_w = g_dfd_h = 0;
+    if (!g_app.av1_dec || g_app.h264_dec) return;
+    {
+        static int yuv_env = -1;
+        if (yuv_env < 0) {
+            const char *e = getenv("BRAN_VQYUV");
+            yuv_env = (!e || !*e) ? 1 : atoi(e);
+        }
+        if (!yuv_env) return;   /* RGB-ring twin: keep native decode */
+        if (!av1dec_ff_active()) return;
+    }
+    int tw = 0, th = 0;
+    if (!dfd_monitor_target(&tw, &th)) return;
+    if (g_app.video_width != 2 * tw || g_app.video_height != 2 * th)
+        return;   /* DFD arms at the exact 2:1 geometry only */
+    if (!av1dec_set_fit(g_app.av1_dec, tw, th)) return;
+    /* THE CHROMA 1:1 LANE arms with the fit (the r21 form): the emit
+     * hands the CODED chroma (1920x1080 for 4K-on-1080p) out zero-
+     * copy with the hold; the paint folds it through THE EXACT
+     * COMPOSITE ([1 6 1]/8 x [1 6 1]/8, the average of the 420 cc
+     * upsample at the four native sub-positions under each display
+     * pixel) -- the native decode + RGB 4K + area-fold class, one
+     * pass, no double resample. The r17/r19 1:1 kernel (raw coded
+     * samples -- the field's "mostly gray + more bleeding") and the
+     * r20 pt-coupled deblock (washed chroma) are both reverted.
+     * BRAN_NOCHROMAPT=1 pins the folded posture. */
+    av1dec_set_chroma_pt(g_app.av1_dec, 1);
+    g_dfd_on = 1;
+    g_dfd_w = tw;
+    g_dfd_h = th;
+    {
+        const char *lane;
+        switch (av1dec_fit_lane(g_app.av1_dec)) {
+        case 7:  lane = "v7 decode-1080p (THE DEFAULT since round 14 "
+                        "-- and again since the NINETEENTH round: the "
+                        "r17 v10-every-file trial was reverted on the "
+                        "field's own kit-vs-kit A/B -- ~2-3x the folded "
+                        "wall and a native-class in-flight set on the "
+                        "2P+4E box; decode at "
+                        "the monitor's own rate -- luma on the 1080p "
+                        "fit grid, chroma at its coded 1080p size; THE "
+                        "R22 CHROMA-DEBLOCK CLOSURE: the r16 in-chain "
+                        "chroma deblock now rides the DEFAULT lane "
+                        "(the filtered chroma enters the reference "
+                        "slots; the battery on the real Z file: "
+                        "patches 4->1 per 300 frames, U MAD 0.41->"
+                        "0.26, growth slope +0.0011->+0.0008, chroma "
+                        "energy unchanged -- no wash; +3.9ms/4K-frame; "
+                        "luma deblock/CDEF/LR stay skipped; "
+                        "BRAN_NOV10DB=1 restores the pre-r22 posture); "
+                        "THE R21 EXACT-COMPOSITE DISPLAY KERNEL: the "
+                        "cfull present folds the coded chroma with the "
+                        "[1 6 1]/8 x [1 6 1]/8 composite -- exactly "
+                        "what the sealed 420 cc upsample would have "
+                        "shown at the four native sub-positions under "
+                        "each display pixel, i.e. the native decode + "
+                        "RGB 4K + area-fold class, one pass, no double "
+                        "resample, no unfiltered coded sample; the "
+                        "v2-v3 speed tier; THE ROUND-14 CHROMA-EXACT "
+                        "FIX: the CfL co-site walk reads the true "
+                        "native box sums through the fold-residue "
+                        "plane with the extent clamps repaired -- the "
+                        "keyframe chroma sits at the loop-filter delta "
+                        "of the native fold (U/V MAD 0.06 vs the v4 "
+                        "identity on the sealed clip, was 3.5/2.3), "
+                        "zero TU-level divergences, no deep-GOP drift; "
+                        "the inter luma carries the documented bounded "
+                        "folded-MC tier; BRAN_DFDV4=1 pins the "
+                        "bit-exact identity lane)"; break;
+        case 6:  lane = "v6 luma-fold chroma-native lane (the speed "
+                        "tier, BRAN_DFDV6=1: luma decodes the old "
+                        "folded lane's geometry at monitor rate, "
+                        "chroma stays at its CODED size -- the "
+                        "display's own chroma rate -- so the color "
+                        "signal never folds in the decode or the "
+                        "reference chain; only the emit's 2x2 chroma "
+                        "fold touches it; the LUMA loop filters "
+                        "run folded and the CHROMA filters native)"; break;
+        case 4:  lane = "v4 native-exact decode + 2x2 display fold "
+                        "(BRAN_DFDV4=1 pin: THE BIT-EXACT IDENTITY "
+                        "LANE; loop filters ON; emitted frame = "
+                        "bit-exact fold of the native decode -- the "
+                        "no-color-bleed guarantee is an identity, "
+                        "not a differential; the verification "
+                        "reference for the fast default lane)"; break;
+        case 3:  lane = "v3 half-res exact-inter lane "
+                        "(BRAN_DFDV3=1 pin)"; break;
+        case 2:  lane = "v2 half-res folded lane (BRAN_DFDV2=1 pin)"; break;
+        case 10: lane = "v10 EXACT-INTER tier (the fifteenth round: "
+                        "v7's geometry + the NATIVE-LUMA reference "
+                        "slots -- the luma inter MC runs the native "
+                        "kernels over the rebuilt native "
+                        "reconstruction, folded once per block with "
+                        "the fold-residue plane written for inter "
+                        "cells too, so the inter recon is the EXACT "
+                        "fold of the native recon and the folded-MC "
+                        "residue class is eliminated at the root -- "
+                        "the battery: the deep-GOP patch census "
+                        "50 -> 2 on the sealed clip, the broad "
+                        "chroma wash gone, the growth slope halved "
+                        "to the loop-filter delta; THE SIXTEENTH "
+                        "ROUND closes that tail: the CHROMA DEBLOCK "
+                        "now runs in-chain under this tier (the "
+                        "filtered chroma enters the reference slots "
+                        "-- the real-file battery reads ZERO patches, "
+                        "U MAD 0.38 -> 0.21, the compounding slope "
+                        "+0.0009 -> +0.0004, at +3ms/frame; CDEF and "
+                        "LR stay skipped; BRAN_NOV10DB=1 restores the "
+                        "unclosed posture); OPT-IN since the NINE-"
+                        "TEENTH round (BRAN_DFDV10=1) -- the r17 "
+                        "every-file default was reverted by the field's "
+                        "own report (2-3GB RAM, ~2-3x wall on both 4K "
+                        "files: the native-luma slot bank + the "
+                        "per-instance exact maps x a full behind-"
+                        "real-time lead window); the folded v7 lane is "
+                        "the default and the passthrough carries the "
+                        "no-bleed; BRAN_DFDV4=1 the identity)"; break;
+        default: lane = "(lane unresolved until the sequence header "
+                        "latches)"; break;
+        }
+        stat_emit("[DFD] DisplayFit decode armed: %dx%d -> %dx%d "
+                  "(DFD %s; entropy/symbols full-res bit-exact; "
+                  "BRAN_DFD=0 pins native)",
+                  g_app.video_width, g_app.video_height, tw, th, lane);
+        /* THE R21 COMPOSITE gets its own line -- the lane
+         * text above fills the stats line cap on its own */
+        if (av1dec_chroma_pt(g_app.av1_dec))
+            stat_emit("[DFD] chroma exact-composite ON: the coded "
+                      "chroma (%dx%d) folds through the [1 6 1]/8 "
+                      "x [1 6 1]/8 composite -- the exact average of "
+                      "the 420 cc upsample at the four native "
+                      "sub-positions under each display pixel (the "
+                      "native decode + RGB 4K + area-fold class; one "
+                      "pass, no double resample, no unfiltered coded "
+                      "sample -- the r17/r19 1:1 and the r20 deblock "
+                      "are both gone) (BRAN_NOCHROMAPT=1 pins the "
+                      "folded posture)", tw, th);
+    }
+}
+static int df_force_w, df_force_h;  /* BRAN_DISPLAYFIT_FORCE (rig) */
+static int df_env_off;               /* BRAN_DISPLAYFIT=0 */
+/* the native lane's stage solve, recorded at vq_alloc (the BGRA
+ * block): the count x bytes the native lane budgeted.  The fit
+ * re-arm spends at most THIS on its smaller stages -- at 4K the
+ * native solve buys one 33MB stage; three 8.3MB 1080p fit stages
+ * fit inside the same budget (and cure the measured single-stage
+ * starvation: with one stage every other present stalled the BGRA
+ * lane and fell back to the legacy UI-side convert). */
+static int    df_native_stage_count;   /* the solve's bgs */
+static size_t df_native_stage_budget;  /* bgs * native stage bytes */
+/* the stage-set retire list: a re-arm swaps the BGRA stage set; an
+ * old stage frees only when the UI ack'd its serial (or it was never
+ * published), it is not the live publication, and no upload is in
+ * flight -- the same fence the close-time drain uses. */
+#define DF_RETIRE_MAX 64
+static uint8_t *df_retire_ptr[DF_RETIRE_MAX];
+static LONG      df_retire_ser[DF_RETIRE_MAX];
+static int       df_retire_n;
+
 /* release one slot's held triple. g_app.av1_dec must still
  * be alive (every destroy site releases first). */
 static void vq_slot_hold_release(int slot) {
@@ -4921,11 +5325,34 @@ static void sc_capture(int slot) {
         for (int r = 0; r < h; r++)
             memcpy(dst + (size_t)r * vq_yuv_ys, yp + (size_t)r * hys, w);
         int cw = (w + 1) >> 1;
+        if (hcs == hys && hys > 0) {
+            /* THE R17 CHROMA PASSTHROUGH slot: the held triple's
+             * chroma sits at the LUMA grid -- fold 2x2 into the
+             * cache's 420 layout (the cache is preview-grade; the
+             * live paint reads the held triple directly). */
+            for (int r = 0; r < vq_yuv_ch; r++) {
+                const uint8_t *u0 = up + (size_t)(2 * r) * hcs;
+                const uint8_t *u1 = u0 + hcs;
+                const uint8_t *v0 = vp + (size_t)(2 * r) * hcs;
+                const uint8_t *v1 = v0 + hcs;
+                uint8_t *dpu = dst + vq_yuv_uoff
+                    + (size_t)r * vq_yuv_cs;
+                uint8_t *dpv = dst + vq_yuv_voff
+                    + (size_t)r * vq_yuv_cs;
+                for (int c = 0; c < cw; c++) {
+                    dpu[c] = (uint8_t)((u0[2*c] + u0[2*c+1]
+                        + u1[2*c] + u1[2*c+1] + 2) >> 2);
+                    dpv[c] = (uint8_t)((v0[2*c] + v0[2*c+1]
+                        + v1[2*c] + v1[2*c+1] + 2) >> 2);
+                }
+            }
+        } else {
         for (int r = 0; r < vq_yuv_ch; r++) {
             memcpy(dst + vq_yuv_uoff + (size_t)r * vq_yuv_cs,
                    up + (size_t)r * hcs, cw);
             memcpy(dst + vq_yuv_voff + (size_t)r * vq_yuv_cs,
                    vp + (size_t)r * hcs, cw);
+        }
         }
     } else {
         return;
@@ -5029,6 +5456,15 @@ static void vq_reset(void) {
                                * the flushed pipeline */
 }
 
+/* R23 DRAIN PARK: the one stage a wedged UI grab may still be
+ * reading. A teardown whose inflight drain hit its cap does NOT free
+ * this pointer (freeing under a live/limbo grab trades the hang for
+ * a use-after-free crash); it is parked here and reclaimed by the
+ * NEXT vq_free, and only when no grab is in flight. Bounded leak: at
+ * most one stage per wedged episode (~8MB at 1080p) vs an app that
+ * hangs forever on the join. */
+static uint8_t *g_drain_park_ptr = NULL;
+
 static void vq_free(void) {
     /* QUIT-TIME PAINT CRASH FIX. The order matters: the
      * ring must read EMPTY to the UI paint valve BEFORE any memory
@@ -5041,6 +5477,15 @@ static void vq_free(void) {
      * released + ring emptied + the D2D video bitmap cache dropped
      * under the same video_lock discipline the BGRA path uses),
      * then free. */
+    /* R23: reclaim a stage parked by a previous wedged teardown --
+     * ONLY when no grab is in flight (a still-wedged UI could be
+     * mid-read on it; the inflight==0 test is exactly the "the UI
+     * provably finished with it" fence the drain uses). */
+    if (g_drain_park_ptr
+        && InterlockedAdd(&g_app.video_bgra_inflight, 0) == 0) {
+        free(g_drain_park_ptr);
+        g_drain_park_ptr = NULL;
+    }
     EnterCriticalSection(&g_app.video_lock);
     vq_reset();          /* empties the ring + releases the holds */
     g_app.video_frame_serial++;   /* kill the UI paint caches */
@@ -5051,18 +5496,86 @@ static void vq_free(void) {
      * video_lock, so after the swap no new grab can reference the
      * stages. */
     if (vq_bgra[0] || vq_bgra_bytes) {
+        /* R23: capture the LIVE publication BEFORE nulling it -- the
+         * only stage a concurrent in-flight grab can be reading (the
+         * grab only fires on a serial match with the CURRENT
+         * publication, and the video thread is the only publisher, so
+         * at retraction time this is provably the one). If the drain
+         * caps out below, this is the stage we must NOT free. */
+        uint8_t *live_pub = NULL;
         EnterCriticalSection(&g_app.video_lock);
+        live_pub = (uint8_t *)g_app.video_bgra;
         g_app.video_bgra = NULL;
         g_app.video_bgra_serial = 0;
         g_app.video_frame_serial++;   /* kill the UI paint caches */
         LeaveCriticalSection(&g_app.video_lock);
-        while (InterlockedAdd(&g_app.video_bgra_inflight, 0) > 0)
-            Sleep(1);
+        {
+            /* THE R23 FIX (the field class: "1080p on 1080p freezes,
+             * Windows says not responding"). The OLD drain was the
+             * ONLY unbounded wait in the video thread's exit span: it
+             * trusted the UI's in-flight upload to finish in "a few
+             * ms". When the UI thread stalls inside a paint call --
+             * the measured 4-9s GDI stalls, or a wedged driver call
+             * on a real box -- the video thread parked here forever;
+             * every later join of it (closing the player, opening the
+             * next file) then hung the UI thread inside its handler:
+             * the permanent "(Not Responding)" freeze. The drain is
+             * now BOUNDED (3s, ~100x the documented upload bound).
+             * On expiry the live stage is PARKED (g_drain_park_ptr),
+             * never freed under the possibly-limbo grab; the video
+             * thread always exits, the joins always return, the app
+             * stays responsive.  (r25: the [WEDGE]/[UIHANG] log
+             * lines this block used to emit are retired -- the log
+             * only lands on a clean close, so they never named a
+             * force-closed hang; the cap and the park are the fix
+             * and they stay.) */
+            DWORD t0 = GetTickCount();
+            while (InterlockedAdd(&g_app.video_bgra_inflight, 0) > 0) {
+                if (GetTickCount() - t0 > 3000) break;   /* the cap */
+                Sleep(1);
+            }
+            if (InterlockedAdd(&g_app.video_bgra_inflight, 0) > 0) {
+                if (live_pub) {
+                    if (!g_drain_park_ptr) {
+                        g_drain_park_ptr = live_pub;
+                    }
+                    /* a park from an earlier episode never got
+                     * reclaimed (the UI stayed wedged across
+                     * sessions): the older park has the better
+                     * chance of being dead; keep it, give up on
+                     * this one -- a bounded leak beats both a
+                     * hang and a use-after-free. */
+                }
+            }
+        }
         for (int i = 0; i < vq_bgra_stages; i++) {
+            if (vq_bgra[i] == g_drain_park_ptr) {
+                /* the parked stage: owned by the park slot now */
+                vq_bgra[i] = NULL;
+                vq_bgra_ser[i] = 0;
+                continue;
+            }
             free(vq_bgra[i]); vq_bgra[i] = NULL; vq_bgra_ser[i] = 0;
         }
         vq_bgra_bytes = 0; vq_bgra_on = 0;
         InterlockedExchange(&vq_bgra_ui_done, 0);
+        /* the DisplayFit state dies with the stages: the inflight
+         * drain above fences any late UI upload against the retired
+         * leftovers too, so they are safe to free here. R23: a parked
+         * stage must never also appear here (it is owned by the park
+         * slot); the guard is free-by-construction in practice -- the
+         * park is always a LIVE publication stage, the retire list only
+         * ever holds pre-re-arm ones -- but the double-free it would
+         * cause is exactly the hang-to-crash trade this round closes. */
+        for (int i = 0; i < df_retire_n; i++) {
+            if (df_retire_ptr[i] == g_drain_park_ptr) {
+                df_retire_ptr[i] = NULL;   /* owned by the park slot */
+                continue;
+            }
+            free(df_retire_ptr[i]);
+        }
+        df_retire_n = 0;
+        df_on = 0; df_w = 0; df_h = 0;
     }
     for (int i = 0; i < VQ_MAX; i++) { free(vq_buf[i]); vq_buf[i] = NULL; }
     for (int i = 0; i < VQ_MAX; i++) { free(vq_yuv[i]); vq_yuv[i] = NULL; }
@@ -5115,13 +5628,24 @@ static int vq_warm_ms(void) {
 static int vq_alloc(int *lead_out, int yuv_mode) {
     *lead_out = 0;
     if (g_app.video_width <= 0 || g_app.video_height <= 0) return 0;
-    size_t sz = (size_t)g_app.video_width * g_app.video_height * 3;
+    /* DFD: ring slots + staging follow the decode lane's arm -- the
+     * entries carry per-frame dims either way, so this is purely the
+     * slot geometry (a 4K-on-1080p session banks 3.0MB slots, not
+     * 11.9MB ones; the solver budget buys a deeper cushion). */
+    int dfd_latched = (g_dfd_on && g_dfd_w >= 2 && g_dfd_h >= 2
+                        && g_dfd_w <= g_app.video_width
+                        && g_dfd_h <= g_app.video_height
+                        && g_app.av1_dec
+                        && av1dec_fit_active(g_app.av1_dec));
+    int gw = dfd_latched ? g_dfd_w : g_app.video_width;
+    int gh = dfd_latched ? g_dfd_h : g_app.video_height;
+    size_t sz = (size_t)gw * gh * 3;
     /* YUV slot geometry (tight 4:2:0; the converter's loads never
      * cross a row, so tight strides are safe -- audited per-kernel). */
-    int ys = g_app.video_width;
-    int cs = (g_app.video_width + 1) >> 1;
-    int ch = (g_app.video_height + 1) >> 1;
-    size_t uoff = (size_t)ys * g_app.video_height;
+    int ys = gw;
+    int cs = (gw + 1) >> 1;
+    int ch = (gh + 1) >> 1;
+    size_t uoff = (size_t)ys * gh;
     size_t voff = uoff + (size_t)cs * ch;
     size_t ysz = voff + (size_t)cs * ch;
     int lead;
@@ -5193,13 +5717,14 @@ static int vq_alloc(int *lead_out, int yuv_mode) {
             /* whole-track retention if it fits the cap (bounded ring
              * otherwise -- the retention cap mirrors the AAC loader).
  * the ring-mode reserve is the REAL ring size
-             * (2^21 samples * channels * 2 bytes, = 8MB stereo), not a
-             * flat 16MB -- mirrors the BRAN_RETAIN_MAX_BYTES cut. */
+             * (2^20 samples * channels * 2 bytes, = 4MB stereo, the
+             * v1.0.6 RAM cut), not a flat 16MB -- mirrors the
+             * BRAN_RETAIN_MAX_BYTES cut. */
             size_t whole = (size_t)g_app.audio_track->sample_count
                 * 1024u * (size_t)g_app.audio_channels * 2;
             pcm_b = whole <= (size_t)BRAN_RETAIN_MAX_BYTES
                 ? whole
-                : ((size_t)1 << 21) * (size_t)g_app.audio_channels * 2;
+                : ((size_t)1 << 20) * (size_t)g_app.audio_channels * 2;
         }
         size_t dec_fixed_b = (size_t)60 << 20     /* inst/ctx/misc */
             + (size_t)6 * frame_b                 /* grid+mfmv+lfpack+scr */
@@ -5401,6 +5926,11 @@ static int vq_alloc(int *lead_out, int yuv_mode) {
             vq_bytes = sz;          /* RGB frame size (legacy paths) */
             vq_yuv_bytes = ysz;
             vq_yuv_ys = ys; vq_yuv_cs = cs; vq_yuv_ch = ch;
+            vq_ring_w = gw; vq_ring_h = gh;   /* DFD: collect clamps
+                to the ring's own geometry, not the container dims (a
+                mid-stream geometry change can never overflow the
+                staging); native mode: gw/gh == video dims, so the
+                clamp is value-identical to the old video-dims one */
             vq_yuv_uoff = uoff; vq_yuv_voff = voff;
             vq_cap = cap;
             /* LAZY ring slots. The ring used to
@@ -5454,6 +5984,13 @@ static int vq_alloc(int *lead_out, int yuv_mode) {
                     vq_bgra_on = 0;
                 vq_bgra_bytes = (size_t)g_app.video_width
                               * g_app.video_height * 4;
+                /* record the native stage solve for the DisplayFit
+                 * re-arm (the fit lane buys more smaller stages
+                 * inside this same byte budget -- see the df_* block
+                 * above dispfit_rearm_stages) */
+                df_native_stage_count = vq_bgra_stages;
+                df_native_stage_budget = (size_t)vq_bgra_stages
+                                       * vq_bgra_bytes;
                 int okall = 1;
                 for (int i = 0; i < vq_bgra_stages; i++) {
                     vq_bgra[i] = NULL; vq_bgra_ser[i] = 0;
@@ -5513,6 +6050,22 @@ static void vq_push(int sample) {
 static void vq_push_yuv(int sample, int w, int h,
                        const av1_cc_t *cc) {
     if (vq_cap <= 0) return;
+    /* DFD GEOMETRY FIX -- the copy-lane twin of vq_push_hold's
+     * slot-consistency net (the sixth report): an emit whose claimed
+     * dims exceed the ring's slot geometry must never queue -- the
+     * present path would read the slot at the claimed dims and walk
+     * past it (the open-of-z.mp4 cc_fit crash lived exactly here:
+     * a fallback emit claimed 3840x2160 over a fit 1920x1080 ring
+     * slot). The emit-side clamps make this unreachable defense in
+     * depth; the cost of holding the line is one dropped frame,
+     * never garbage and never a walk-off. */
+    if (vq_ring_w > 0 && vq_ring_h > 0
+        && (w > vq_ring_w || h > vq_ring_h)) {
+        stat_emit("[VQGEOM] refused an oversized yuv push "
+                  "(%dx%d > ring %dx%d, smp=%d)",
+                  w, h, vq_ring_w, vq_ring_h, sample);
+        return;
+    }
     if (vq_count >= vq_cap) {          /* defensive: recycle the oldest */
         vq_slot_hold_release(vq_head); /* the evicted slot may be
                                         * a held triple (YUVH) -- without
@@ -5555,6 +6108,23 @@ static void vq_push_hold(int sample, int w, int h,
                          const av1_cc_t *cc) {
     if (vq_cap <= 0 || !hold) {
         av1dec_hold_release(g_app.av1_dec, hold);
+        return;
+    }
+    /* DFD GEOMETRY FIX -- the last-line slot-consistency net. A hold
+     * whose claimed dims exceed the ring's slot geometry must never
+     * queue: the present path would read the held triple at the
+     * claimed dims and run past the slot (the 4-corner wrap class).
+     * The collect-side clamps (av1ff_emit_frame_hold / the SEF
+     * zero-copy branch) already degrade oversized frames to the
+     * compact copy, so this is unreachable defense-in-depth -- the
+     * cost of holding the line here is one dropped frame, never
+     * garbage. */
+    if (vq_ring_w > 0 && vq_ring_h > 0
+        && (w > vq_ring_w || h > vq_ring_h)) {
+        av1dec_hold_release(g_app.av1_dec, hold);
+        stat_emit("[VQGEOM] refused an oversized hold push "
+                  "(%dx%d > ring %dx%d, smp=%d)",
+                  w, h, vq_ring_w, vq_ring_h, sample);
         return;
     }
     if (vq_count >= vq_cap) {          /* defensive: recycle the oldest */
@@ -6334,6 +6904,263 @@ static int s247_preview_ms(void);
  * and the publish lands before the paint that follows. */
 static HANDLE g_ass_wake;
 
+/* ---- DisplayFit governor (the v1.0.6 present-resolution round) ---
+ * Runs at PRESENT time on the video thread (the stage set is
+ * video-thread private; the open path allocates it native-sized and
+ * the first present re-arms it to the fit size under the same
+ * serial/ack discipline the lanes already use).  The target is the
+ * LETTERBOXED VIDEO RECT in physical client pixels -- the same
+ * contain-fit math the paint path places the frame with -- capped at
+ * native (never upscale, the field's own rule: a 1080p video on a
+ * 1440p monitor keeps its 1080p).  Mid-drag the modal sizemove loop
+ * owns the geometry, so the governor freezes (the vcache already
+ * rides COLORONCOLOR there); once armed, a hysteresis band stops
+ * scrollbar/snap-sized nudges from churning the stage swap. */
+static void video_dest_rect(int w, int h, int *dx, int *dy,
+                            int *dw, int *dh);   /* def'd in the paint
+                                                 * section below */
+
+/* free retired stages the UI is provably done with (video thread,
+ * present time).  ser==0 means never published; ser<=ack means the
+ * UI consumed that serial; the live publication and any in-flight
+ * upload are hard fences. */
+static void dispfit_retire_sweep(void) {
+    if (!df_retire_n) return;
+    if (InterlockedAdd(&g_app.video_bgra_inflight, 0) > 0)
+        return;
+    LONG ack = InterlockedAdd(&vq_bgra_ui_done, 0);
+    int i = 0;
+    while (i < df_retire_n) {
+        if ((df_retire_ser[i] == 0 || df_retire_ser[i] <= ack)
+            && df_retire_ptr[i] != g_app.video_bgra) {
+            free(df_retire_ptr[i]);
+            df_retire_ptr[i] = df_retire_ptr[df_retire_n - 1];
+            df_retire_ser[i] = df_retire_ser[df_retire_n - 1];
+            df_retire_n--;
+            continue;
+        }
+        i++;
+    }
+}
+
+/* how many fit-sized stages the native stage budget buys (>=1, cap
+ * VQ_BGRA_STAGES).  Video thread only. */
+static int df_fit_stage_count(size_t nb) {
+    size_t bud = df_native_stage_budget
+        ? df_native_stage_budget : (size_t)g_app.video_width
+          * g_app.video_height * 4;
+    int n = (int)(bud / (nb ? nb : 1));
+    if (n < 1) n = 1;
+    if (n > VQ_BGRA_STAGES) n = VQ_BGRA_STAGES;
+    return n;
+}
+
+/* swap the whole stage set to `nb`-byte stages and record the new arm
+ * (on==1/tw,th = fit; on==0/tw,th==native = the sealed native lane).
+ * `ns` = the stage COUNT for the new set (the fit lane buys more
+ * smaller stages inside the native budget; the native disarm
+ * restores the solve's own count).  Video thread only.  Returns 1
+ * when the swap landed. */
+static int dispfit_rearm_stages(size_t nb, int on, int tw, int th,
+                                int ns) {
+    if (ns < 1 || ns > VQ_BGRA_STAGES) ns = VQ_BGRA_STAGES;
+    if (nb == 0) return 0;
+    if (nb == vq_bgra_bytes && df_on == on && df_w == tw && df_h == th
+        && ns == vq_bgra_stages)
+        return 1;   /* already armed exactly so */
+    uint8_t *nsb[VQ_BGRA_STAGES];
+    int i, ok = 1;
+    for (i = 0; i < ns; i++) nsb[i] = (uint8_t *)malloc(nb);
+    for (i = 0; i < ns; i++) if (!nsb[i]) ok = 0;
+    if (!ok) {
+        for (i = 0; i < ns; i++) free(nsb[i]);
+        return 0;   /* keep the current arm; the next present retries */
+    }
+    dispfit_retire_sweep();
+    if (df_retire_n + VQ_BGRA_STAGES > DF_RETIRE_MAX) {
+        for (i = 0; i < ns; i++) free(nsb[i]);
+        return 0;   /* retire table momentarily full; retry next tick */
+    }
+    /* retire the WHOLE old set (the count may differ from ns) and
+     * install the new one; slots beyond ns (if the count shrank)
+     * are cleared to NULL/0 so no stale pointer survives. */
+    for (i = 0; i < VQ_BGRA_STAGES; i++) {
+        if (i < vq_bgra_stages && vq_bgra[i]) {
+            df_retire_ptr[df_retire_n] = vq_bgra[i];
+            df_retire_ser[df_retire_n] = vq_bgra_ser[i];
+            df_retire_n++;
+        }
+        vq_bgra[i] = (i < ns) ? nsb[i] : NULL;
+        vq_bgra_ser[i] = 0;
+    }
+    vq_bgra_stages = ns;
+    vq_bgra_bytes = nb;
+    df_on = on;
+    df_w = tw;
+    df_h = th;
+    return 1;
+}
+
+/* back to the sealed native present: stages native-sized (the size
+ * gate must pass for native frames), df_on off, the open-time BGRA
+ * policy restored (the D2D small-frame exemption returns if the fit
+ * lane waived it), and the native stage count back at the solve's
+ * own bgs. */
+static void dispfit_disarm_native(void) {
+    size_t nb = (size_t)g_app.video_width * g_app.video_height * 4;
+    int ns = df_native_stage_count > 0 ? df_native_stage_count : 1;
+    if (!dispfit_rearm_stages(nb, 0, g_app.video_width,
+                              g_app.video_height, ns))
+        return;   /* OOM: keep the fit arm (still correct, just small) */
+    if (vq_bgra_on) {
+        static int user_off = -1;
+        if (user_off < 0) {
+            const char *e = getenv("BRAN_NO_BGRAPUB");
+            user_off = (e && *e && strcmp(e, "0")) ? 1 : 0;
+        }
+        if (!user_off && g_d2d_on == 1
+            && vq_yuv_bytes <= ((size_t)4 << 20))
+            vq_bgra_on = 0;
+    }
+    stat_emit("[DISPFIT] %dx%d -> native (stage %zuB x%d)",
+              g_app.video_width, g_app.video_height, nb,
+              vq_bgra_stages);
+}
+
+/* the governor tick: (re)compute the target, arm / re-arm / disarm.
+ * Cheap (one monitor query + the contain-fit math) and called once
+ * per present; every state change lands on the NEXT published frame.
+ * THE MONITOR RULE (this round's field correction -- "what I meant
+ * was the monitor's current resolution, not BranPlayer's window
+ * size"): the target is the CURRENT resolution of the monitor the
+ * window is on, contain-fitted (aspect kept), never upscaled.  The
+ * window size no longer feeds the fit at all -- a 4K video on a
+ * 1080p monitor fits to 1920x1080 whatever the window is doing
+ * (windowed 900x640, maximized, fullscreen), and a 1080p video on
+ * a 1440p monitor stays native (the never-upscale rule).  The
+ * target therefore only moves when the display mode or the window's
+ * monitor changes -- no re-arm churn during drags, no sizemove
+ * freeze needed.  The live query (MonitorFromWindow +
+ * GetMonitorInfoW, the ass_compose_dims pattern) picks up a
+ * WM_DISPLAYCHANGE/move on the very next presented frame. */
+static void dispfit_recalc(void) {
+    static int env_read = 0;
+    if (!env_read) {
+        const char *e;
+        env_read = 1;
+        if ((e = getenv("BRAN_DISPLAYFIT")) && *e && !strcmp(e, "0"))
+            df_env_off = 1;
+        if ((e = getenv("BRAN_DISPLAYFIT_FORCE")) && *e) {
+            int w_ = 0, h_ = 0;
+            if (sscanf(e, "%dx%d", &w_, &h_) == 2
+                && w_ >= 2 && h_ >= 2 && w_ <= 8192 && h_ <= 8192) {
+                df_force_w = w_ & ~1;
+                df_force_h = h_ & ~1;
+            }
+        }
+    }
+    if (df_env_off || g_app.type != MEDIA_MP4
+        || !g_app.video_supported
+        || g_app.video_width < 2 || g_app.video_height < 2
+        || vq_bgra_stages <= 0
+        || !vq_yuv_mode)
+        return;   /* nothing to govern here (the fit lane is the AV1
+                     * YUV ring: h264/MJPEG/sync-AV1 sessions keep the
+                     * sealed RGB-ring present); a session's own arm
+                     * (if any) keeps serving until vq_free clears it */
+    int tw, th;
+    if (df_force_w >= 2 && df_force_h >= 2) {
+        /* the rig pin: deterministic targets for the gates */
+        tw = df_force_w;
+        th = df_force_h;
+    } else {
+        int mw = 0, mh = 0;
+        if (g_app.hwnd_main) {
+            HMONITOR mon = MonitorFromWindow(g_app.hwnd_main,
+                                             MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof mi);
+            mi.cbSize = sizeof mi;
+            if (mon && GetMonitorInfoW(mon, &mi)) {
+                mw = mi.rcMonitor.right - mi.rcMonitor.left;
+                mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            }
+        }
+        if (mw < 2 || mh < 2) {   /* headless fallback */
+            mw = GetSystemMetrics(SM_CXSCREEN);
+            mh = GetSystemMetrics(SM_CYSCREEN);
+        }
+        if (mw < 2 || mh < 2) return;
+        /* THE R22 FILE->MONITOR RULE (the present governor's twin of
+         * the decode-side gate in dfd_monitor_target): a file that
+         * fits inside the monitor's current resolution NEVER fits --
+         * native presentation, no stage swap, no arm churn. The
+         * never-upscale math below already implies it; this makes it
+         * the explicit first gate. */
+        if (g_app.video_width > 0 && g_app.video_height > 0
+            && g_app.video_width <= mw && g_app.video_height <= mh) {
+            if (df_on) dispfit_disarm_native();
+            return;
+        }
+        double sx = (double)mw / g_app.video_width;
+        double sy = (double)mh / g_app.video_height;
+        double s = sx < sy ? sx : sy;
+        if (s > 1.0) s = 1.0;   /* never upscale */
+        tw = (int)((double)g_app.video_width * s);
+        th = (int)((double)g_app.video_height * s);
+    }
+    /* never upscale; even dims (4:2:0-friendly) */
+    if (tw > g_app.video_width) tw = g_app.video_width;
+    if (th > g_app.video_height) th = g_app.video_height;
+    tw &= ~1;
+    th &= ~1;
+    if (tw < 2 || th < 2
+        || (tw >= g_app.video_width && th >= g_app.video_height)) {
+        if (df_on)
+            dispfit_disarm_native();
+        return;
+    }
+    if (df_on) {
+        /* hysteresis: a re-arm is a stage swap + a bitmap recreate;
+         * the monitor target is near-constant (it only moves on a
+         * display-mode/monitor change), so this guard now only
+         * smooths those rare transitions. */
+        int dwp = tw > df_w ? tw - df_w : df_w - tw;
+        int dhp = th > df_h ? th - df_h : df_h - th;
+        int tol = 16 + (tw >> 4);
+        if (dwp <= tol && dhp <= tol) return;
+    }
+    size_t nb = (size_t)tw * th * 4;
+    if (nb == vq_bgra_bytes && df_on == 1 && df_w == tw && df_h == th)
+        return;
+    /* the fit stage count: the native lane's OWN stage budget (the
+     * solve's count x native bytes, recorded at vq_alloc) buys MORE
+     * smaller stages -- at 4K the native solve affords exactly ONE
+     * 33MB stage (the measured single-stage starvation: every other
+     * present stalled the BGRA lane and fell back to the legacy
+     * UI-side convert), while three 1080p fit stages cost LESS than
+     * that one native stage.  The fit lane never spends more stage
+     * memory than the native lane would have. */
+    int ns = df_fit_stage_count(nb);
+    if (!dispfit_rearm_stages(nb, 1, tw, th, ns))
+        return;
+    /* the fit lane needs the BGRA publication (the D2D small-frame
+     * exemption is waived when a real fit exists -- the stages are
+     * doing present work again); the BRAN_NO_BGRAPUB A/B twin keeps
+     * the sealed v1.0.6 behavior: native, unfitted. */
+    if (!vq_bgra_on) {
+        static int user_off = -1;
+        if (user_off < 0) {
+            const char *e = getenv("BRAN_NO_BGRAPUB");
+            user_off = (e && *e && strcmp(e, "0")) ? 1 : 0;
+        }
+        if (!user_off) vq_bgra_on = 1;
+    }
+    stat_emit("[DISPFIT] %dx%d -> %dx%d (stage %zuB x%d)",
+              g_app.video_width, g_app.video_height, tw, th,
+              nb, vq_bgra_stages);
+}
+
 static int vq_present(int disp) {
     if (vq_cap <= 0 || vq_count <= 0) return 0;
     int s269_dead_refusal = 0;   /* set by the dead-slot
@@ -6703,6 +7530,19 @@ static int vq_present(int disp) {
      * one pass over a region makes it instant-exact for every later
      * seek in EITHER direction. */
 
+    /* DisplayFit: the governor tick (re)arms the fit target BEFORE
+     * the size gate -- a re-arm changes vq_bgra_bytes.  dfw/dfh are
+     * THIS slot's publish dims: the armed fit when it applies to this
+     * frame, else the slot's native dims (the sealed v1.0.6 lane,
+     * bit for bit). */
+    dispfit_recalc();
+    int dfw = vq_w[vq_head], dfh = vq_h[vq_head];
+    if (df_on == 1 && df_w >= 2 && df_h >= 2
+        && df_w <= dfw && df_h <= dfh) {
+        dfw = df_w;
+        dfh = df_h;
+    }
+
     /* AV1 YUV frames publish as BGRA -- one lock-free pass
      * on this thread into a UI-visible stage (the 4.00x one-pass
      * kernel replaces the 8.2ms RGB24+widen composite at 4K), then a
@@ -6712,7 +7552,7 @@ static int vq_present(int disp) {
      * never-used) stages rotate in; all-three-in-flight falls to the
      * legacy path so a stage is never rewritten under a live upload. */
     if (vq_bgra_on && vq_fmt[vq_head] != VQ_FMT_RGB
-        && (size_t)vq_w[vq_head] * vq_h[vq_head] * 4 <= vq_bgra_bytes) {
+        && (size_t)dfw * dfh * 4 <= vq_bgra_bytes) {
         int si = -1;
         LONG ack = InterlockedAdd(&vq_bgra_ui_done, 0);
         for (int i = 0; i < vq_bgra_stages; i++)
@@ -6743,13 +7583,131 @@ static int vq_present(int disp) {
 #endif
         if (si >= 0) {
             uint8_t *st = vq_bgra[si];
-            if (vq_fmt[vq_head] == VQ_FMT_YUVH && vq_hy[vq_head]
-                && vq_hold[vq_head]) {
-                av1dec_yuv420_to_bgra_cc(
-                    vq_hy[vq_head], vq_hu[vq_head], vq_hv[vq_head],
-                    vq_hys[vq_head], vq_hcs[vq_head],
-                    vq_w[vq_head], vq_h[vq_head], st,
-                    &vq_cc[vq_head]);
+            int pub_w = vq_w[vq_head], pub_h = vq_h[vq_head];
+#ifdef Z_DEBUG
+            DWORD df_t0 = GetTickCount();
+#endif
+            if (dfw < pub_w || dfh < pub_h) {
+                /* DisplayFit: convert + downscale in ONE pass straight
+                 * into the fit-sized stage (av1dec_yuv420_to_bgra_
+                 * cc_fit folds the exact-area downscale into the same
+                 * chroma upsample + color math; fit >= native would
+                 * delegate to the sealed kernel, but the governor
+                 * disarms before that regime). */
+                if (vq_fmt[vq_head] == VQ_FMT_YUVH && vq_hy[vq_head]
+                    && vq_hold[vq_head]) {
+                    av1dec_yuv420_to_bgra_cc_fit(
+                        vq_hy[vq_head], vq_hu[vq_head], vq_hv[vq_head],
+                        vq_hys[vq_head], vq_hcs[vq_head],
+                        vq_w[vq_head], vq_h[vq_head], dfw, dfh, st,
+                        &vq_cc[vq_head]);
+                    pub_w = dfw; pub_h = dfh;
+                } else if (vq_fmt[vq_head] == VQ_FMT_YUV
+                           && vq_yuv[vq_head]) {
+                    av1dec_yuv420_to_bgra_cc_fit(
+                        vq_yuv[vq_head],
+                        vq_yuv[vq_head] + vq_yuv_uoff,
+                        vq_yuv[vq_head] + vq_yuv_voff,
+                        vq_yuv_ys, vq_yuv_cs,
+                        vq_w[vq_head], vq_h[vq_head], dfw, dfh, st,
+                        &vq_cc[vq_head]);
+                    pub_w = dfw; pub_h = dfh;
+                } else {
+                    si = -1;   /* malformed slot: legacy path below */
+                }
+            } else if (vq_fmt[vq_head] == VQ_FMT_YUVH && vq_hy[vq_head]
+                       && vq_hold[vq_head]) {
+                /* THE R22 [SHOT] FIELD WITNESS (always-on, once per
+                 * session, at the first lit held-triple paint): the
+                 * slot geometry and the held planes' corner means.
+                 * The decisive instrument for any future "gray
+                 * display" report: planes ~128/128 on a lit frame =
+                 * the decode fed neutral chroma; real values = the
+                 * display lane is the suspect. One line in the field
+                 * log replaces a whole reproduction round. */
+                {
+                    static int shot_done = 0;
+                    if (!shot_done && vq_hu[vq_head]
+                        && vq_hv[vq_head] && vq_hcs[vq_head] > 0
+                        && vq_hys[vq_head] > 0) {
+                        long ysm = 0, usm = 0, vsm = 0;
+                        for (int q = 0; q < 64; q++) {
+                            ysm += vq_hy[vq_head][
+                                (size_t)(q >> 3) * vq_hys[vq_head] + q];
+                            usm += vq_hu[vq_head][
+                                (size_t)(q >> 3) * vq_hcs[vq_head] + q];
+                            vsm += vq_hv[vq_head][
+                                (size_t)(q >> 3) * vq_hcs[vq_head] + q];
+                        }
+                        if (ysm / 64 > 24) {   /* a real, lit frame */
+                            shot_done = 1;
+                            stat_emit("[SHOT] paint %dx%d hys=%d hcs=%d "
+                                      "planes Y/U/V=%ld/%ld/%ld",
+                                      vq_w[vq_head], vq_h[vq_head],
+                                      vq_hys[vq_head], vq_hcs[vq_head],
+                                      ysm / 64, usm / 64, vsm / 64);
+                        }
+                    }
+                }
+                /* THE R17 CHROMA PASSTHROUGH: hcs == hys means the held
+                 * triple carries chroma at the LUMA grid (the DFD
+                 * lanes' coded chroma, 1:1 on the display) -- the
+                 * cfull converter reads it with NO upsample: the
+                 * sharpest chroma the stream carries (was: the 2x2
+                 * fold at the emit + this bilinear upsample, two
+                 * resampling passes of pure loss -- the residual
+                 * "tiny bit of color bleeding"). */
+                if (vq_hcs[vq_head] == vq_hys[vq_head]
+                    && vq_hys[vq_head] > 0) {
+                    av1dec_yuv_cfull_to_bgra_cc(
+                        vq_hy[vq_head], vq_hu[vq_head],
+                        vq_hv[vq_head], vq_hys[vq_head],
+                        vq_hcs[vq_head], vq_w[vq_head],
+                        vq_h[vq_head], st, &vq_cc[vq_head]);
+                    /* the [SHOT] stage half: the converted output's
+                     * saturation, once, right after the first lit
+                     * cpt convert (pairs with the planes line above:
+                     * planes real + stage gray = the converter;
+                     * stage saturated = the GDI/D2D lane downstream) */
+                    {
+                        static int shot2_done = 0;
+                        if (!shot2_done) {
+                            double sat = 0, rs = 0, gs = 0, bs = 0;
+                            long sn = 0, pn = 0;
+                            for (int r = 0; r < vq_h[vq_head]; r += 8)
+                                for (int c = 0; c < vq_w[vq_head];
+                                     c += 16) {
+                                    const uint8_t *q = st
+                                        + ((size_t)r
+                                           * vq_w[vq_head] + c) * 4;
+                                    int rr = q[2], gg = q[1], bb = q[0];
+                                    rs += rr; gs += gg; bs += bb; pn++;
+                                    int mx = rr > gg
+                                        ? (rr > bb ? rr : bb)
+                                        : (gg > bb ? gg : bb);
+                                    int mn = rr < gg
+                                        ? (rr < bb ? rr : bb)
+                                        : (gg < bb ? gg : bb);
+                                    if (mx > 10) {
+                                        sat += (mx - mn) * 100.0 / mx;
+                                        sn++;
+                                    }
+                                }
+                            if (pn && rs / pn > 24) {
+                                shot2_done = 1;
+                                stat_emit("[SHOT] stage RGB=(%.0f,"
+                                          "%.0f,%.0f) meanSat=%.1f%%",
+                                          rs / pn, gs / pn, bs / pn,
+                                          sn ? sat / sn : -1.0);
+                            }
+                        }
+                    }
+                } else
+                    av1dec_yuv420_to_bgra_cc(
+                        vq_hy[vq_head], vq_hu[vq_head], vq_hv[vq_head],
+                        vq_hys[vq_head], vq_hcs[vq_head],
+                        vq_w[vq_head], vq_h[vq_head], st,
+                        &vq_cc[vq_head]);
             } else if (vq_fmt[vq_head] == VQ_FMT_YUV && vq_yuv[vq_head]) {
                 av1dec_yuv420_to_bgra_cc(
                     vq_yuv[vq_head],
@@ -6767,8 +7725,8 @@ static int vq_present(int disp) {
                 ser = ++g_app.video_frame_serial;
                 g_app.video_bgra = st;
                 g_app.video_bgra_serial = ser;
-                g_app.video_bgra_w = vq_w[vq_head];
-                g_app.video_bgra_h = vq_h[vq_head];
+                g_app.video_bgra_w = pub_w;
+                g_app.video_bgra_h = pub_h;
                 g_app.video_pub_smp =
                     vq_sample_of_rank(vq_displayed);   /* the
  * PRESENTED frame's true DISPLAY sample ( 's
@@ -6788,6 +7746,32 @@ static int vq_present(int disp) {
                 LeaveCriticalSection(&g_app.video_lock);
                 vq_bgra_ser[si] = ser;
                 bt_bgra_pub++;
+#ifdef Z_DEBUG
+                /* the DisplayFit witnesses (rig-only lines):
+                 * DFHASH = the published stage bytes (1 row in 8,
+                 * strided) so the gates compare runs frame-by-frame
+                 * (the fit==native gate must match the sealed lane's
+                 * hashes exactly); DFMS = the conversion wall clock
+                 * (1 in 32) for the present-cost ledger. */
+                {
+                    unsigned long long hh = 1469598103934665603ULL;
+                    for (int r = 0; r < pub_h; r += 8) {
+                        const uint8_t *row = st + (size_t)r * pub_w * 4;
+                        for (int x = 0; x < pub_w * 4; x += 64)
+                            hh = (hh ^ row[x]) * 1099511628211ULL;
+                    }
+                    ZLOG("[DFHASH] ser=%ld %dx%d %016llx",
+                         (long)ser, pub_w, pub_h, hh);
+                    static int dfms_n;
+                    if (++dfms_n >= 32) {
+                        ZLOG("[DFMS] convert=%lums %dx%d -> %dx%d",
+                             (long)(GetTickCount() - df_t0),
+                             vq_w[vq_head], vq_h[vq_head],
+                             pub_w, pub_h);
+                        dfms_n = 0;
+                    }
+                }
+#endif
                 vq_paint_smp = vq_displayed;   /* BGRA publish
                                                 * put new pixels on the
                                                 * glass */
@@ -6808,16 +7792,31 @@ static int vq_present(int disp) {
     }
     EnterCriticalSection(&g_app.video_lock);
     if (g_app.video_frame_rgb) {
+        int rgb_wrote = 0;   /* the legacy lane's written dims (the
+                             * black-flash round): recorded only when
+                             * pixels actually landed, so a refused
+                             * paint holds the LAST image AND its dims */
         if (vq_fmt[vq_head] == VQ_FMT_YUVH && vq_hy[vq_head]
             && vq_hold[vq_head]) {
             /* held decoder triple -- same converter, same
              * source pixels the compact copy would have carried, so
-             * the presented bytes are bit-identical. */
-            av1dec_yuv420_to_rgb_cc(
-                vq_hy[vq_head], vq_hu[vq_head], vq_hv[vq_head],
-                vq_hys[vq_head], vq_hcs[vq_head],
-                vq_w[vq_head], vq_h[vq_head],
-                g_app.video_frame_rgb, &vq_cc[vq_head]);
+             * the presented bytes are bit-identical. THE R17 CHROMA
+             * PASSTHROUGH: hcs == hys -> the cfull converters (the
+             * coded chroma 1:1 on the display grid, no upsample). */
+            if (vq_hcs[vq_head] == vq_hys[vq_head]
+                && vq_hys[vq_head] > 0)
+                av1dec_yuv_cfull_to_rgb_cc(
+                    vq_hy[vq_head], vq_hu[vq_head], vq_hv[vq_head],
+                    vq_hys[vq_head], vq_hcs[vq_head],
+                    vq_w[vq_head], vq_h[vq_head],
+                    g_app.video_frame_rgb, &vq_cc[vq_head]);
+            else
+                av1dec_yuv420_to_rgb_cc(
+                    vq_hy[vq_head], vq_hu[vq_head], vq_hv[vq_head],
+                    vq_hys[vq_head], vq_hcs[vq_head],
+                    vq_w[vq_head], vq_h[vq_head],
+                    g_app.video_frame_rgb, &vq_cc[vq_head]);
+            rgb_wrote = 1;
         } else if (vq_fmt[vq_head] == VQ_FMT_YUV && vq_yuv[vq_head]) {
             /* compact 4:2:0 slot -- convert at present time with
              * the decoder's own converter (same kernel, same source
@@ -6833,8 +7832,10 @@ static int vq_present(int disp) {
                 vq_yuv_ys, vq_yuv_cs,
                 vq_w[vq_head], vq_h[vq_head],
                 g_app.video_frame_rgb, &vq_cc[vq_head]);
+            rgb_wrote = 1;
         } else if (vq_fmt[vq_head] == VQ_FMT_RGB && vq_buf[vq_head]) {
             memcpy(g_app.video_frame_rgb, vq_buf[vq_head], vq_bytes);
+            rgb_wrote = 2;   /* the RGB ring is native by construction */
         } else {
             /* DEAD SLOT guard -- the on-box crash
              * was exactly here: a YUVH slot whose hold died with an
@@ -6854,6 +7855,16 @@ static int vq_present(int disp) {
             s269_dead_refusal = 1;   /* no new pixels reached
                                       * the glass; the truth must not
                                       * advance on this return */
+        }
+        if (rgb_wrote) {   /* record what actually landed in the buffer
+                            * -- fit-sized YUV slots under DFD, native
+                            * for the RGB ring twin; the UI legacy
+                            * lanes present at these dims (the
+                            * black-flash round) */
+            g_app.video_rgb_w = (rgb_wrote == 2) ? g_app.video_width
+                                                 : vq_w[vq_head];
+            g_app.video_rgb_h = (rgb_wrote == 2) ? g_app.video_height
+                                                 : vq_h[vq_head];
         }
         g_app.video_frame_serial++;   /* paint-side cache key */
         /* the legacy publication names the painted
@@ -6929,6 +7940,18 @@ static void stat_flush(void) {
     }
 }
 
+#ifdef BRAN_PUBLIC
+/* THE ELEVENTH ROUND'S RULE: THE PUBLIC EXE MUST NOT HAVE LOGGING.
+ * The public build compiles with -DBRAN_PUBLIC (tools/build_win.sh;
+ * the dev lanes -- rig/rig_zd/devship -- do NOT define it and keep
+ * the full stat lane the field reports ride on). Under it, every
+ * file-writing diagnostic surface collapses to an empty body: no
+ * bran_stats.log is ever opened, no OutputDebugString, no crash
+ * log, no dialog log. The PUBLIC EXE IS DIFFERENT FROM THE RIG
+ * EXE: it writes nothing, ever. All call sites stay (zero diff
+ * churn); the compiler drops the dead arguments. */
+static void stat_emit(const char *fmt, ...) { (void)fmt; }
+#else
 static void stat_emit(const char *fmt, ...) {
     char buf[1024];   /* 512 -> 1024 for the [TELEM] report lines */
     va_list ap;
@@ -6991,6 +8014,7 @@ static void stat_emit(const char *fmt, ...) {
     if (g_stat_file)
         fprintf(g_stat_file, "%s\n", line);
 }
+#endif   /* !BRAN_PUBLIC */
 
 
 /* deep-telemetry master switch. Compiled in with -DBRAN_TELEM
@@ -7682,6 +8706,11 @@ static void speed_commit(void) {
         g_app.speed_dirty = 1;
     }
     InvalidateRect(g_app.hwnd_main, NULL, FALSE);
+    /* (r37) the Discord presence bar follows the new speed: the
+     * snapshot re-samples (rate + fresh anchor) and the RPC thread
+     * re-anchors within its 250ms tick -- scaled timestamps, no
+     * re-open, no lag. */
+    bp_rpc_update("speed");
 }
 
 /* Set a new preset speed (UI thread; panel clicks, [ ] keys, reset). */
@@ -7834,14 +8863,32 @@ static int   vq_live = 0;         /* vq ring allocated (mirror of vq_ok) */
 /* RANKS what to improve. All output goes through stat_emit           */
 /* (bran_stats.log + DebugView). BRAN_TELEM=0 disables at runtime.    */
 /* =================================================================== */
-#ifdef BRAN_TELEM
-#define BT_FRAMES 16384          /* per-frame ring (wall + stages) */
-#define BT_SYSN   512            /* 500ms x 512 = ~4min of samples */
+/* r45: psapi hoisted out of the telemetry block -- the RAMLOG census
+ * (compiled in every RAMLOG lane, telemetry or not) needs its types */
 #ifndef PSAPI_VERSION
 #define PSAPI_VERSION 2          /* GetProcessMemoryInfo -> K32* (kernel32,
                                   * no psapi.lib needed at link) */
 #endif
 #include <psapi.h>
+
+/* r45: the pts query the LOG2 instruments AND the playback math share
+ * (four call sites outside any telemetry gate).  It lived inside the
+ * LOG2 #ifdef BRAN_TELEM block, so the tree could never link without
+ * BRAN_TELEM -- the public build's define had been masking that since
+ * r30.  Defined unconditionally now; the public exe is built without
+ * telemetry. */
+static double bt_tl_pts_ms(int idx) {
+    /* pts of video sample idx in ms (audio-clock domain). -1 when
+     * the demuxer cannot answer (non-MP4 / out of range). */
+    if (!g_app.mp4 || !g_app.video_track ||
+        g_app.video_track->type != MP4_TRACK_VIDEO) return -1.0;
+    double v = mp4_sample_pts_ms(g_app.mp4, g_app.video_track, idx);
+    return v < 0 ? -1.0 : (double)v;
+}
+
+#ifdef BRAN_TELEM
+#define BT_FRAMES 16384          /* per-frame ring (wall + stages) */
+#define BT_SYSN   512            /* 500ms x 512 = ~4min of samples */
 #include <intrin.h>              /* __cpuid (CPU brand string) */
 
 /* (telem_on + the playback counters live with stat_emit above) */
@@ -7859,6 +8906,159 @@ static bt_sys_t bt_sys_ring[BT_SYSN];
 static volatile int bt_sys_n = 0;        /* samples taken (ring idx = n-1) */
 static volatile int bt_sampler_run = 0;
 
+/* ---- thread-name registry + the [CPUBURST] attribution --------------
+ * THE FIELD REPORT this answers: "CPU still jumps to 14% randomly
+ * when playing a large file" -- on the rig a 100MB-track playback
+ * is FLAT at the baseline (250ms whole-process sampler, 90s: mean
+ * 67% of one core, p95 72%, no bursts), so the burner is
+ * box-specific (a real waveOut driver, DWM compositing, a real
+ * heap, an E-core-scheduled thread).
+ * This census makes the NEXT field log name it: every 500ms sample
+ * that crosses the burst threshold (> 0.8 cores of process CPU on a
+ * session with no active AV1 decode -- video sessions would fire it
+ * every sample) snapshots per-thread CPU (Toolhelp + GetThreadTimes)
+ * and emits the top consumers with the registry names. The EOF report
+ * adds the run total. */
+#define BP_TN_MAX 24
+static struct { volatile LONG tid; char name[24]; } bp_tn[BP_TN_MAX];
+static void bp_thread_named(const char *name) {
+    LONG tid = (LONG)GetCurrentThreadId();
+    int i;
+    for (i = 0; i < BP_TN_MAX; i++) {
+        LONG slot = bp_tn[i].tid;
+        if (slot == 0
+            && __sync_bool_compare_and_swap(&bp_tn[i].tid, 0, tid)) {
+            _snprintf(bp_tn[i].name, sizeof bp_tn[i].name, "%s", name);
+            bp_tn[i].name[sizeof bp_tn[i].name - 1] = 0;
+            return;
+        }
+        if (slot == tid) return;   /* re-incarnation keeps its slot */
+    }
+}
+static const char *bp_thread_name(LONG tid, char *buf, size_t bn) {
+    int i;
+    for (i = 0; i < BP_TN_MAX; i++)
+        if (bp_tn[i].tid == tid && tid != 0) return bp_tn[i].name;
+    _snprintf(buf, bn, "tid%lu", (unsigned long)tid);
+    buf[bn - 1] = 0;
+    return buf;
+}
+/* the per-sample thread census state (sampler thread private) */
+#define BP_BT_MAX 48
+typedef struct { LONG tid; int64_t k, u; } bp_bt_t;
+static bp_bt_t bp_bt_prev[BP_BT_MAX];
+static int bp_bt_nprev = 0;
+/* run totals for the EOF line */
+static volatile LONG bp_burst_n = 0;
+static volatile LONG bp_burst_top[BP_TN_MAX];  /* per-registry-slot wins */
+
+static void bt_burst_census(double cores, double t)
+{
+    /* Toolhelp thread snapshot of OUR process */
+    typedef HANDLE (WINAPI *snap_t)(DWORD, DWORD);
+    typedef BOOL (WINAPI *tf_t)(HANDLE, void *);
+    typedef BOOL (WINAPI *tn_t)(HANDLE, void *);
+    static snap_t snap_fn; static tf_t tf_fn; static tn_t tn_fn;
+    static int inited = 0;
+    if (!inited) {
+        inited = 1;
+        HMODULE hk = GetModuleHandleA("kernel32.dll");
+        snap_fn = (snap_t)(void *)GetProcAddress(hk,
+                                                 "CreateToolhelp32Snapshot");
+        tf_fn = (tf_t)(void *)GetProcAddress(hk, "Thread32First");
+        tn_fn = (tn_t)(void *)GetProcAddress(hk, "Thread32Next");
+        if (!snap_fn || !tf_fn || !tn_fn) return;
+    }
+    #pragma pack(push,1)
+    struct TE { DWORD dwSize; DWORD cntUsage; DWORD th32ThreadID;
+                DWORD th32OwnerProcessID; LONG tpBasePri;
+                LONG tpDeltaPri; DWORD dwFlags; };
+    #pragma pack(pop)
+    DWORD mypid = GetCurrentProcessId();
+    HANDLE snap = snap_fn(0x4 /*TH32CS_SNAPTHREAD*/, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    bp_bt_t cur[BP_BT_MAX]; int ncur = 0;
+    struct TE te; te.dwSize = sizeof te;
+    if (tf_fn(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != mypid) continue;
+            if (te.th32ThreadID == GetCurrentThreadId()) continue;
+            if (ncur >= BP_BT_MAX) break;
+            HANDLE th = OpenThread(0x40 /*THREAD_QUERY_INFORMATION*/,
+                                   FALSE, te.th32ThreadID);
+            if (!th) continue;
+            FILETIME c, e, k, u;
+            int okc = GetThreadTimes(th, &c, &e, &k, &u) ? 1 : 0;
+            CloseHandle(th);
+            if (!okc) continue;
+            ULARGE_INTEGER kk, uu;
+            kk.LowPart = k.dwLowDateTime; kk.HighPart = k.dwHighDateTime;
+            uu.LowPart = u.dwLowDateTime; uu.HighPart = u.dwHighDateTime;
+            cur[ncur].tid = (LONG)te.th32ThreadID;
+            cur[ncur].k = (int64_t)kk.QuadPart;
+            cur[ncur].u = (int64_t)uu.QuadPart;
+            ncur++;
+        } while (tn_fn(snap, &te));
+    }
+    CloseHandle(snap);
+    /* deltas vs the previous sample; top-3 by consumed ms */
+    LONG top_tid[3] = { 0, 0, 0 };
+    double top_ms[3] = { 0, 0, 0 };
+    int i, j;
+    for (i = 0; i < ncur; i++) {
+        int64_t k0 = 0, u0 = 0; int found = 0;
+        for (j = 0; j < bp_bt_nprev; j++)
+            if (bp_bt_prev[j].tid == cur[i].tid) {
+                k0 = bp_bt_prev[j].k; u0 = bp_bt_prev[j].u;
+                found = 1; break;
+            }
+        if (!found) continue;   /* newborn thread: no delta yet */
+        double ms = (double)(cur[i].k - k0 + cur[i].u - u0) * 1e-4;
+        if (ms <= 0) continue;
+        for (j = 0; j < 3; j++) {
+            if (ms > top_ms[j]) {
+                for (int q = 2; q > j; q--) {
+                    top_ms[q] = top_ms[q - 1];
+                    top_tid[q] = top_tid[q - 1];
+                }
+                top_ms[j] = ms; top_tid[j] = cur[i].tid;
+                break;
+            }
+        }
+    }
+    /* save this sample's raws */
+    bp_bt_nprev = ncur < BP_BT_MAX ? ncur : BP_BT_MAX;
+    for (i = 0; i < bp_bt_nprev; i++) bp_bt_prev[i] = cur[i];
+    /* emit only when the attribution actually found a burner
+     * (wine's GetThreadTimes for foreign threads reports no
+     * deltas -- the line would read "top: -=0ms" every 5s
+     * without this; the run-total still counts the window). */
+    if (!top_tid[0]) return;
+    /* emit + run totals */
+    __sync_fetch_and_add(&bp_burst_n, 1);
+    char n0[24], n1[24], n2[24];
+    for (j = 0; j < 3; j++) {
+        if (!top_tid[j]) continue;
+        for (int s = 0; s < BP_TN_MAX; s++)
+            if (bp_tn[s].tid == top_tid[j]) {
+                __sync_fetch_and_add(&bp_burst_top[s], 1);
+                break;
+            }
+    }
+    stat_emit("[CPUBURST] t=%.1fs cores=%.2f top: %s=%.0fms %s=%.0fms "
+              "%s=%.0fms",
+              t, cores,
+              top_tid[0] ? bp_thread_name(top_tid[0], n0, sizeof n0)
+                         : "-",
+              top_ms[0],
+              top_tid[1] ? bp_thread_name(top_tid[1], n1, sizeof n1)
+                         : "-",
+              top_ms[1],
+              top_tid[2] ? bp_thread_name(top_tid[2], n2, sizeof n2)
+                         : "-",
+              top_ms[2]);
+}
+
 static double bt_qpc_sec(void) {
     LARGE_INTEGER c, f;
     QueryPerformanceCounter(&c);
@@ -7868,7 +9068,11 @@ static double bt_qpc_sec(void) {
 
 static DWORD WINAPI bt_sampler_thread(LPVOID arg) {
     (void)arg;
+#ifdef BRAN_TELEM
+    bp_thread_named("telem");
+#endif
     /* baselines */
+    static double s_start_qpc = 0;   /* session epoch for [CPUBURST] t= */
     FILETIME bi1, bk1, bu1;
     GetSystemTimes(&bi1, &bk1, &bu1);
     FILETIME pt_c, pt_e, pt_k, pt_u;
@@ -7952,6 +9156,24 @@ static DWORD WINAPI bt_sampler_thread(LPVOID arg) {
         bt_sys_t *s = &bt_sys_ring[i % BT_SYSN];
         s->t = t2; s->sys_load = load; s->our_cores = cores;
         s->ghz_run = ghz; s->pfaults = pf2; s->wset_mb = ws;
+
+        /* [CPUBURST]: a non-video session burning > 0.8 of a core
+         * (the field's "random 14% jumps" -- 14% of 8 LP is ~1.1
+         * cores) gets a per-thread attribution snapshot. Video
+         * sessions skip it (the decode lanes ARE the burner and the
+         * lane ledger already reports them); the cap of one line
+         * per 5s keeps a runaway session from flooding the log. */
+        if (cores >= 0.8 && !vq_live) {
+            static double last_burst_t = -100.0;
+            static int no_attr = 0;
+            if (!no_attr) {
+                if (t2 - last_burst_t >= 5.0) {
+                    last_burst_t = t2;
+                    if (s_start_qpc <= 0.0) s_start_qpc = t2;
+                    bt_burst_census(cores, t2 - s_start_qpc);
+                }
+            }
+        }
 
         /* advance baselines */
         ik1 = ik2; is1 = is2; iu1 = iu2; k1 = (int64_t)uk2.QuadPart;
@@ -8171,15 +9393,6 @@ static struct {
     int    snap_lastf;
 } bt_tl;
 
-static double bt_tl_pts_ms(int idx) {
-    /* pts of video sample idx in ms (audio-clock domain). -1 when
-     * the demuxer cannot answer (non-MP4 / out of range). */
-    if (!g_app.mp4 || !g_app.video_track ||
-        g_app.video_track->type != MP4_TRACK_VIDEO) return -1.0;
-    double v = mp4_sample_pts_ms(g_app.mp4, g_app.video_track, idx);
-    return v < 0 ? -1.0 : (double)v;
-}
-
 static void bt_tl_reset(void) {
     memset(&bt_tl, 0, sizeof bt_tl);
     bt_tl.t0 = GetTickCount();
@@ -8223,6 +9436,34 @@ static void bt_tl_rollup_flush(int final) {
                   (double)(now - bt_tl.play_start) / 1000.0,
                   bt_tl.n, mean, p50, p90, mx);
         (void)over;
+        /* DFD v10 -- THE NINETEENTH-ROUND POSTURE: the folded v7
+         * lane is the DEFAULT again (the r17 v10-every-file trial
+         * reverted on the field's own kit-vs-kit A/B: ~2-3x the
+         * folded wall and a native-class in-flight set -- 2-3GB --
+         * on the 2P+4E box, both 4K files); the exactness tier is
+         * OPT-IN (BRAN_DFDV10=1). This block only NAMES the lane
+         * once so the field log shows what is running. BRAN_NOV10=1
+         * is the now-redundant pin-off twin; BRAN_NOV10DB=1 restores
+         * the unclosed filter posture under the tier. */
+        {
+            static int v10_named = 0;
+            if (!v10_named && bt_tl.n >= 48 && g_app.av1_dec &&
+                !g_app.h264_dec && g_dfd_on) {
+                v10_named = 1;
+                int lane_now = av1dec_fit_lane(g_app.av1_dec);
+                if (lane_now == 10)
+                    stat_emit("[DFD] exact-inter lane confirmed "
+                              "running (OPT-IN since the nineteenth "
+                              "round: native-luma refs + chroma-deblock "
+                              "tail closure; BRAN_DFDV10 armed it -- "
+                              "expect the native-class RAM posture)");
+                else if (lane_now == 7)
+                    stat_emit("[DFD] folded v7 lane running "
+                              "(THE DEFAULT -- the nineteenth-round "
+                              "posture; the no-bleed rides the chroma "
+                              "passthrough)");
+            }
+        }
     } else {
         stat_emit("[ROLLUP] t=%.0fs dec n=0",
                   (double)(now - bt_tl.play_start) / 1000.0);
@@ -8291,12 +9532,29 @@ static void bt_tl_rollup_flush(int final) {
         stat_emit("[ROLLUP2] work>ms 50:%d 100:%d 200:%d 400:%d | "
                   "proc=%.2fcores ld=%d%% ws=%.0fMB priv=%.0fMB | "
                   "gridpool=%dx%.1fMB bufpool=%d(~3MB ea) vq=%d/%d "
-                  "fulls=%lld",
+                  "fulls=%lld | live: grid=%ldMB(%ld) buf3=%ldMB "
+                  "ec=%ldMB(%ld) arena=%ldMB lf=%ldMB scr=%ldMB "
+                  "inst=%ldn",
                   bt_tl.w50, bt_tl.w100, bt_tl.w200, bt_tl.w400,
                   s2.our_cores, (int)(s2.sys_load * 100.0 + 0.5),
                   s2.wset_mb, priv_mb,
                   gpool, av1dec_grid_pool_bytes() / 1048576.0,
-                  bpool, vq_count, vq_cap, fulls_d);
+                  bpool, vq_count, vq_cap, fulls_d,
+                  /* THE R20 LIVE CENSUS: the same components the
+                   * live-bytes backstop feeds, printed every 10s
+                   * window instead of only at the firing -- the
+                   * 2.3GB ride's anatomy stays readable in the
+                   * field log (the r19 ROLLUP2 carried only the
+                   * IDLE pool sizes, which hid the ride). */
+                  av1dec_grid_live_bytes() >> 20,
+                  (long)av1dec_grid_live_n(),
+                  av1dec_buf3_live_bytes() >> 20,
+                  av1dec_ecmaps_live_bytes() >> 20,
+                  (long)av1dec_ecmaps_live_n(),
+                  av1_rt_arena_pool_bytes() >> 20,
+                  av1_lfpack_pool_bytes() >> 20,
+                  av1dec_scratch_bytes() >> 20,
+                  (long)av1dec_inst_n());
         /* [MEM] census: walk every process heap (the
          * ground-truth malloc total) + every named big buffer, so the
          * BRAN_RAM_MB budget story can be audited line by line and
@@ -8359,9 +9617,9 @@ static void bt_tl_rollup_flush(int final) {
              * ALLOCATED bytes, not the decode frontier. The old
              * formula (audio_sample_count x ch x 2) counted the
              * DECODED TOTAL: on a ring-mode track (whole PCM over
-             * BRAN_RETAIN_MAX_BYTES -- every normal-length AAC/Opus/
-             * MP3 stereo track) the allocation is the fixed
-             * 1<<21-sample ring while the frontier walks to EOF, so
+             * BRAN_RETAIN_MAX_BYTES -- every AAC/Opus/MP3 stereo
+             * track over ~24s) the allocation is the fixed
+             * 1<<20-sample ring while the frontier walks to EOF, so
              * the field log read "pcm=10->26MB and growing" for a
              * buffer that is flat 8MB the whole session (the RAM-hunt
              * field report was chasing a census artifact). The
@@ -8381,7 +9639,11 @@ static void bt_tl_rollup_flush(int final) {
                 * (double)g_app.audio_channels * 2 / 1048576.0;
             double wave_mb = 16 * (double)g_app.wave_buf_size / 1048576.0;
             double rgbst_mb = g_app.video_frame_rgb
-                ? (double)g_app.video_width * g_app.video_height * 3
+                ? (double)(g_dfd_on && g_dfd_w >= 2 && g_dfd_h >= 2
+                           && g_dfd_w < g_app.video_width
+                           ? (size_t)g_dfd_w * (size_t)g_dfd_h * 3
+                           : (size_t)g_app.video_width
+                             * (size_t)g_app.video_height * 3)
                   / 1048576.0 : 0;
             double sc_mb = sc_alloc * (double)vq_yuv_bytes / 1048576.0;
             double arena_mb = g_app.av1_dec
@@ -8394,6 +9656,7 @@ static void bt_tl_rollup_flush(int final) {
             stat_emit("[MEM] heap=%.0fMB(%ldblk) | av1: inst=%ld(%.0f) "
                       "gridL=%ld(%.0f)+idle%d(%.1f) gh=%lld ga=%lld "
                       "buf3L=%ld(%.0f) idle=%d bh=%lld ba=%lld scr=%.1f "
+                      "ecmaps=%.1f(%ld)+pool%d "
                       "| vq: ring=%.0f(%d/%d) holds=%d "
                       "bgra=%.0f "
                       "stage=%.1f sc=%.1f(%d) arena=%.1f(%d) "
@@ -8410,6 +9673,10 @@ static void bt_tl_rollup_flush(int final) {
                       av1_buf3_mb, bpool,
                       (long long)av1dec_buf3_pool_hits(),
                       (long long)av1dec_buf3_allocs(), av1_scr_mb,
+                      g_app.av1_dec
+                          ? av1dec_ecmaps_live_bytes() / 1048576.0 : 0.0,
+                      g_app.av1_dec ? av1dec_ecmaps_live_n() : 0,
+                      g_app.av1_dec ? av1ff_ecmap_pool_count() : 0,
                       ring_mb, vq_yuv_alloc_n, vq_cap, vq_count, bgra_mb, stage_mb, sc_mb, sc_alloc,
                       arena_mb, av1_rt_arena_pool_count(),
                       lfpack_mb, av1_lfpack_pool_count(),
@@ -8436,6 +9703,319 @@ static void bt_tl_rollup_flush(int final) {
     bt_tl.drops_base = bt_late_drops;
     bt_tl.snaps_base = bt_tl.snap_events;
 }
+
+/* ================================================================== *
+ * ---- v1.0.6: the 3-second RAM census (DEV LANES ONLY) ---           *
+ * (the field ask, verbatim: "make if so every 3 seconds it records    *
+ * the exact ram usage of the app and exactly what is using ram in     *
+ * the log")                                                          *
+ * THE DEV/PUBLIC SPLIT (the standing direction: public and dev are    *
+ * two separate things). The census is DEV-ONLY: build_lin_v106.sh     *
+ * defines -DBRAN_RAMLOG for every dev lane (rig / rig_zd / ship);     *
+ * the public build never defines it, and port_v106_pub.py strips      *
+ * this whole block from the public tree -- the public exe records     *
+ * no [RAM]/[RAMBLK] lines and the public source text carries no       *
+ * mention of the census at all. The dev exe keeps the full 3s         *
+ * ledger for RAM audits.                                              *
+ *                                                                    *
+ * A dedicated lowest-priority thread wakes every 3000 ms and writes  *
+ * two lines to the stats log (stat_emit -> bran_stats.log next to    *
+ * the exe -- every BRAN_RAMLOG lane, never the public build):         *
+ *                                                                    *
+ *   [RAM] ws=..MB priv=..MB peak=..MB faults=N | mode=ring            *
+ *         pcm=..MB front=..MB wave=..MB srcwin=..MB bgbytes=..MB      *
+ *         mp4map=..MB av1=..MB art=..MB bgcanvas=..MB bgcache=..MB    *
+ *         lane=gdi|d2d | heap=..MB(Nblk) gdi=N user=N                *
+ *   [RAMBLK] top10 KB: k1 k2 ... k10                                 *
+ *                                                                    *
+ * WHAT each field is:                                                 *
+ *   ws      WorkingSetSize -- every resident page of the process      *
+ *           (image + heaps + stacks + mapped views); the largest of  *
+ *           the three numbers.                                        *
+ *   priv    PrivateUsage -- the private COMMIT charge; Task Manager's *
+ *           Details-tab "Commit size".                                *
+ *   peak    PeakWorkingSetSize -- the session's high-water mark.       *
+ *   mode    the live audio lane: stream (MP3 ring), ring (AAC/Opus    *
+ *           ring), retain (linear held PCM), none (no audio).         *
+ *   pcm     the audio PCM allocation: the ring capacity (2^20         *
+ *           samples x channels x 2B) or the retained linear capacity. *
+ *   front   the decoded frontier's PCM (audio_sample_count).          *
+ *   wave    the 16 waveOut feed buffers (wave_buf_size each).         *
+ *   srcwin  the streaming MP3 source span: the VFS view bytes, or     *
+ *           the current sliding file window (file-backed: resident   *
+ *           in ws but free to the OS; span capped by BRAN_MP3_WIN_MB). *
+ *   bgbytes the retained MP3 path's whole-file byte image held by the  *
+ *           bg decoder (bounded by the 4MB retention cap; 0 on the    *
+ *           ring lane).                                               *
+ *   mp4map  the MP4/MKV file mapping (audio-in-video sessions;        *
+ *           file-backed).                                            *
+ *   av1     the AV1 decoder pools (inst + grids + buf3 + scratch +    *
+ *           arena + lfpack) while a video session is live.            *
+ *   art     the album-art HBITMAP's pixel bytes (GetObject probe).    *
+ *   bgcanvas the GDI backbuffer canvas's pixel bytes (the window-sized  *
+ *           surface, GetObject probe).                                *
+ *   bgcache the gradient cache's canvas bytes (GetObject probe).      *
+ *           BOTH bgcanvas/bgcache are GDI POOL surfaces (DDBs):       *
+ *           their bytes live in the GDI session pool, NOT in the      *
+ *           process -- since the v1.0.6 RAM round moved the cache     *
+ *           from a CreateDIBSection (17.8MB in-process at a           *
+ *           2880x1620 client) to a DDB, the process's ws/priv drop   *
+ *           by the full canvas ON WINDOWS. (Under wine DDBs are      *
+ *           emulated in-process, so the wine ws keeps them -- the    *
+ *           wine numbers still prove the lane, not the pool.)        *
+ *   lane    the paint backend this session actually runs: "gdi" (the  *
+ *           audio-session default since the RAM round -- the whole   *
+ *           d2d1/dwrite/d3d11/driver stack never loads, ~25-35MB of  *
+ *           private memory Windows would otherwise keep resident)    *
+ *           or "d2d" (a video-capable file armed the session, or      *
+ *           BRAN_RENDERER=d2d forced it).                            *
+ *   heap    the malloc ground truth: every live block of every        *
+ *           process heap, summed (HeapWalk). NOTE: the big PCM        *
+ *           allocations (the ring / retained linear buffer, 4MB-class) *
+ *           ride the CRT's big-block lane OUTSIDE the walked heaps     *
+ *           -- the same fact the sealed [MEMBIG] census recorded --   *
+ *           so they are named by pcm= instead of appearing in heap=/   *
+ *           [RAMBLK]. Everything else big shows in the top list.      *
+ *   gdi/user  GetGuiResources object counts.                          *
+ *   [RAMBLK] the ten largest heap blocks in KB -- with the [RAM]       *
+ *           ledger this answers "exactly what is using RAM" line by  *
+ *           line (the bg canvas, the wave feeds, the map/tag blocks).  *
+ *           In Z_DEBUG rigs the 10 s [MEM] census still adds the       *
+ *           [MEMSITE] call-site ledger (bat_report) on top.            *
+ *                                                                    *
+ * COST: one GetProcessMemoryInfo + one HeapWalk + two stat lines every *
+ * 3 s (sub-millisecond; the 10 s [MEM] census already runs the same   *
+ * walk on this class of heap). BRAN_RAMLOG=0 disables the lane (the  *
+ * A/B escape hatch; default ON). The thread never touches the UI     *
+ * lane, the paint pipeline or any decode path -- zero visual impact.  *
+ * All g_app reads are report-only snapshots (the same discipline the  *
+ * 2 Hz telem sampler and the [MEM] census already use).               *
+ * NOTE (the wine lane): wine 5.0.3's PSAPI fills the BASE counters    *
+ * but not the _EX PrivateUsage tail (priv=0 there -- the sealed       *
+ * [ROLLUP2] shows the same priv=0 under wine); on real Windows      *
+ * every field is exact. ws under wine also carries the wine runtime  *
+ * itself (~55MB) -- the FIELD box's Task Manager is the final        *
+ * arbiter, as in every round.                                          *
+ * ------------------------------------------------------------------ */
+#endif /* BRAN_TELEM (the LOG2 block) */
+#endif /* BRAN_TELEM (the outer block) -- r45: the RAMLOG region below
+        * compiles in EVERY lane, stubs included; it was nested here and
+        * the tree could not link without BRAN_TELEM */
+double bp_bg_cache_bytes(void);   /* r45: hoisted with the census */
+#ifdef BRAN_RAMLOG
+static HANDLE g_ramlog_thread = NULL;
+static HANDLE g_ramlog_quit = NULL;    /* manual-reset: instant join */
+static HBITMAP g_back_bm;   /* fwd: the GDI backbuffer canvas (defined
+                             * below with the paint lane globals; a
+                             * tentative definition -- C11 6.9.2) */
+
+static void ramlog_census(void)
+{
+    /* ---- the exact process numbers (PSAPI) ---- *
+     * The EX struct is requested; the BASE counters (ws/peak/faults)
+     * are valid whenever the call succeeds at all, so only the       *
+     * _EX-only PrivateUsage tail is gated on the returned cb. */
+    double ws_mb = 0, priv_mb = 0, peak_mb = 0;
+    unsigned long faults = 0;
+    PROCESS_MEMORY_COUNTERS_EX pmcx;
+    pmcx.cb = sizeof pmcx;
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             (PROCESS_MEMORY_COUNTERS *)&pmcx,
+                             sizeof pmcx)) {
+        ws_mb   = (double)pmcx.WorkingSetSize / 1048576.0;
+        peak_mb = (double)pmcx.PeakWorkingSetSize / 1048576.0;
+        faults  = pmcx.PageFaultCount;
+        if (pmcx.cb >= sizeof(PROCESS_MEMORY_COUNTERS_EX))
+            priv_mb = (double)pmcx.PrivateUsage / 1048576.0;
+    }
+    /* ---- the heap ground truth + the top blocks ---- */
+    double heap_b = 0; long nblk = 0;
+    size_t top[10]; memset(top, 0, sizeof top);
+    {
+        HANDLE heaps[64];
+        int nh = GetProcessHeaps(64, heaps);
+        int h, k;
+        for (h = 0; h < nh; h++) {
+            PROCESS_HEAP_ENTRY ent;
+            memset(&ent, 0, sizeof ent);
+            if (!HeapLock(heaps[h])) continue;
+            while (HeapWalk(heaps[h], &ent)) {
+                if (ent.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+                    heap_b += (double)ent.cbData;
+                    nblk++;
+                    if (ent.cbData > top[9]) {
+                        top[9] = ent.cbData;
+                        for (k = 9; k > 0 && top[k] > top[k-1]; k--) {
+                            size_t t = top[k]; top[k] = top[k-1];
+                            top[k-1] = t;
+                        }
+                    }
+                }
+            }
+            HeapUnlock(heaps[h]);
+        }
+    }
+    /* ---- the named lane ledger (what is using RAM) ---- */
+    const char *mode = "none";
+    double pcm_mb = 0, front_mb = 0, wave_mb = 0;
+    double srcwin_mb = 0, bgbytes_mb = 0, mp4map_mb = 0, av1_mb = 0;
+    double art_mb = 0, bgcanvas_mb = 0;
+    /* the MP3/WAV/Opus lanes mark the session by g_app.type (the      *
+     * audio_supported flag is the MP4-lane concept -- the classic     *
+     * arms never set it); the guard mirrors the 15044-class tests.     */
+    if (g_app.type != MEDIA_NONE && g_app.audio_channels > 0) {
+        if (g_app.type == MEDIA_MP3 && g_app.mp3_streaming) mode = "stream";
+        else if (g_app.audio_ring) mode = "ring";
+        else mode = "retain";
+        pcm_mb = g_app.audio_ring
+            ? ((double)g_app.audio_ring_mask + 1.0)
+              * (double)g_app.audio_channels * 2 / 1048576.0
+            : ((double)(g_app.aac_bg_capacity > 0
+                        ? g_app.aac_bg_capacity : g_app.total_samples)
+               * (double)g_app.audio_channels * 2 / 1048576.0);
+        front_mb = (double)g_app.audio_sample_count
+            * (double)g_app.audio_channels * 2 / 1048576.0;
+    }
+    wave_mb = 16.0 * (double)g_app.wave_buf_size / 1048576.0;
+    if (g_app.mp3_src) {
+        /* the streaming source: the borrowed VFS view, or the current
+         * sliding file window (the bg/audio thread slides it; a torn
+         * size_t read is impossible on x64 and the value is report-only) */
+        if (g_app.mp3_src->vfs)
+            srcwin_mb = (double)g_app.mp3_src->size / 1048576.0;
+        else
+            srcwin_mb = (double)g_app.mp3_src->win_len / 1048576.0;
+    }
+    if (g_app.mp3_bg && !g_app.mp3_bg->data_borrowed)
+        bgbytes_mb = (double)g_app.mp3_bg->size / 1048576.0;
+    if (g_app.mp4_data)
+        mp4map_mb = (double)g_app.mp4_map_size / 1048576.0;
+    if (g_app.av1_dec)
+        av1_mb = (av1dec_inst_n() * (double)av1dec_t_size()
+                  + av1dec_grid_live_bytes()
+                  + av1dec_buf3_live_bytes()
+                  + av1dec_scratch_bytes()
+                  + av1dec_ecmaps_live_bytes()
+                  + av1_rt_arena_pool_bytes()
+                  + av1_lfpack_pool_bytes()) / 1048576.0;
+    {
+        /* the window-scaled GDI surfaces, probed by header (GetObject on
+         * an HBITMAP reads stored metadata -- no DC, no draw path, safe
+         * from this thread while the UI lane paints) */
+        BITMAP bm;
+        if (g_app.hbm_art && GetObjectW(g_app.hbm_art, sizeof bm, &bm)
+            == sizeof bm)
+            art_mb = ((double)abs(bm.bmWidth) * (double)abs(bm.bmHeight)
+                      * (double)(bm.bmBitsPixel ? bm.bmBitsPixel : 32))
+                     / 1048576.0;
+        if (g_back_bm && GetObjectW(g_back_bm, sizeof bm, &bm) == sizeof bm)
+            bgcanvas_mb = ((double)abs(bm.bmWidth) * (double)abs(bm.bmHeight)
+                           * (double)(bm.bmBitsPixel ? bm.bmBitsPixel : 32))
+                          / 1048576.0;
+    }
+    /* the v1.0.6 lane marker + the gradient-cache ledger: the field
+     * log names the backend (d2d: the D2D stack is loaded and the
+     * paint lane is D2D; gdi: the audio-session default, the stack
+     * never loaded) and the cache split's own bytes (bgcache: the
+     * g_bg DIB pixel bytes -- full-window pre-split, table+patch
+     * after) -- so the round's two headline cuts read line by line. */
+    stat_emit("[RAM] ws=%.2fMB priv=%.2fMB peak=%.2fMB faults=%lu | "
+              "mode=%s pcm=%.2fMB front=%.2fMB wave=%.2fMB srcwin=%.2fMB "
+              "bgbytes=%.2fMB mp4map=%.2fMB av1=%.1fMB art=%.1fMB "
+              "bgcanvas=%.1fMB bgcache=%.1fMB lane=%s dispfit=%dx%d | "
+              "heap=%.2fMB(%ldblk) gdi=%ld user=%ld | live: "
+              "grid=%ldMB(%ld) buf3=%ldMB ec=%ldMB(%ld) "
+              "arena=%ldMB lf=%ldMB scr=%ldMB inst=%ldn",
+              ws_mb, priv_mb, peak_mb, faults,
+              mode, pcm_mb, front_mb, wave_mb, srcwin_mb, bgbytes_mb,
+              mp4map_mb, av1_mb, art_mb, bgcanvas_mb,
+              bp_bg_cache_bytes() / 1048576.0,
+              (g_d2d_on == 1) ? "d2d" : "gdi",
+              df_on ? df_w : 0, df_on ? df_h : 0,
+              heap_b / 1048576.0,
+              nblk,
+              (long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+              (long)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+              /* THE R20 LIVE CENSUS ON THE [RAM] CADENCE (every 3s,
+               * wine and field alike -- the ROLLUP2 carrier proved
+               * unreliable under wine's stalled clock): the same
+               * components the live-bytes backstop feeds, so the
+               * next field log names the riding pool line by line
+               * (the 2.3GB S4 ride's anatomy stays readable at
+               * every census tick). */
+              av1dec_grid_live_bytes() >> 20,
+              (long)av1dec_grid_live_n(),
+              av1dec_buf3_live_bytes() >> 20,
+              av1dec_ecmaps_live_bytes() >> 20,
+              (long)av1dec_ecmaps_live_n(),
+              av1_rt_arena_pool_bytes() >> 20,
+              av1_lfpack_pool_bytes() >> 20,
+              av1dec_scratch_bytes() >> 20,
+              (long)av1dec_inst_n());
+    stat_emit("[RAMBLK] top10 KB: %zu %zu %zu %zu %zu %zu %zu %zu %zu %zu",
+              top[0]/1024, top[1]/1024, top[2]/1024, top[3]/1024,
+              top[4]/1024, top[5]/1024, top[6]/1024, top[7]/1024,
+              top[8]/1024, top[9]/1024);
+}
+
+static DWORD WINAPI ramlog_threadproc(void *p)
+{
+    (void)p;
+#ifdef BRAN_TELEM
+    bp_thread_named("ramlog");
+#endif
+    /* first line at t+3s, then every 3s -- the cadence the field asked
+     * for ("every 3 seconds it records"). The event wakes the thread
+     * instantly at shutdown; WAIT_TIMEOUT is the 3 s tick. */
+    while (WaitForSingleObject(g_ramlog_quit, 3000) == WAIT_TIMEOUT)
+        ramlog_census();
+    return 0;
+}
+
+static void ramlog_start(void)
+{
+    if (g_ramlog_thread) return;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("BRAN_RAMLOG");
+        on = (e && *e && !strcmp(e, "0")) ? 0 : 1;
+    }
+    if (!on) return;
+    g_ramlog_quit = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!g_ramlog_quit) return;
+    g_ramlog_thread = CreateThread(NULL, 0, ramlog_threadproc, NULL, 0, NULL);
+    if (g_ramlog_thread) {
+        SetThreadPriority(g_ramlog_thread, THREAD_PRIORITY_LOWEST);
+    } else {
+        CloseHandle(g_ramlog_quit);
+        g_ramlog_quit = NULL;
+    }
+}
+
+static void ramlog_stop(void)
+{
+    if (g_ramlog_quit) SetEvent(g_ramlog_quit);
+    if (g_ramlog_thread) {
+        WaitForSingleObject(g_ramlog_thread, 2000);
+        CloseHandle(g_ramlog_thread);
+        g_ramlog_thread = NULL;
+    }
+    if (g_ramlog_quit) {
+        CloseHandle(g_ramlog_quit);
+        g_ramlog_quit = NULL;
+    }
+}
+
+#else
+/* No -DBRAN_RAMLOG (any lane without it, the public build included):
+ * the census does not exist here -- no thread, no [RAM] lines. The
+ * stubs keep the two call sites (WinMain / WM_DESTROY) compiling. */
+#define ramlog_census()  ((void)0)
+#define ramlog_start()   ((void)0)
+#define ramlog_stop()    ((void)0)
+#endif /* BRAN_RAMLOG */
+#ifdef BRAN_TELEM   /* the outer block resumes */
+#ifdef BRAN_TELEM   /* ... and the LOG2 block inside it */
 
 /* per-pass hook (video thread, after the present step). ds = live
  * on-screen desync (audio clock - pts of the LAST PAINTED frame);
@@ -8539,6 +10119,24 @@ static void bt_tl_stall_hook(double gap_ms, int after_sample) {
                   : "STARVE (clock ran, nothing painted)",
               bt_tl.snap_disp, bt_tl.snap_vq,
               bt_tl.snap_ld);
+    /* THE R28 STARVE WITNESS: a starve (clock ran, nothing painted)
+     * is the one moment the whole foundry pipeline state matters --
+     * the r27 S4 field log showed 1.5s starves with the CPU 3-8%
+     * IDLE (nothing decoding) between snaps, and the post-mortem had
+     * only the effect, never the cause. stat_emit lines land in
+     * bran_stats.log which is appended LIVE (unlike the ZLOG file,
+     * which only flushes on a clean close -- the reason the old
+     * hang probes were useless). The census carries the cursors,
+     * lock states, per-lane heartbeats, the decode stage probe and
+     * every non-idle node with its state, gated-duration and gate
+     * writers' states -- enough to name the stuck stage from the
+     * field log alone. */
+    if (!hold && g_app.type == MEDIA_MP4 && g_app.av1_dec) {
+        extern int av1ff_dbg_state(char *buf, int cap);
+        char sb[4096];
+        if (av1ff_dbg_state(sb, sizeof sb) > 0)
+            stat_emit("[STARVE-WITNESS] %s", sb);
+    }
 }
 
 /* jtr_mark's >= 100ms gap -> [FREEZE] line + run-total accounting.
@@ -8567,12 +10165,24 @@ static void bt_tl_freeze_hook(double gap_ms, int after_sample) {
     int vq_now = vq_count;   /* live: snapshot lags up to one pass */
     int cause;
     const char *cause_s;
-    if (vq_now >= 2) {
+    /* CLASSIFIER FIX (this round): the old order tested vq>=2 FIRST,
+     * but under the foundry's deep node runway the ring routinely
+     * holds FUTURE frames (banked past the clock) while the frame
+     * the clock actually WANTS straggles behind dozens of
+     * in-flight nodes -- the on-box 4K log showed exactly that shape
+     * (lagc=48f, vq=2) mislabeled "present-stall: frames WERE
+     * queued" five times in the top-8 freezes. Completion straggle
+     * (lagc >= 2) now outranks the queue-depth test: it is the
+     * decode-behind signature whenever the due frame has not
+     * closed, whatever else sits in the ring. A TRUE present-side
+     * stall (completions keeping up, frames due, clock/paint
+     * stalled) keeps the vq>=2 label. */
+    if (bt_tl.snap_lagc >= 2) {
+        cause = 1;
+        cause_s = "decode-behind: completions straggling, due frame not closed (decode-bound)";
+    } else if (vq_now >= 2) {
         cause = 2;
         cause_s = "present-stall: frames WERE queued (clock/paint side)";
-    } else if (bt_tl.snap_lagc >= 2) {
-        cause = 1;
-        cause_s = "decode-behind: completions straggling, queue EMPTY (decode-bound)";
     } else if (bt_tl.snap_lag >= 2) {
         cause = 1;
         cause_s = "decode-behind: SUBMIT frontier behind too (deep decode stall)";
@@ -8643,13 +10253,30 @@ static void bt_tl_avsync_eof(void) {
     double overrun = wall - content;
     int n = bt_fr_n > BT_FRAMES ? BT_FRAMES : bt_fr_n;
     double sustained = n ? bt_fr_wall_all / n : 0;
+    /* BUDGET FIX (this round): the old "budget" was content*1000/n --
+     * total track duration over the frames decoded SO FAR, which is
+     * meaningless on a mid-file quit (a 181s track at 718 decoded
+     * frames printed "budget 252.7ms" on a 25fps file and read like
+     * a broken rate). The honest per-frame budget is the TRACK's
+     * own: video duration / sample count. Fallback to the old
+     * expression only when the track numbers are unavailable. */
+    double budget = 0;
+    if (g_app.video_track && g_app.video_track->sample_count > 0) {
+        double dur_ms = g_app.video_track->duration_sec > 0
+            ? g_app.video_track->duration_sec * 1000.0 : 0;
+        if (dur_ms <= 0 && g_app.video_track->timescale > 0)
+            dur_ms = (double)g_app.video_track->duration * 1000.0
+                     / (double)g_app.video_track->timescale;
+        if (dur_ms > 0)
+            budget = dur_ms / (double)g_app.video_track->sample_count;
+    }
+    if (budget <= 0 && content > 0 && n > 0)
+        budget = content * 1000.0 / (double)n;
     double tail = bt_tl.audio_end ?
         (double)(bt_tl.video_end - bt_tl.audio_end) / 1000.0 : 0;
     stat_emit("[AVSYNC] wall=%.1fs content=%.1fs overrun=%+.1fs "
               "sustained=%.1fms/f (budget %.1f)",
-              wall, content, overrun, sustained,
-              content > 0 ? content * 1000.0 /
-                  (n > 0 ? n : 1) : 0.0);
+              wall, content, overrun, sustained, budget);
     stat_emit("[AVSYNC+] desync final=%.0fms worst=+%.0fms@t=%.0fs "
               "best=%.0fms mean=%.0fms | tail(video after audio)=%.1fs",
               bt_tl.run_ds_n ? bt_tl.ds_sum / bt_tl.run_ds_n : 0,
@@ -8772,21 +10399,32 @@ static double telem_frame(int sample, double wall) {
     /* LOG2: window record for the 10s [ROLLUP] */
     if (bt_tl.n < BT_ROLL_N) bt_tl.w[bt_tl.n++] = work;
     /* tile-serialization factor = tp1_sum / tp1_max (>1 when
-     * the entropy phase is serialized across tiles; t>1 only). */
+     * the entropy phase is serialized across tiles; t>1 only).
+     * THE ELEVENTH ROUND adds tpw= -- the HONEST factor: the p1
+     * phase WALL (first ticket handout -> last tile done, summed
+     * over the sample's chain-serialized units) divided by the
+     * LONGEST single tile. tpw=1.0 means the tiles ran fully wide;
+     * tpw=N (the tile count) means fully serial. (The old tp= is
+     * sum/max, which reads ~N for EQUAL tiles whether they ran
+     * serial or parallel -- it could not distinguish the field's
+     * serial entropy from healthy parallel decode; tpw can, and
+     * the next field log will show which one the box is doing.) */
     double tser = (meta[10] > 0) ? (double)meta[9] / (double)meta[10] : 0.0;
+    double tpw = (meta[10] > 0) ? (double)meta[11] / (double)meta[10] : 0.0;
     /* enriched [DECODE] line: stage split + symbols + machine state.
  * adds: est= mfmv estimation, tp= tile serialization, and
      * the coef/mv census (eob scan positions / nonzeros / mvstack
      * calls) -- the oracle-grade anatomy, on-box, per frame. */
     stat_emit("[DECODE+] f=%d work=%.2fms%s lat=%.2fms | "
               "c/e/g/r/lf/p/o=%.1f/%.1f/%.1f/"
-              "%.1f/%.1f/%.1f/%.1f est=%.1f tp=%.1f sym=%lldk "
+              "%.1f/%.1f/%.1f/%.1f est=%.1f tp=%.1f tpw=%.2f "
+              "sym=%lldk "
               "eob=%lldk nz=%lldk mv=%lldk t=%d u=%d "
               "ghz=%.2f ld=%d%%",
               sample, work, work >= 50.0 ? " LONG" : "", wall,
               ms[BT_CHAIN], ms[BT_P1], ms[BT_GATE], ms[BT_RECON],
               ms[BT_DEBLOCK] + ms[BT_CDEF] + ms[BT_LR],
-              ms[BT_PIX], ms[BT_EMIT], ms[BT_EST], tser,
+              ms[BT_PIX], ms[BT_EMIT], ms[BT_EST], tser, tpw,
               (long long)(meta[0] / 1000),
               (long long)(meta[6] / 1000),
               (long long)(meta[7] / 1000),
@@ -8808,14 +10446,14 @@ static double telem_frame(int sample, double wall) {
                 1e6 * ms[BT_P1] / (double)meta[6] : 0;
             stat_emit("[HEAVY] f=%d work=%.1fms nodes=%d tiles=%d | "
                       "chain=%.1f est=%.1f p1=%.1f (tile sum/max="
-                      "%.1f/%.1f ser=%.2f) gate=%.1f recon=%.1f "
+                      "%.1f/%.1f ser=%.2f tpw=%.2f) gate=%.1f recon=%.1f "
                       "lf=%.1f cdef=%.1f lr=%.1f pix=%.1f emit=%.1f "
                       "wrap=%.1f | sym=%lld eob=%lld nz=%lld mv=%lld "
                       "| %.2fus/sym %.0fns/eobpos | ghz=%.2f ld=%d%%",
                       sample, work, (int)meta[3], (int)meta[4],
                       ms[BT_CHAIN], ms[BT_EST], ms[BT_P1],
                       (double)meta[9] / 1000.0, (double)meta[10] / 1000.0,
-                      tser,
+                      tser, tpw,
                       ms[BT_GATE], ms[BT_RECON], ms[BT_DEBLOCK],
                       ms[BT_CDEF], ms[BT_LR], ms[BT_PIX], ms[BT_EMIT],
                       ms[BT_WRAP],
@@ -9237,6 +10875,23 @@ static void telem_report(void) {
                                   __ATOMIC_RELAXED) / 1000.0,
                   __atomic_load_n(&g_av1_bt.lane_busy_us[3],
                                   __ATOMIC_RELAXED) / 1000.0);
+        /* [CPUBURST] run rollup: the sampler's non-video burst
+         * census (the "random 14% jumps" hunt) -- which named
+         * thread topped the most burst windows this session. */
+        if (bp_burst_n > 0) {
+            char bb[512]; int bo = 0;
+            bo += _snprintf(bb + bo, sizeof bb - bo,
+                           "[TELEM] CPUBURST windows=%ld tops:",
+                           (long)bp_burst_n);
+            for (int s2 = 0; s2 < BP_TN_MAX && bo < 440; s2++) {
+                LONG w = __atomic_load_n(&bp_burst_top[s2],
+                                         __ATOMIC_RELAXED);
+                if (w > 0 && bp_tn[s2].tid != 0)
+                    bo += _snprintf(bb + bo, sizeof bb - bo,
+                                    " %s(%ld)", bp_tn[s2].name, w);
+            }
+            stat_emit("%s", bb);
+        }
     }
 
     /* ---- ranked hints: what to improve, by measured share ------- */
@@ -9328,6 +10983,23 @@ static void telem_report(void) {}
  *                    timeBeginPeriod); 0 on older boxes / wine. */
 static DWORD g_ui_tid = 0;
 static int   g_perf_guard_ok = 0;
+
+/* ---- (r25) THE UI-HANG WATCHDOG IS REMOVED ------------------------
+ * The r23 instrument (a watchdog thread that suspended the frozen
+ * UI thread and stack-walked it into [UIHANG] lines) never produced
+ * a single usable field diagnosis: the player writes bran_stats.log
+ * only on a CLEAN close, and a force-close after a hang takes the
+ * log with it -- the user's verdict, and the directive this round.
+ * The machinery (SuspendThread on the UI thread from a bystander
+ * thread) was its own risk.  The freeze itself is fixed at the root
+ * this round (the foundry's evq-full lane spin deadlocking every
+ * join under g_life_lock -- av1_foundry.c's ff_evq_push), so the
+ * instrument is retired rather than extended. */
+/* r24 fwd decls retained (the video thread's phase telemetry still
+ * uses them; the real initializers sit at the definition). */
+static volatile int g_vt_decode_idx, g_vt_disp;
+static volatile int g_vid_phase;
+const char *vid_phase_name(int p);
 
 /* ---- steady-lanes + audio-tail drain (replaces the 
  * citizenship ladder, which is DELETED on both sides -- see the
@@ -10378,6 +12050,33 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
                 av1dec_set_config(g_s247_gdec,
                                   g_app.video_track->codec_config,
                                   g_app.video_track->codec_config_size);
+            /* DFD GEOMETRY FIX: the grind twin must carry the session's
+             * decode-fit REQUEST. The state it captures + the player
+             * installs (av1ff_seek_state_install) carries
+             * PIXEL-DOMAIN slot metadata (ref_w / ref_h /
+             * ref_upscaled_w); without the request the twin's
+             * header parses wrote NATIVE dims (fit_req=0 clears the
+             * latch at every av1dfd_latch_refresh), the install
+             * memcpy'd them over the live bank's half-res planes,
+             * and every post-seek consumer diverged: MC bounds ran
+             * up to 4x past the planes (the "random noise until the
+             * next keyframe" + the seek-crash class) and SEF
+             * snapshots published native-dim entries over half-res
+             * planes (the 4-corner split + the chroma smear).
+             * Deterministic repro: scripts/dfd_repro_seek.c. The
+             * install's lane guard (st->fit_sh == co->fit_sh) is the
+             * backstop; this is the primary fix. av1dec_reset keeps
+             * the request for every later pass. */
+            if (g_dfd_on && g_s247_gdec)
+                av1dec_set_fit(g_s247_gdec, g_dfd_w, g_dfd_h);
+            /* DFD v10 (the fifteenth round): the grind twin's LANE
+             * must match the live pipeline's -- its captured seek
+             * state installs into the live slot bank, and a folded
+             * (fit-luma) grind against a v10 (native-luma) bank is
+             * the geometry-smear class after every seek. */
+            if (g_s247_gdec && g_app.av1_dec)
+                av1dec_set_v10(g_s247_gdec,
+                               av1dec_fit_lane(g_app.av1_dec) == 10);
         } else {
             av1dec_reset(g_s247_gdec);
             if (g_app.video_track && g_app.video_track->codec_config &&
@@ -10385,6 +12084,13 @@ static DWORD WINAPI S247GrindProc(LPVOID arg) {
                 av1dec_set_config(g_s247_gdec,
                                   g_app.video_track->codec_config,
                                   g_app.video_track->codec_config_size);
+            /* DFD v10: re-mirror the live lane every pass (the
+             * adaptive flip can land between two grinds; entropy-
+             * only keeps the slot bindings inert, but the alloc
+             * lane and any future pixel path must stay consistent) */
+            if (g_s247_gdec && g_app.av1_dec)
+                av1dec_set_v10(g_s247_gdec,
+                               av1dec_fit_lane(g_app.av1_dec) == 10);
         }
         av1dec_t *d = g_s247_gdec;
         if (!d) {
@@ -10969,6 +12675,9 @@ const char *vid_phase_name(int p) {
 }
 
 static DWORD WINAPI VideoThreadProc(LPVOID arg) {
+#ifdef BRAN_TELEM
+    bp_thread_named("video");
+#endif
     (void)arg;
     static int s241_full_ct = 0;     /* wedge probes */
     static int s241_fullsl_ct = 0;
@@ -11079,6 +12788,17 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
         }
         if (!env_cached) vq_yuv_want = 0;
     }
+    /* DFD lane check: the open-time arm assumed the YUV/hold collect
+     * lane. If the ring lane disagrees now (an env flip the open
+     * path did not see), disarm BEFORE any frame decodes at half
+     * geometry into a full-size RGB stage. */
+    if (g_dfd_on && (!vq_yuv_want || !g_app.av1_dec)) {
+        if (g_app.av1_dec) av1dec_set_fit(g_app.av1_dec, 0, 0);
+        g_dfd_on = 0;
+        g_dfd_w = g_dfd_h = 0;
+        stat_emit("%s", "[DFD] decode-fit disarmed (collect lane "
+                  "changed before start)");
+    }
     int vq_ok = vq_alloc(&vq_lead, vq_yuv_want);
     /* arm the display-order emission mapping for this
      * track -- the demuxer's disp_order/disp_rank pair plus the
@@ -11168,7 +12888,7 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
             int lfl = g_app.av1_dec ? av1ff_lf_thread_planned() : 0;
             stat_emit("[DECODE] start %s %dx%d vq_lead=%d vq_cap=%d "
                       "vq_fmt=%s cpus=%d cores=%d nw=%d(p%d) lflt=%d "
-                      "adapt=%d mmcss=%d perf=%d topo=%s rt=%s",
+                      "adapt=%d mmcss=%d perf=%d topo=%s rt=%s dfd=%s",
                       fn, g_app.video_width, g_app.video_height,
                       vq_lead, vq_cap, vq_yuv_mode ? "yuv" : "rgb",
                       cpus, bran_phys_cores(), nwv, pwv, lfl,
@@ -11176,7 +12896,19 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                           ? av1_tp_adapt_active() : 0,
                       mmcss_bound, g_perf_guard_ok,
                       av1_sched_topo_desc(),
-                      g_app.av1_dec ? av1_tp_split_desc() : "off");
+                      g_app.av1_dec ? av1_tp_split_desc() : "off",
+                      (g_dfd_on && g_app.av1_dec
+                       && av1dec_fit_active(g_app.av1_dec))
+                          ? (av1dec_fit_lane(g_app.av1_dec) == 4
+                             ? (av1ff_region_gated()
+                                ? "decode-fold(v4)+rgate"
+                                : "decode-fold(v4)")
+                             : (av1dec_fit_lane(g_app.av1_dec) == 7
+                                ? "decode-1080p(v7)"
+                                : (av1dec_fit_lane(g_app.av1_dec) == 6
+                                   ? "luma-fold-chroma-native(v6)"
+                                   : "decode-fit(v2/v3)")))
+                          : "native");
         }
         /* one line describing the steady-lanes policy (replaces
          * the whole tpmode: transition stream the ladder emitted). */
@@ -11216,26 +12948,83 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
     int64_t pf_clock = -1;          /* frozen clock for paused
                                      * prefetch passes */
     int pf_gen = -1;                /* seek_gen the freeze latched on */
+    /* r24 -- the wedge detector + recovery state (see the detector
+     * block at the loop top).  ff_wedge_pend: recover on the next
+     * resync pass; ff_wedge_hard: the pending recovery must take
+     * the DESTROY+CREATE reset (a soft av1dec_reset keeps the
+     * foundry binding -- useless against a wedged one); ff_wd_*:
+     * the detector's progress mirrors. */
+    int ff_wedge_pend = 0;
+    int ff_wedge_hard = 0;
+    int ff_wd_didx = -2, ff_wd_vqc = -2, ff_wd_painted = -2;
+    DWORD ff_wd_tick = GetTickCount();
+    /* the detector's budget: 35s by default (above every legitimate
+     * no-progress window -- the 10s sync watchdog, the 15s grind
+     * deadline, the 30s hold cap); BRAN_FFWEDGE_MS tunes it (the rig
+     * wedge-recovery test runs it at 8s; the field can tighten it if
+     * the census ever shows a false fire). */
+    static DWORD ff_wd_budget = 0;
+    if (!ff_wd_budget) {
+        const char *e = getenv("BRAN_FFWEDGE_MS");
+        DWORD v = e && *e ? (DWORD)atol(e) : 35000;
+        ff_wd_budget = v ? v : 35000;
+    }
     while (!g_app.video_thread_quit && g_app.is_playing) {
-        /* diag: 1Hz liveness probe (the rapid-seek slow-stop
-         * hunt): where the video loop sits. dbg-only. */
-        {
-            static DWORD s_vid_last = 0;
-            DWORD s_now = GetTickCount();
-            if (s_now - s_vid_last >= 1000) {
-                s_vid_last = s_now;
-                ZLOG("VID: alive tid=%lu idx=%d quit=%d playing=%d "
-                     "hold=%d",
-                     (unsigned long)GetCurrentThreadId(), decode_idx,
-                     (int)g_app.video_thread_quit,
-                     (int)g_app.is_playing,
-                     (int)g_app.clock_hold_active);
-            }
-            g_vt_decode_idx = decode_idx;   /* diag mirror */
-        }
+        /* (r28) the VID-alive 1Hz probe is removed with the audio
+         * thread's twins (ZLOG-only, never lands after a hang) */
+        g_vt_decode_idx = decode_idx;   /* diag mirror */
         int ff_full_sleep = 0;   /* submit-full backoff (bottom) */
         int pf_pass = 0;   /* this pass runs the paused prefetch
                             * (clock frozen at the pause snapshot) */
+        /* r24 -- THE VIDEO THREAD'S WEDGE DETECTOR.  The sync
+         * decode loops are bounded (av1dec.c), but THIS thread's
+         * foundry shape can also stall forever without ever calling
+         * them: a dependency-stuck ring bounces every
+         * av1dec_submit off AV1SUBMIT_FULL (or, once the latch is
+         * set elsewhere -- the open probe, the audio thread -- off
+         * AV1SUBMIT_WEDGED) with no collect events, forever, with
+         * the in-unit progress watchdog idle (no unit is running).
+         * The field's "shows the first frame and freezes; audio
+         * keeps playing" is exactly this state, and the user's next
+         * open/seek then hung the UI on the joins.
+         *
+         * PROGRESS here is broad on purpose: the decode frontier
+         * moving, the ring changing, or a frame painting all count
+         * (a healthy seek grind, hold, or catch-up always moves at
+         * least one of them; a wedged foundry moves NONE).  The
+         * 35s threshold sits above every legitimate budget -- the
+         * 10s sync watchdog, the 15s grind deadline, the 30s seek
+         * hold cap -- so only a fully-stopped foundry trips it.
+         * Fires at most once: the recovery recreates the decoder
+         * sequential (the latch), and a sequential decoder never
+         * re-arms the detector (ff_owner == 0). */
+        if (ff_wd_didx != decode_idx || ff_wd_vqc != vq_count
+            || ff_wd_painted != g_vt_painted || g_app.is_paused
+            || g_app.clock_hold_active) {
+            ff_wd_didx = decode_idx; ff_wd_vqc = vq_count;
+            ff_wd_painted = g_vt_painted;
+            ff_wd_tick = GetTickCount();
+        } else if (g_app.is_playing
+                   && g_app.av1_dec
+                   && av1dec_ff_owner(g_app.av1_dec)
+                   && g_app.type == MEDIA_MP4
+                   && g_app.video_track
+                   && decode_idx >= 0
+                   && decode_idx < (int)g_app.video_track->sample_count
+                   && GetTickCount() - ff_wd_tick > ff_wd_budget) {
+            av1dec_ff_wedge_mark("video submit-stall");
+            ff_wedge_pend = 1;
+            ff_wd_tick = GetTickCount();   /* one shot; re-arm for
+                                            * the recovery's own
+                                            * restart window */
+        }
+        /* the latch set elsewhere (the probe at open, the audio
+         * thread) must recover THIS decoder too: a foundry-bound
+         * decoder post-latch accepts no work at all (fail-fast in
+         * av1dec_decode_frame, WEDGED at submit). */
+        if (av1dec_ff_wedged() && g_app.av1_dec
+            && av1dec_ff_owner(g_app.av1_dec))
+            ff_wedge_pend = 1;
         quirksim_poll();   /* gate: the synthetic-rebase state
                             * machine (runs through the pause park --
                             * read_master_clock_sample does not) */
@@ -11698,6 +13487,44 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                          (int)s205_consumed_gen, (int)g_app.seek_gen,
                          ring_lo, ring_hi, (long long)clock_sample);
 #endif
+            /* r24 -- THE WEDGE RECOVERY.  The detector (loop top) or
+             * an AV1SUBMIT_WEDGED / latched-elsewhere sighting armed
+             * the pend; THIS pass performs the recovery: a HARD
+             * codec reset (destroy + create -- the recreated decoder
+             * is sequential because the latch made av1ff_enabled()
+             * answer 0) restarting the decode at the previous
+             * keyframe, ring flushed, clock UNTOUCHED (audio keeps
+             * playing; the existing catch-up + snap machinery
+             * manages any decode-side lag exactly like any other
+             * slow-decode box).  The soft reset is bypassed on
+             * purpose: av1dec_reset keeps the foundry binding, and
+             * the foundry is the thing that wedged.  Once per wedge:
+             * the fresh decoder is not foundry-bound, so the
+             * detector can never re-fire in this process. */
+            if (ff_wedge_pend) {
+                ff_wedge_pend = 0;
+                if (g_app.av1_dec && av1dec_ff_owner(g_app.av1_dec)
+                    && g_app.video_track) {
+                    int w_kf = (prev_kf >= 0) ? prev_kf : 0;
+                    int w_kf_rank = vq_rank_of_sample(w_kf);
+                    ff_wedge_hard = 1;
+                    act = VQ_SYNC_RESET;
+                    plan.start = w_kf_rank;
+                    plan.codec_reset = 1;
+                    plan.flush_ring = 1;
+                    plan.clock_snap = -1;   /* the clock never moves:
+                                             * this is a relock, not
+                                             * a seek */
+                    core.decode_idx = w_kf_rank;
+                    vq_catchup_arm(&core, w_kf_rank, disp);
+                    core.last_disp = disp;
+                    core.last_gen = (int)g_app.seek_gen;
+                    stat_emit("[FFWEDGE] video: foundry wedged -- "
+                              "hard codec reset at kf %d, "
+                              "single-thread decode lane (%s)",
+                              w_kf, av1dec_ff_wedge_census());
+                }
+            }
             /* freeze policy: the decision core asked for a clock
              * re-anchor (unaffordable seek grind / hopeless lag).
              * Re-anchor WITHOUT arming the exact-seek hold: the video
@@ -11840,8 +13667,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                      * refresh), so the zeroed bank is never read
                      * before rewritten. BRAN_HARD_RESET=1 keeps the
                      * destroy+create twin (A/B + the emergency
-                     * fallback). */
-                    if (g_app.av1_dec && soft_seek_reset()) {
+                     * fallback).  r24: the WEDGE RECOVERY also forces
+                     * the hard twin here -- a soft reset keeps the
+                     * foundry binding, and the foundry is what
+                     * wedged. */
+                    if (g_app.av1_dec && soft_seek_reset()
+                        && !ff_wedge_hard) {
                         av1dec_reset(g_app.av1_dec);
                         /* re-seed the sequence header (idempotent; the
                          * in-band-only case carries it solely in
@@ -11861,6 +13692,14 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                               g_app.video_track->codec_config_size);
                             av1ff_pretouch(g_app.video_width,
                                            g_app.video_height);
+                        /* a destroyed decoder lost the DFD request --
+                         * re-arm from the session's target (the
+                         * soft-reset path above keeps it by design) */
+                        if (g_dfd_on && g_app.av1_dec) {
+                            av1dec_set_fit(g_app.av1_dec,
+                                           g_dfd_w, g_dfd_h);
+                            av1dec_set_chroma_pt(g_app.av1_dec, 1);
+                        }
                         /* re-register the between-OBUs present hook
                          * on the fresh decoder (video thread). */
                         if (g_app.av1_dec)
@@ -11875,7 +13714,8 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                     QueryPerformanceCounter(&d1);
                     stat_emit("reset: codec %d -> %d %s=%.1fms",
                               decode_idx, plan.start,
-                              soft_seek_reset() ? "soft" : "destroy+create",
+                              (soft_seek_reset() && !ff_wedge_hard)
+                                  ? "soft" : "destroy+create",
                               (double)(d1.QuadPart - d0.QuadPart) * 1000.0 /
                                   (double)d_fq.QuadPart);
                     g_app.video_cur_idx = -1;
@@ -12444,10 +14284,30 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         vq_stage_yuv + vq_yuv_uoff,
                         vq_stage_yuv + vq_yuv_voff,
                         vq_yuv_ys, vq_yuv_cs,
-                        g_app.video_width, g_app.video_height,
+                        vq_ring_w > 0 ? vq_ring_w : g_app.video_width,
+                        vq_ring_h > 0 ? vq_ring_h : g_app.video_height,
                         &cv, &closed, &si, &nf, &wall, &ow, &oh);
                     if (!rv) break;
                     if (cv) {
+                        /* R20 DEBUG KNOB (default 0, rig-only): stall
+                         * the consumer so submits outrun collects and
+                         * the foundry's in-flight window opens on ANY
+                         * box -- the field's behind-real-time shape
+                         * (the 2.3GB S4 ride, the 20:08 log) cannot
+                         * form on a 2-core rig naturally. Delays the
+                         * collect loop here; the present valve goes
+                         * behind exactly like a slow glass. */
+                        {
+                            static int dbg_ms = -1;
+                            if (dbg_ms < 0) {
+                                const char *e =
+                                    getenv("BRAN_DBG_COLLECTMS");
+                                dbg_ms = (e && *e) ? atoi(e) : 0;
+                                if (dbg_ms < 0) dbg_ms = 0;
+                                if (dbg_ms > 500) dbg_ms = 500;
+                            }
+                            if (dbg_ms) Sleep(dbg_ms);
+                        }
                         ff_cv_any = 1; ff_yuv_w = ow; ff_yuv_h = oh;
                         av1dec_get_cc(g_app.av1_dec, &vq_staged_cc);
                         if (hld) {
@@ -12541,7 +14401,8 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         vq_stage_yuv + vq_yuv_uoff,
                         vq_stage_yuv + vq_yuv_voff,
                         vq_yuv_ys, vq_yuv_cs,
-                        g_app.video_width, g_app.video_height,
+                        vq_ring_w > 0 ? vq_ring_w : g_app.video_width,
+                        vq_ring_h > 0 ? vq_ring_h : g_app.video_height,
                         &cv, &closed, &si, &nf, &wall, &ow, &oh);
                     if (!rv) break;
                     if (cv) {
@@ -12603,9 +14464,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                 vq_push(vq_rank_of_sample(si));
                             } else {
                                 EnterCriticalSection(&g_app.video_lock);
-                                if (g_app.video_frame_rgb)
+                                if (g_app.video_frame_rgb) {
                                     memcpy(g_app.video_frame_rgb,
                                            vq_stage_ff, vq_bytes);
+                                    g_app.video_rgb_w = g_app.video_width;
+                                    g_app.video_rgb_h = g_app.video_height;
+                                }
                                 g_app.video_frame_serial++;
                                 LeaveCriticalSection(&g_app.video_lock);
                                 if (g_app.hwnd_main)
@@ -12638,6 +14502,285 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
              * simply vq_lead; the node ring self-bounds pyramid
              * sections via AV1SUBMIT_FULL + the 4ms backoff below. */
             int ff_lead = vq_lead;
+            /* DFD v6 (the seventh field report): the MEMORY-AWARE
+             * SUBMIT FRONTIER. The field's [RAM] census showed the
+             * v4-lane spiral: when decode falls behind, the submit
+             * frontier keeps the FULL lead in flight and every
+             * in-flight node pins its mi-grid (54B/cell -- ~28MB at
+             * 4K) plus its task/coeff arena; a 22-sample window of
+             * 2.5-node frames ran 30+ live grids -- av1= 505 ->
+             * 1764MB, priv -> 2978MB, ~1M soft faults, the freeze
+             * census accelerating through the session. The frontier's
+             * depth buys no decode throughput there (the chain is
+             * serial; the pyramid needs only ~2-3 samples of lead)
+             * -- it is pure ballast. CLAMP the lead to the in-flight
+             * memory budget (default 512MB; BRAN_FRONTMB overrides,
+             * =0 restores the unclamped shape). The clamp only binds
+             * where the per-sample footprint is big -- 4K-class
+             * geometry (1080p stays at the full lead: the estimate
+             * is ~20MB/sample there, above any budget) -- and the
+             * cushion semantics are untouched while decode can keep
+             * up: the ring banks at its own pace and the frontier
+             * never binds. */
+            {
+                static int front_mb = -2;
+                static int front_mb_fold = -2;
+                if (front_mb == -2) {
+                    const char *e = getenv("BRAN_FRONTMB");
+                    front_mb = (e && *e) ? atoi(e) : 512;
+                }
+                /* THE RUNWAY FIX (the fifteenth round): the folded DFD
+                 * family (fit_sh lanes 2/3/6/7 -- the decode grid is
+                 * the monitor's own rate) runs with a DEEPER in-flight
+                 * budget (1024MB, was 512). Why: the field's freeze
+                 * class is the monster drain -- the every-15-frame
+                 * pyramid bursts and the per-GOP keyframe spine run
+                 * 3-5 frame budgets each, and the old 512MB static
+                 * model (~96MB/sample at 4K, dominated by the FULL-RES
+                 * mi grids the symbol domain keeps) capped the lead at
+                 * 5, i.e. ~200ms of banked runway at 25fps -- a
+                 * 400ms-class monster drained it to zero and the
+                 * present gap showed as the lag spike (the round-13
+                 * field log's own FREEZE lines all read "decode-
+                 * behind(queue EMPTY)"). The deep lead is NOT ballast
+                 * while decode keeps up: the concurrent node set stays
+                 * ~9-15 (the chain is serial; the field's own [MEM]
+                 * census read gridL=9 at a full ring), so a healthy
+                 * 22-deep frontier pins ~400-500MB, UNDER the old
+                 * budget already. The ballast class the 512 clamp was
+                 * built for is the LAG posture (decode behind, the
+                 * in-flight window full of future nodes) -- and that
+                 * is exactly what the LIVE-BYTES BACKSTOP below sees
+                 * and clamps (live > budget -> lead 3), so the spiral
+                 * class stays dead at any static budget. The folded
+                 * family's own per-sample footprint is also quarter-
+                 * class (the buf3 triples are fit+coded geometry, no
+                 * lfpack traffic, the gate stage is gone). The native
+                 * identity lane (fit_lane 4) keeps 512 -- it is the
+                 * A/B reference, not the playback lane. */
+                /* THE SEVENTEENTH-ROUND MODEL REWRITE: the round-16
+                 * pack-down made the live set LEAD-INDEPENDENT (the
+                 * grids/maps/arenas/instance caches all return at the
+                 * node's reader-free READY transition -- the serial
+                 * chain bounds liveness, not the frontier depth; the
+                 * r17 rig measurements: Z 489MB at lead 11 vs 485MB
+                 * at lead 22, S4 557MB at lead 11 -- flat). The old
+                 * ~96MB/sample static model described the PRE-pack-
+                 * down retention shape and clamped the runway 22->11
+                 * for nothing. The model now charges the FLAT bank
+                 * once (the v10 native slot bank + the 3 live mi
+                 * grids + the exact-maps pool, ~200MB at 4K) plus a
+                 * small marginal per sample (the fit triple + the
+                 * arena share, ~12MB) -- at the 640MB folded budget
+                 * the static cap sits in the 30s and never binds a
+                 * healthy lead; the LIVE-BYTES BACKSTOP below is the
+                 * real governor (measured live > budget -> drain to
+                 * the pyramid minimum). The budget itself drops
+                 * 1024 -> 640MB: the measured healthy class is
+                 * 485-560MB, so 640 keeps the banked posture under
+                 * it with margin while the spiral class (a slow
+                 * collect convoy, a stalled present) still trips the
+                 * backstop ~400MB earlier than before. THE PT
+                 * ADJUSTMENT (same round, after the chroma
+                 * passthrough): the ring's held cfull triples add
+                 * ~6MB x lead (132MB at 22) on top of the decode
+                 * set -- the budget moves to 768 so a HEALTHY banked
+                 * pipeline (560 + 132 = 692) never trips the drain
+                 * (the oscillation class the r15 fix documented);
+                 * the spiral guard still fires at half the old
+                 * ceiling. BRAN_FRONTMB still pins BOTH budgets (=0
+                 * kills the whole mechanism). */
+                if (front_mb_fold == -2) {
+                    const char *e = getenv("BRAN_FRONTMB");
+                    /* an explicit BRAN_FRONTMB pins BOTH budgets (the
+                     * standing override/kill-switch semantics) */
+                    front_mb_fold = (e && *e) ? atoi(e) : 768;
+                }
+                int lane_q = g_app.av1_dec
+                    ? av1dec_fit_lane(g_app.av1_dec) : 0;
+                int fold_lane = (lane_q == 2 || lane_q == 3
+                                 || lane_q == 6 || lane_q == 7
+                                 || lane_q == 10) ? 1 : 0;
+                int fmb = fold_lane ? front_mb_fold : front_mb;
+                if (fmb > 0 && g_app.video_width > 0) {
+                    /* THE R17 POST-PACK-DOWN ESTIMATE (see the model
+                     * rewrite note above): a FLAT bank charge (the
+                     * slot bank + the live grids + the maps pool --
+                     * roughly w*h/16*54B/cell * 9, ~250MB at 4K,
+                     * matching the rig census) deducted from the
+                     * budget once, plus a small MARGINAL per sample
+                     * (the fit triple + the arena/scratch share at
+                     * the FIT geometry, ~4B/fit-pixel ~= 8MB at
+                     * 4K-on-1080p). The marginal divides the
+                     * remaining budget; at the 640MB folded budget
+                     * the static cap sits ~49 at 4K -- above any
+                     * natural lead, i.e. the clamp is intentionally
+                     * inert for the healthy class and the LIVE-BYTES
+                     * BACKSTOP below is the governor.
+                     *
+                     * THE R19 LANE-AWARE CHARGE: the r17 charge was
+                     * calibrated on the rig's v7-class live set and
+                     * applied to EVERY folded lane -- under the v10
+                     * tier (opt-in since r19) it is a 3-4x
+                     * UNDERCOUNT: the exactness holds the native-
+                     * luma slot bank + a ~23MB-at-4K per-instance
+                     * exact-map set + the native-triple caches, i.e.
+                     * the per-sample in-flight cost is NATIVE-CLASS
+                     * (~12B/pixel -- the retired ~96MB-at-4K static
+                     * model was right for THIS lane), and a
+                     * behind-real-time pipeline keeps the whole
+                     * window live at once: the field's 2-3GB class.
+                     * So the v10 lane charges the native flat bank +
+                     * the native per-sample and the static cap binds
+                     * UPFRONT (lead ~5 at the 768MB budget -- a
+                     * GB-scale window never forms); the folded v7
+                     * family keeps the light fit-geometry charge and
+                     * the deep lead (the round-14 posture the field
+                     * measured at 600-700MB end to end). */
+                    int v10q = (lane_q == 10);
+                    double flat_mb = v10q
+                        ? ((double)g_app.video_width
+                           * (double)g_app.video_height / 16.0
+                           * 54.0 * 9.0 / 1048576.0)
+                        : ((double)g_app.video_width
+                           * (double)g_app.video_height / 64.0
+                           * 54.0 * 9.0 / 1048576.0);
+                    double per_smp = v10q
+                        ? ((double)g_app.video_width
+                           * (double)g_app.video_height * 12.0
+                           / 1048576.0)
+                        : ((double)g_app.video_width
+                           * (double)g_app.video_height * 4.0
+                           / 4.0 / 1048576.0);
+                    double avail_mb = (double)fmb - flat_mb;
+                    int cap = (avail_mb > 16.0)
+                        ? (int)(avail_mb
+                                / (per_smp > 1.0 ? per_smp : 1.0))
+                        : (int)((double)fmb
+                                / (per_smp > 1.0 ? per_smp : 1.0));
+                    if (cap < 1) cap = 1;
+                    if (cap < ff_lead) {
+                        if (!g_dfd_front_reported) {
+                            g_dfd_front_reported = 1;
+                            stat_emit("[DFD] submit frontier clamped: "
+                                      "lead %d -> %d (in-flight budget "
+                                      "%dMB, %s charge: flat bank "
+                                      "~%.0fMB, ~%.1fMB/sample; "
+                                      "BRAN_FRONTMB overrides)",
+                                      ff_lead, cap, fmb,
+                                      v10q ? "v10-exact" : "folded",
+                                      flat_mb, per_smp);
+                            /* ROUND-15: keep the warm-start latch
+                             * honest -- it was armed at the NATURAL
+                             * lead (22) which the clamp can never
+                             * deliver (the submit frontier stops at
+                             * disp+lead), so every DFD session fell
+                             * to the 700ms hold bound instead of a
+                             * clean banked start. Track the EFFECTIVE
+                             * lead. */
+                            if (g_app.vq_warm_target > cap
+                                && !g_app.vq_warm_ok)
+                                g_app.vq_warm_target = cap;
+                        }
+                        ff_lead = cap;
+                    }
+                }
+                /* THE LIVE-BYTES BACKSTOP (the pipeline round): the
+                 * static per-sample estimate above cannot see
+                 * convoy-inflated liveness -- nodes that stay alive
+                 * far longer than the estimate assumes (fence waits,
+                 * a stalled collect, a slow present) pin their
+                 * triples + grids + arenas past any static model, and
+                 * the field's RAM spiral rode exactly that gap (the
+                 * census climbed 366 -> 1301MB with the clamp
+                 * "active"). Feed the REAL engine census into the
+                 * SAME budget: when live bytes exceed it, clamp the
+                 * lead to the pyramid minimum (2-3 samples -- the
+                 * chain is serial, the deep lead buys no throughput
+                 * there) until the pools drain. Restores itself as
+                 * the live set shrinks; the transitions print so the
+                 * field log names the mechanism. BRAN_FRONTMB=0
+                 * (the standing kill switch) disables this too. */
+                if (fmb > 0 && g_app.av1_dec) {
+                    /* ROUND-15 FIX: 64-bit budget math -- the folded
+                     * lane's 1024MB default made `bud * 2` overflow
+                     * Win32's 32-bit long (2GB = the sign bit), so
+                     * the backstop's FIRST branch compared live
+                     * against a NEGATIVE bound and clamped every
+                     * healthy pipeline to lead 2 (the wine run's
+                     * "engine live 128MB > budget 1024MB" nonsense
+                     * line). long long everywhere. */
+                    long long live_b =
+                        (long long)av1dec_buf3_live_bytes()
+                        + (long long)av1dec_grid_live_bytes()
+                        + (long long)av1dec_ecmaps_live_bytes()
+                        + (long long)av1_rt_arena_pool_bytes()
+                        + (long long)av1_lfpack_pool_bytes()
+                        + (long long)av1dec_scratch_bytes()
+                        + (long long)av1dec_inst_n()
+                          * (long long)av1dec_t_size();
+                    long long bud = (long long)fmb << 20;
+                    /* THE R20 HYSTERESIS LATCH: the r19 backstop
+                     * OSCILLATED on the field's behind-real-time
+                     * shape (the 20:08 S4 log: firings at engine
+                     * live 768MB then 1537MB while the pool rode
+                     * 2.0-2.36GB): restoring the natural lead on
+                     * every pass under budget refilled the window
+                     * instantly (the same log re-clamped 22->3
+                     * within 20ms twice), so the MEAN live set
+                     * stayed at the full-window class. The latch
+                     * now holds the clamp until the census really
+                     * drains (live < 55% of budget) before it
+                     * restores the natural lead ONCE -- the mean
+                     * tracks the drained state and the flicker
+                     * class dies. */
+                    static int ff_lead_nat = -1;
+                    static int bs_latched = 0;
+                    int lcap;
+                    if (live_b > bud * 2) lcap = 2;
+                    else if (live_b > bud) lcap = 3;
+                    else if (bs_latched
+                             && live_b < (bud * 11) / 20) {
+                        /* the real drain: release the latch and
+                         * restore the natural lead in ONE step */
+                        bs_latched = 0;
+                        if (ff_lead_nat > ff_lead)
+                            ff_lead = ff_lead_nat;
+                        lcap = ff_lead;
+                    }
+                    else lcap = ff_lead;
+                    if (lcap < ff_lead) {
+                        if (ff_lead_nat < ff_lead)
+                            ff_lead_nat = ff_lead;
+                        bs_latched = 1;
+                        static int last_lcap = -1;
+                        if (lcap != last_lcap) {
+                            last_lcap = lcap;
+                            /* THE R20 CENSUS BREAKDOWN: every firing
+                             * now names the dominant pool (the r19
+                             * message carried only the total -- the
+                             * 2.3GB ride's anatomy stayed unread
+                             * until this round). */
+                            stat_emit("[DFD] live frontier: lead %d "
+                                      "-> %d (engine live %ldMB > "
+                                      "budget %dMB; LATCHED to <55%%; "
+                                      "grid=%ldMB buf3=%ldMB ec=%ldMB "
+                                      "arena=%ldMB lf=%ldMB scr=%ldMB "
+                                      "inst=%ldn; drains itself)",
+                                      ff_lead, lcap,
+                                      live_b >> 20, fmb,
+                                      av1dec_grid_live_bytes() >> 20,
+                                      av1dec_buf3_live_bytes() >> 20,
+                                      av1dec_ecmaps_live_bytes() >> 20,
+                                      av1_rt_arena_pool_bytes() >> 20,
+                                      av1_lfpack_pool_bytes() >> 20,
+                                      av1dec_scratch_bytes() >> 20,
+                                      (long)av1dec_inst_n());
+                        }
+                        ff_lead = lcap;
+                    }
+                }
+            }
             /* under chase the clock is FROZEN (audio
              * paused by the state machine), so the disp-anchored
              * lead would cap the frontier at the pause point and
@@ -12880,8 +15023,11 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                         } else {
                             EnterCriticalSection(&g_app.video_lock);
                             if (g_app.video_frame_rgb) {
-                                if (h264dec_decode_frame(g_app.h264_dec, vd, vsz, g_app.video_frame_rgb) == 0)
+                                if (h264dec_decode_frame(g_app.h264_dec, vd, vsz, g_app.video_frame_rgb) == 0) {
                                     got_frame = 1;
+                                    g_app.video_rgb_w = g_app.video_width;
+                                    g_app.video_rgb_h = g_app.video_height;
+                                }
                             }
                             g_app.video_frame_serial++;
                             LeaveCriticalSection(&g_app.video_lock);
@@ -12954,6 +15100,13 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                             int src = av1dec_decode_frame(
                                 g_app.av1_dec, vd, vsz, sync_dst);
                             if (sync_direct) {
+                                if (src == 0) {   /* record the decoder's
+                                     * ACTUAL output dims (fit under
+                                     * DFD) -- the black-flash round */
+                                    av1dec_last_out_dims(g_app.av1_dec,
+                                                         &g_app.video_rgb_w,
+                                                         &g_app.video_rgb_h);
+                                }
                                 g_app.video_frame_serial++;
                                 LeaveCriticalSection(&g_app.video_lock);
                             }
@@ -12994,6 +15147,16 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
 #ifdef BRAN_TELEM
                             bt_submit_full_seen++;
 #endif
+                        } else if (sample == AV1SUBMIT_WEDGED) {
+                            /* r24: the foundry wedged (the latch may
+                             * have been set by the open probe or the
+                             * audio thread's bounded sync loop).  No
+                             * retry can succeed against a latched
+                             * ring: arm the hard-reset recovery and
+                             * drop the view (re-fetched after the
+                             * reset lands at the keyframe). */
+                            vd = NULL;   /* view: no free */
+                            ff_wedge_pend = 1;
                         } else if (sample >= 0) {
                             got_frame = 1;   /* collected above/below */
                             /* the foundry owns this sample now --
@@ -13029,9 +15192,12 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
                                 memcpy(vq_stage, img.rgb, vq_bytes);
                             } else {
                                 EnterCriticalSection(&g_app.video_lock);
-                                if (g_app.video_frame_rgb)
+                                if (g_app.video_frame_rgb) {
                                     memcpy(g_app.video_frame_rgb, img.rgb,
                                            (size_t)g_app.video_width * g_app.video_height * 3);
+                                    g_app.video_rgb_w = g_app.video_width;
+                                    g_app.video_rgb_h = g_app.video_height;
+                                }
                                 g_app.video_frame_serial++;
                                 LeaveCriticalSection(&g_app.video_lock);
                             }
@@ -13233,7 +15399,17 @@ static DWORD WINAPI VideoThreadProc(LPVOID arg) {
     clock_hold_release();   /* never strand the audio thread on a hold */
     vq_live = 0;
     vq_tid = 0;
+    /* R23 SPAN WITNESS (once per session end): brackets the exit span's
+     * one formerly-unbounded wait so a field log names the blocking
+     * call in one line -- enter without a matching exit = wedged
+     * inside vq_free's BGRA drain (r25: the drain itself is capped
+     * at 3s and parks the stage; these brackets stay as the
+     * session-end fence). */
+    stat_emit("[SPAN] vq_free enter (inflight=%ld ui_hb=%ld)",
+              (long)InterlockedAdd(&g_app.video_bgra_inflight, 0),
+              (long)InterlockedAdd(&g_ui_hb, 0));
     vq_free();
+    stat_emit("[SPAN] vq_free exit -- video thread exit span clean");
     /* clock health line (always printed): the share of polls the
      * c <= current_sample guard rejected. Anything above a few percent
      * means the raw device clock is masked (silence-fed device time or
@@ -14236,6 +16412,56 @@ static volatile LONG g_boot_anim_hold_leak = 0;
  * prewarm ever measured (984ms) with headroom. */
 static DWORD g_pw_deadline_ms = 0;
 
+/* ---- THE v1.0.6 D2D LANE POLICY (the RAM round) ------------------
+ * MP3/audio sessions never ask for the D2D backend.  The whole stack
+ * (d2d1 + dwrite + d3d11 + dxgi + the GPU user-mode driver) costs
+ * ~25-35MB of private memory once a single D2D target exists -- the
+ * single largest line of an MP3 session's memory profile -- and the
+ * RAM round needs MP3 playback far under that.  The GDI lane is the
+ * app's own battle-tested fallback (identical body code, the same
+ * fonts, sizes and colors); audio sessions now simply START on it
+ * instead of arriving by fallback.  A video-capable file (mp4/mkv
+ * with a decodable video track) arms the D2D lane for the session:
+ * the prewarm spawns inside the open's loader phase (its warm cost
+ * hides there -- a real AV1 open's loader dwarfs it), the answer
+ * post kicks the first D2D paint, and the video never shows a GDI
+ * preview.  BRAN_RENDERER=d2d forces the legacy boot-time arm
+ * (prewarm at WM_CREATE, the pre-split behavior -- lane A/B rigs
+ * use it); BRAN_RENDERER=gdi stays forced-GDI. */
+static volatile LONG g_d2d_want = 0;   /* 0 = audio session: the GDI
+ * lane, the D2D stack never loads; 1 = armed: video session (or the
+ * forced env) -- the session keeps the D2D lane from then on. */
+
+/* spawn the prewarm thread ONCE (idempotent).  Shared by the forced
+ * boot arm (WM_CREATE) and the video-probe arm (WM_APP+111): both
+ * stamp the giveup deadline and let the thread's answer post
+ * (WM_APP+109) carry the first D2D paint. */
+static void bp_d2d_prewarm_spawn_once(void) {
+    static LONG s_pw_spawned = 0;
+    if (InterlockedExchange(&s_pw_spawned, 1)) return;
+    const char *pe = getenv("BRAN_PREWARM");
+    if (pe && pe[0] == '0')
+        InterlockedExchange(&g_d2d_prewarm, -1);
+    else {
+        g_pw_deadline_ms = GetTickCount() + 1500;
+        HANDLE t = CreateThread(NULL, 0, d2d_prewarm_thread,
+                                 NULL, 0, NULL);
+        if (t) CloseHandle(t);
+        else InterlockedExchange(&g_d2d_prewarm, -1);
+    }
+}
+
+/* the video-probe arm (LOAD-THREAD context): latch the want, then
+ * hand the spawn to the UI thread -- the same cross-thread post
+ * discipline every other loader nudge uses (nothing D2D is touched
+ * from the loader).  Idempotent; a forced-GDI session never arms
+ * (d2d_begin's first gate answers 0 forever anyway). */
+static void bp_d2d_arm(void) {
+    if (g_d2d_on == 0) return;              /* forced/fallen-back GDI */
+    if (InterlockedExchange(&g_d2d_want, 1) == 1) return;
+    if (g_hwnd_main) PostMessageA(g_hwnd_main, WM_APP+111, 0, 0);
+}
+
 static void s_boot_emit(void) {
     if (s_boot_t0 < 0.0) return;
     s_boot_stamp(7);
@@ -14250,6 +16476,9 @@ static void s_boot_emit(void) {
 
 static DWORD WINAPI AudioThreadProc(LPVOID param) {
     (void)param;
+#ifdef BRAN_TELEM
+    bp_thread_named("audio");
+#endif
     /* rebase the restart-diag state at every thread
      * incarnation. A new AudioThreadProc = a new session (a new track
      * after playlist auto-advance, codec churn, or replay); the
@@ -14434,117 +16663,15 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
     DWORD pause_since = 0;   /* pause onset tick (0 = not paused now) */
     while(!g_app.audio_thread_quit&&!end_of_playback) {
         iter_count++;
-        /* diag: 1Hz liveness probe (the rapid-seek slow-stop
-         * hunt): where the audio fill sits. dbg-only. */
-        {
-            static DWORD s_aud_last = 0;
-            DWORD s_now = GetTickCount();
-            if (s_now - s_aud_last >= 1000) {
-                s_aud_last = s_now;
-                /* the raw-word watchdog. The 
-                 * field log crossed the 43.6s ring wrap with every
-                 * shipped watch silent while the audible stream reset
-                 * on-box -- the device word's own trajectory was the
-                 * one missing observable. The 1Hz delta + the live
-                 * queue depth expose the quirk classes where they
-                 * enter: rebases (backward), frozen words (broken
-                 * completions), raw-vs-estimate disagreement (ledger
- * drift; logs its own mask lines). Gen-gated so
-                 * the planned word collapse after each seek's
-                 * waveOutReset is not noise. */
-                int s236q = 0;
-                for (int qi = 0; qi < 16; qi++)
-                    if (!(g_app.wave_hdr[qi].dwFlags & WHDR_DONE))
-                        s236q++;
-                int64_t s236w = g_app.hwave
-                    ? wave_dev_word_now() : (int64_t)-1;
-                {
-                    static int64_t s236w_prev = -1;
-                    static LONG s236w_gen = -1;
-                    static DWORD s236w_frozen = 0;
-                    static LONG s236w_mygen = -1;
-                    if (s236w_mygen != my_gen) {
-                        /* session fence for the
-                         * watchdog's OWN state -- the statics carried
-                         * the previous session's word/gen across a
-                         * file swap (seek_gen is session-crossing) and
-                         * the new thread's first pass logged a false
-                         * "WORD BACKWARD" against the old word
-                         * (telemetry-only noise, but it poisons field
-                         * evidence). A new thread incarnation = a new
-                         * my_gen = a clean baseline. */
-                        s236w_mygen = my_gen;
-                        s236w_prev = -1;
-                        s236w_gen = -1;
-                        s236w_frozen = 0;
-                    }
-                    if (s236w_prev >= 0 && s236w >= 0
-                        && (LONG)g_app.seek_gen == s236w_gen
-                        && !g_app.is_paused
-                        && !g_app.audio_thread_quit) {
-                        if (s236w < s236w_prev)
-                            ZLOG("WORD BACKWARD %lld -> %lld"
-                                 "(d=%lld) pb=%d q=%d",
-                                 (long long)s236w_prev,
-                                 (long long)s236w,
-                                 (long long)(s236w_prev - s236w),
-                                 g_app.playback_sample, s236q);
-                        if (s236w == s236w_prev && s236q > 0
-                            && s236w > 0) {
-                            if (!s236w_frozen) {
-                                s236w_frozen = s_now;
-                            } else if (s_now - s236w_frozen >= 2000) {
-                                ZLOG("WORD FROZEN %lld for"
-                                     "%ums (q=%d) -- completion "
-                                     "break class",
-                                     (long long)s236w,
-                                     (unsigned)(s_now - s236w_frozen),
-                                     s236q);
-                            }
-                        } else {
-                            s236w_frozen = 0;
-                        }
-                    }
-                    if (s236w >= 0) {
-                        s236w_prev = s236w;
-                        s236w_gen = (LONG)g_app.seek_gen;
-                    }
-                }
-                ZLOG("AUD: alive tid=%lu cur=%d sc=%d done=%d hold=%d "
-                     "paused=%d gen=%d word=%lld q=%d",
-                     (unsigned long)GetCurrentThreadId(),
-                     g_app.current_sample, g_app.audio_sample_count,
-                     (int)g_app.decode_done,
-                     (int)g_app.clock_hold_active,
-                     (int)g_app.is_paused, (int)g_app.seek_gen,
-                     (long long)s236w, s236q);
-                if (g_app.type == MEDIA_MP4 && g_app.av1_dec) {
-                    extern int av1ff_dbg_state(char *buf, int cap);
-                    char sb[2048];
-                    if (av1ff_dbg_state(sb, sizeof sb) > 0)
-                        ZLOG("FFSTATE: %s", sb);
-                    /* the video thread's coarse pass
-                     * phase, read cross-thread -- the frozen-FFSTATE
-                     * post-mortem needs to know WHERE the video
- * thread sits ( repro6: no VID probes for
-                     * 60+s = blocked inside one pass). Racy by
-                     * design; diagnostic only. */
-                    extern const char *vid_phase_name(int);
-                    ZLOG("VPHASE: %d (%s)", g_vid_phase,
-                         vid_phase_name(g_vid_phase));
-                }
-                /* diag: the same phase probe for the H.264
-                 * path (the B-frame reorder hang post-mortem). */
-                if (g_app.type == MEDIA_MP4 && g_app.h264_dec) {
-                    extern const char *vid_phase_name(int);
-                    ZLOG("VPHASE: %d (%s) decode_idx=%d disp=%d "
-                         "ring=%d", g_vid_phase,
-                         vid_phase_name(g_vid_phase),
-                         (int)g_vt_decode_idx, (int)g_vt_disp,
-                         (int)vq_count);
-                }
-            }
-        }
+        /* (r28) THE 1HZ HANG-DETECTION PROBES ARE REMOVED (the
+         * standing field order): the AUD-alive / FFSTATE / VPHASE /
+         * WORD-BACKWARD / WORD-FROZEN lines were ZLOG-only, and the
+         * ZLOG file flushes only after a SUCCESSFUL close -- after a
+         * hang or a force-kill the file never lands, so the probes
+         * could never say anything about the very hangs they were
+         * built to catch. Dead weight removed; the crash dialog's
+         * register dump and bran_stats.log (appended live) carry the
+         * post-mortem now. */
         /* serve a pending audio-track switch request at
          * the top of the pass (this thread owns the device; the UI
          * thread only drops the request).  Runs even while paused --
@@ -15555,8 +17682,11 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         EnterCriticalSection(&g_app.video_lock);
                         if (g_app.video_frame_rgb &&
                             h264dec_decode_frame(g_app.h264_dec, NULL, 0,
-                                                 g_app.video_frame_rgb) == 0)
+                                                 g_app.video_frame_rgb) == 0) {
                             got_frame = 1;
+                            g_app.video_rgb_w = g_app.video_width;
+                            g_app.video_rgb_h = g_app.video_height;
+                        }
                         g_app.video_frame_serial++;
                         LeaveCriticalSection(&g_app.video_lock);
                         if (!got_frame) break;
@@ -15577,7 +17707,7 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                 int got_frame=0;
                 if(g_app.h264_dec) {
                     EnterCriticalSection(&g_app.video_lock);
-                    if(g_app.video_frame_rgb) { if(h264dec_decode_frame(g_app.h264_dec,vd,vsz,g_app.video_frame_rgb)==0) got_frame=1; }
+                    if(g_app.video_frame_rgb) { if(h264dec_decode_frame(g_app.h264_dec,vd,vsz,g_app.video_frame_rgb)==0) { got_frame=1; g_app.video_rgb_w=g_app.video_width; g_app.video_rgb_h=g_app.video_height; } }
                     g_app.video_frame_serial++;
                     LeaveCriticalSection(&g_app.video_lock);
                 } else if(g_app.av1_dec) {
@@ -15594,13 +17724,20 @@ static DWORD WINAPI AudioThreadProc(LPVOID param) {
                         fh_record(g_app.current_sample, dec2_ms);
                         declog_frame(g_app.current_sample, dec2_ms,
                                      av1dec_last_frames(g_app.av1_dec));
-                        if(av1rc==0||av1rc==-2) got_frame=1;
+                        if(av1rc==0||av1rc==-2) {
+                            got_frame=1;
+                            /* the decoder's ACTUAL output dims (fit
+                             * under DFD) -- the black-flash round */
+                            av1dec_last_out_dims(g_app.av1_dec,
+                                                 &g_app.video_rgb_w,
+                                                 &g_app.video_rgb_h);
+                        }
                     }
                     g_app.video_frame_serial++;
                     LeaveCriticalSection(&g_app.video_lock);
                 } else {
                     jpeg_image_t img={0}; if(jpeg_decode(vd,vsz,&img)==0&&img.width==g_app.video_width&&img.height==g_app.video_height) {
-                        EnterCriticalSection(&g_app.video_lock); if(g_app.video_frame_rgb) memcpy(g_app.video_frame_rgb,img.rgb,(size_t)g_app.video_width*g_app.video_height*3); g_app.video_frame_serial++; LeaveCriticalSection(&g_app.video_lock);
+                        EnterCriticalSection(&g_app.video_lock); if(g_app.video_frame_rgb) { memcpy(g_app.video_frame_rgb,img.rgb,(size_t)g_app.video_width*g_app.video_height*3); g_app.video_rgb_w=g_app.video_width; g_app.video_rgb_h=g_app.video_height; } g_app.video_frame_serial++; LeaveCriticalSection(&g_app.video_lock);
                         got_frame=1; } jpeg_image_free(&img);
                 }
                 if(got_frame&&g_app.hwnd_main) PostMessage(g_app.hwnd_main,WM_VIDEO_FRAME,0,0);
@@ -16437,6 +18574,15 @@ static void StopPlayback(int reset) {
         g_app.au_panel_alpha = 0;
         g_app.au_hover_row = -1;
     g_app.playback_sample = 0;
+    /* the Discord presence clears with the session (before the SMTC
+     * close below; the RPC thread owns its pipe) -- r42: the DEBOUNCED
+     * blank, not the immediate clear: a next file opening (a skip, a
+     * playlist advance) resolves inside the window and the old frame
+     * transitions directly into the new track; only a real stop (EOF
+     * with nothing next, the last track of the folder) publishes the
+     * clear after the window.  The QUIT and hot-off still clear
+     * immediately via bp_rpc_clear. */
+    bp_rpc_blank();
     /* Set SMTC to Closed so Action Center knows nothing is playing. */
     if (g_smtc) g_smtc->lpVtbl->put_PlaybackStatus(g_smtc, 0); /* 0 = Closed */
     if(reset) { ZLOG("  resetting all state");
@@ -16470,7 +18616,7 @@ static void StopPlayback(int reset) {
          * both dead -- its two readers can never see the free. */
         z_mp3dec_seekmap_free(&g_mp3_seekmap);
         g_app.current_sample=0; g_app.wave_clock_base=0; g_app.audio_sample_count=0; g_app.audio_sample_rate=0; g_app.audio_channels=0; g_app.video_supported=0; g_app.audio_supported=0; g_app.video_cur_idx=-1; g_app.video_decoded_idx=-1; g_app.clock_ms=0; g_app.av_sync_enabled=0; g_app.playback_start_tick=0; InterlockedExchange(&g_app.decode_done, 0); ResetEvent(g_app.load_done_event);
-        if(g_app.audio_virtalloc) VirtualFree(g_app.audio_samples,0,MEM_RELEASE); else free(g_app.audio_samples); g_app.audio_samples=NULL; g_app.audio_virtalloc=0; if(g_app.aac_dec) { aacdec_destroy(g_app.aac_dec); g_app.aac_dec=NULL; } if(g_app.mp3_strm) { z_mp3dec_destroy(g_app.mp3_strm); g_app.mp3_strm=NULL; } if(g_app.mp3_src) { mp3_src_close(g_app.mp3_src); free(g_app.mp3_src); g_app.mp3_src=NULL; } g_app.mp3_streaming=0; g_app.mp3_strm_size=0; g_app.mp3_strm_off=0; g_app.mp3_strm_eof=0; g_app.audio_ring=0; g_app.audio_ring_mask=0; g_app.audio_ring_filled=0; g_app.audio_ring_anchor=0; g_app.audio_ring_read=0; g_app.audio_retain=0; g_app.audio_retain_pure=0; g_app.aac_bg_capacity=0; if(g_app.h264_dec) { h264dec_destroy(g_app.h264_dec); g_app.h264_dec=NULL; } vq_holds_release_all(); /* holds die with the pool */ seekscan_shutdown(); /* planner scanners die with the session */ if(g_app.av1_dec) { av1dec_destroy(g_app.av1_dec); g_app.av1_dec=NULL; } g_app.video_is_aac=0; g_app.aac_priming=0; if(g_app.mp4) { mp4_close(g_app.mp4); g_app.mp4=NULL; } /* mp4_close drops the m->data pointer; NOW it's safe to release the file mapping ( a borrowed branpl VFS view is the mount's -- neither branch touches it) */ if(g_app.mp4_data_borrowed) { g_app.mp4_data=NULL; g_app.mp4_data_borrowed=0; } else if(g_app.mp4_mapped) { unmap_file(g_app.mp4_data); g_app.mp4_data=NULL; } else { free(g_app.mp4_data); g_app.mp4_data=NULL; } free(g_app.video_frame_rgb); g_app.video_frame_rgb=NULL;
+        if(g_app.audio_virtalloc) VirtualFree(g_app.audio_samples,0,MEM_RELEASE); else free(g_app.audio_samples); g_app.audio_samples=NULL; g_app.audio_virtalloc=0; if(g_app.aac_dec) { aacdec_destroy(g_app.aac_dec); g_app.aac_dec=NULL; } if(g_app.mp3_strm) { z_mp3dec_destroy(g_app.mp3_strm); g_app.mp3_strm=NULL; } if(g_app.mp3_src) { mp3_src_close(g_app.mp3_src); free(g_app.mp3_src); g_app.mp3_src=NULL; } g_app.mp3_streaming=0; g_app.mp3_strm_size=0; g_app.mp3_strm_off=0; g_app.mp3_strm_eof=0; g_app.audio_ring=0; g_app.audio_ring_mask=0; g_app.audio_ring_filled=0; g_app.audio_ring_anchor=0; g_app.audio_ring_read=0; g_app.audio_retain=0; g_app.audio_retain_pure=0; g_app.aac_bg_capacity=0; if(g_app.h264_dec) { h264dec_destroy(g_app.h264_dec); g_app.h264_dec=NULL; } vq_holds_release_all(); /* holds die with the pool */ seekscan_shutdown(); /* planner scanners die with the session */ if(g_app.av1_dec) { av1dec_destroy(g_app.av1_dec); g_app.av1_dec=NULL; } g_app.video_is_aac=0; g_app.aac_priming=0; if(g_app.mp4) { mp4_close(g_app.mp4); g_app.mp4=NULL; } /* mp4_close drops the m->data pointer; NOW it's safe to release the file mapping ( a borrowed branpl VFS view is the mount's -- neither branch touches it) */ if(g_app.mp4_data_borrowed) { g_app.mp4_data=NULL; g_app.mp4_data_borrowed=0; } else if(g_app.mp4_mapped) { unmap_file(g_app.mp4_data); g_app.mp4_data=NULL; } else { free(g_app.mp4_data); g_app.mp4_data=NULL; } free(g_app.video_frame_rgb); g_app.video_frame_rgb=NULL; g_app.video_rgb_w=0; g_app.video_rgb_h=0;
         g_app.video_track=NULL; g_app.audio_track=NULL; g_app.video_width=0; g_app.video_height=0; g_app.type=MEDIA_NONE; g_app.total_samples=0;
         /* art is going away -- drop the D2D bitmap caches keyed on
          * the HBITMAP handles (handles get reused after DeleteObject) */
@@ -16660,10 +18806,79 @@ static void preload_stash_discard(void) {
     ZLOG("  preload stash discarded (never consumed)");
 }
 
+/* (r37) base64 -> raw (RFC 4648; '=' padding tolerated and ignored,
+ * whitespace skipped) -- the METADATA_BLOCK_PICTURE value decoder. */
+static int ogg_b64_decode(const char *src, size_t n, uint8_t *out,
+                           size_t cap, size_t *out_len) {
+    static signed char tbl[256];
+    static int tbl_ready = 0;
+    if (!tbl_ready) {
+        /* -1 = illegal; built once from the canonical alphabet */
+        memset((void*)tbl, -1, sizeof tbl);
+        const char *alpha =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; i++) tbl[(unsigned char)alpha[i]] =
+            (signed char)i;
+        tbl_ready = 1;
+    }
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '=' || c == '\r' || c == '\n' || c == ' '
+            || c == '\t')
+            continue;
+        signed char v = tbl[c];
+        if (v < 0) return 0;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= cap) return 0;
+            out[o++] = (uint8_t)((acc >> bits) & 0xFF);
+        }
+    }
+    *out_len = o;
+    return 1;
+}
+
+/* (r37) a FLAC PICTURE block (the METADATA_BLOCK_PICTURE payload, RFC
+ * 7845 5.2 / FLAC metdata block type 6): type(4BE) mime_len(4BE)+mime,
+ * desc_len(4BE)+desc, width/height/depth/colors(4x4BE), data_len(4BE)
+ * + data.  The art bytes land in the SAME id3_meta_t stash the MP3
+ * APIC path fills, so the RPC cover pipeline has one source. */
+static void ogg_parse_picture(const uint8_t *p, size_t n, id3_meta_t *m) {
+    if (n < 32 || m->art_data) return;
+    size_t pos = 4;                       /* picture type */
+    uint32_t mime_len = ((uint32_t)p[pos] << 24) | ((uint32_t)p[pos+1] << 16)
+                      | ((uint32_t)p[pos+2] << 8) | (uint32_t)p[pos+3];
+    pos += 4;
+    if (mime_len > 256 || pos + mime_len > n) return;
+    pos += mime_len;
+    uint32_t desc_len = ((uint32_t)p[pos] << 24) | ((uint32_t)p[pos+1] << 16)
+                      | ((uint32_t)p[pos+2] << 8) | (uint32_t)p[pos+3];
+    pos += 4;
+    if (desc_len > 4096 || pos + desc_len > n) return;
+    pos += desc_len + 16;                 /* W/H/depth/colors */
+    if (pos + 4 > n) return;
+    uint32_t data_len = ((uint32_t)p[pos] << 24) | ((uint32_t)p[pos+1] << 16)
+                      | ((uint32_t)p[pos+2] << 8) | (uint32_t)p[pos+3];
+    pos += 4;
+    if (data_len < 32 || pos + data_len > n) return;
+    if (data_len > 8 * 1024 * 1024) return;
+    m->art_data = (uint8_t *)malloc(data_len);
+    if (m->art_data) {
+        memcpy(m->art_data, p + pos, data_len);
+        m->art_size = (int)data_len;
+    }
+}
+
 /* OpusTags comment block (RFC 7845 5.2): "OpusTags" magic,
  * vendor string, then KEY=value comments (UTF-8, key case-insensitive).
  * Title/artist feed the same id3_meta_t the MP3 path uses; album art
- * (METADATA_BLOCK_PICTURE) stays future work. */
+ * (METADATA_BLOCK_PICTURE -> a base64 FLAC PICTURE block) lands in
+ * art_data (the r37 RPC cover carry-over). */
 static void opus_parse_tags(const uint8_t *p, int len, id3_meta_t *m)
 {
     size_t pos, cnt, i;
@@ -16705,6 +18920,25 @@ static void opus_parse_tags(const uint8_t *p, int len, id3_meta_t *m)
             memcpy(m->artist, c + 7, clen - 7);
             m->artist[clen - 7] = 0;
             m->has_meta = 1;
+        } else if (eq == 21
+                   && _strnicmp((const char *)c,
+                                "metadata_block_picture", 21) == 0
+                   && !m->art_data && clen > 24) {
+            /* (r37) the cover: base64 -> FLAC PICTURE -> art_data.
+             * The value can be megabytes (the art is inline here), so
+             * the decode is bounded by the comment length and a hard
+             * cap, and a failure leaves the stash empty (the default
+             * RPC cover serves). */
+            size_t vlen = clen - 22, blen = 0;
+            size_t cap = vlen / 4 * 3 + 8;
+            if (cap > 12 * 1024 * 1024) cap = 12 * 1024 * 1024;
+            uint8_t *buf = (uint8_t *)malloc(cap);
+            if (buf
+                && ogg_b64_decode((const char *)c + 22, vlen,
+                                 buf, cap, &blen)) {
+                ogg_parse_picture(buf, blen, m);
+            }
+            free(buf);
         }
     }
 }
@@ -16715,7 +18949,7 @@ static void opus_parse_tags(const uint8_t *p, int len, id3_meta_t *m)
  * open (a multi-second freeze on long tracks) before the first sample
  * was audible. rides the machinery the ring-MP3/AAC paths
  * already use: a bounded PCM ring (or a retained linear buffer under
- * the 16MB cap) written by a dedicated background decode thread while
+ * the 4MB cap) written by a dedicated background decode thread while
  * the audio reader chases it. Playback starts after a ~0.5s preroll
  * (a few ms of decode); the rest of the file decodes concurrently at
  * the engine's full speed.
@@ -17116,6 +19350,9 @@ static void opus_bg_anchor(opus_bg_t *bg, int64_t tgt) {
 }
 
 static DWORD WINAPI opus_bg_thread(LPVOID param) {
+#ifdef BRAN_TELEM
+    bp_thread_named("opus_bg");
+#endif
     opus_bg_t *bg = (opus_bg_t *)param;
     /* NORMAL (was BELOW_NORMAL) -- same starvation class as
      * the MP3 bg thread; see the note there. */
@@ -17294,10 +19531,10 @@ static int load_opus_stream(uint8_t *data, size_t size, load_result_t *r) {
         ogg_free(&of);
         return 0;
     }
-    /* ring or retained? (the 16MB retention cap, same rule as MP3) */
+    /* ring or retained? (the 4MB retention cap, same rule as MP3) */
     int64_t pcm_bytes = total * (int64_t)ch * 2;
     int retain = pcm_bytes <= BRAN_RETAIN_MAX_BYTES;
-    int ring_bits = retain ? 0 : 21;
+    int ring_bits = retain ? 0 : 20;   /* v1.0.6 RAM: 2^21 -> 2^20 (4MB st) */
     int64_t ring = retain ? 0 : ((int64_t)1 << ring_bits);
     int64_t cap = retain ? total : ring;
     int16_t *buf = (int16_t *)calloc((size_t)(cap * ch), sizeof(int16_t));
@@ -17542,10 +19779,10 @@ static int start_opus_track_bg(const uint8_t *fdata, size_t fsize) {
         free(pcum); ogg_free(&of); return 0;
     }
 
-    /* ---- ring or retained? (the 16MB retention cap, same rule) ------ */
+    /* ---- ring or retained? (the 4MB retention cap, same rule) ------ */
     int64_t pcm_bytes = total * (int64_t)ch * 2;
     int retain = pcm_bytes <= BRAN_RETAIN_MAX_BYTES;
-    int ring_bits = retain ? 0 : 21;
+    int ring_bits = retain ? 0 : 20;   /* v1.0.6 RAM: 2^21 -> 2^20 (4MB st) */
     int64_t ring = retain ? 0 : ((int64_t)1 << ring_bits);
     int64_t cap = retain ? total : ring;
     int16_t *buf = (int16_t *)calloc((size_t)(cap * ch), sizeof(int16_t));
@@ -17813,6 +20050,9 @@ fail:
 }
 
 static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
+#ifdef BRAN_TELEM
+    bp_thread_named("loader");
+#endif
     (void)param;
     load_result_t *r = &g_load_result;
     const char *path = r->path;
@@ -18144,7 +20384,7 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
         } while(0);
 
         /* ---- MP3 load: progressive retained decode, or bounded ring ----
-         * Whole-file PCM under BRAN_RETAIN_MAX_BYTES (every normal track):
+         * Whole-file PCM under BRAN_RETAIN_MAX_BYTES (short tracks):
          * the exact-size linear buffer is allocated up front and a
          * dedicated background thread runs the pipelined decoder into it
          * WHILE PLAYBACK CHASES THE FRONTIER ("decode as media is being
@@ -18157,7 +20397,8 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
          * re-decode. If the background machinery cannot start, the old
          * inline whole-file decode runs instead (toast at open).
          * Above the cap (the old RAM fix: an hour-long mix was ~600MB):
-         * a fixed 2^21-sample ring (~47s at 44.1k, 8-16MB), ~10s
+         * a fixed 2^20-sample ring (v1.0.6 RAM: ~23.8s at 44.1k,
+         * 4MB stereo / 2MB mono), ~10s
          * pre-decoded for instant start, and the audio thread decodes
          * toast from the reader-paced fill EOF -- stream EOF lands in
          * the last seconds of playback and the completion toast read
@@ -18335,7 +20576,12 @@ static DWORD WINAPI LoadFileThreadProc(LPVOID param) {
                     }
                 }
             } else if (dec) {
-                const int RING_BITS = 21;
+                /* v1.0.6 RAM: 2^21 -> 2^20 samples (8MB -> 4MB stereo,
+                 * 2MB mono). A backward hold past the ~23.8s look-back
+                 * floor re-anchors WARM (bit-exact, ~1ms, the sealed
+                 * r3 recipe) instead of serving the ring; playback
+                 * audio is unchanged. */
+                const int RING_BITS = 20;
                 int ring_samples = 1 << RING_BITS;
                 int16_t *all = (int16_t *)malloc((size_t)ring_samples * chn * sizeof(int16_t));
                 if (all) {
@@ -18596,6 +20842,9 @@ static void ApplyLoadResult(load_result_t *r) {
     free_id3_meta(&g_app.meta);
     g_app.meta = r->meta;
     memset(&r->meta, 0, sizeof(r->meta)); /* ownership transferred */
+    bp_rpc_art_refreshed();   /* (r37) the presence sampler re-hashes
+                               * the freshly installed cover (or its
+                               * absence) exactly once */
 
     /* Build album art bitmap on UI thread (needs window DC) */
     if(g_app.hbm_art) { DeleteObject(g_app.hbm_art); g_app.hbm_art=NULL; }
@@ -18645,21 +20894,34 @@ static void ApplyLoadResult(load_result_t *r) {
      * argv complaint is handled in the loader: the retained path's
      * inline whole-file fallback no longer fires on boot contention
  * (see the preroll fix in LoadFileThreadProc). */
-    /* ring-mode MP3 (strm_dec != NULL only on this path) --
-     * the track is live NOW: start the eager whole-file decode scan.
-     * Its EOF fires the completion card at load pace ("Decoded in
-     * Xms. Nx real-time."), the same moment a retained file shows
-     * it.  v1.0.5: the scan reads through its OWN sources -- VFS
-     * tracks borrow the mount view, file tracks open the path
-     * independently -- so it no longer borrows the session's bytes
-     * at all (StopPlayback still joins it before the teardown, the
-     * same lifecycle discipline).  A preloaded ring track's scan also
-     * publishes stats only (v1.0.5 round 2: the toast is gone
-     * entirely). */
-    if (g_app.mp3_streaming && g_app.mp3_src)
-        mp3_scan_start(r->path, g_app.mp3_src, g_app.mp3_strm_size,
-                       &g_mp3_seekmap,
-                       r->exact_total ? (int64_t)r->estimated_total : 0);
+    /* ring-mode MP3 (strm_dec != NULL only on this path) -- THE EAGER
+     * SCAN IS RETIRED (this round's field report: "Opening MP3 files
+     * will spike CPU usage (larger the file, bigger the CPU spikes)
+     * and gradually go down. I expect CPU usage to always stay
+     * constant or barely go up at all.").  The v1.0.6 scan was a
+     * whole-file courtesy decode at open (half the cores x ~50% duty,
+     * BELOW_NORMAL) whose ONLY output since the v1.0.5r2 toast
+     * removal is the diagnostics line -- on a 100 MB track that is
+     * ~2.5s of pure decode work stretched over ~5-8s of staggered
+     * workers, exactly the spike-then-decline the field measured.
+     * The honest open cost now: the loader's header walk (duration +
+     * ring/retain + the checkpoint map), the preroll, playback.
+     * BRAN_MP3_SCAN=1 restores the old burst (the rig's kvar legs +
+     * the A/B twin; the count invariants still run there). */
+    if (g_app.mp3_streaming && g_app.mp3_src) {
+        static int scan_on = -1;
+        if (scan_on < 0) {
+            const char *e = getenv("BRAN_MP3_SCAN");
+            scan_on = (e && *e && strcmp(e, "0")) ? 1 : 0;
+        }
+        if (scan_on)
+            mp3_scan_start(r->path, g_app.mp3_src, g_app.mp3_strm_size,
+                            &g_mp3_seekmap,
+                            r->exact_total ? (int64_t)r->estimated_total : 0);
+        else
+            ZLOG("mp3_scan: eager scan RETIRED at open (the open-time "
+                 "CPU spike; BRAN_MP3_SCAN=1 restores it)");
+    }
     /* Progressive MP3: the background decode state (thread + file bytes)
      * moves to g_app here; StopPlayback tears it down. Defensive: if a
      * previous track's bg is somehow still alive, stop it now. */
@@ -18774,6 +21036,11 @@ static void ApplyLoadResult(load_result_t *r) {
         SMTc_SetMetadata(wtitle, wartist);
 
     }
+    /* the session is live: the Discord presence lifts off here, and a
+     * pending DisplayFit-reload seek (the settings hot swap) fires
+     * exactly once, now that the session can really seek */
+    bp_rpc_update("open");
+    bp_pending_seek_fire();
     UpdateTaskbarButtons(g_app.hwnd_main);
     s_ready_stamp(9);   /* applied, audio thread live */
     /* 2: open resolved -- lift the D2D boot hold. The
@@ -19470,28 +21737,33 @@ static void bp_dlg_draw_button(DRAWITEMSTRUCT *di) {
     int hov = g_bp_dlg_btn_hover != 0;
     float g = g_bp_dlg_btn_glow;
     int pressed = (di->itemState & ODS_SELECTED) != 0;
-    COLORREF face = pressed ? RGB(74, 40, 38)
-        : bp_lerp_cr(RGB(56, 56, 64), RGB(88, 38, 34), g);
+    COLORREF face = pressed ? bp_th(RGB(74, 40, 38))
+        : bp_lerp_cr(bp_th(RGB(56, 56, 64)), bp_th(RGB(88, 38, 34)), g);
     HBRUSH fb = CreateSolidBrush(face);
     FillRect(tdc, &rr, fb);
     DeleteObject(fb);
     int sel = (di->itemState & (ODS_SELECTED | ODS_FOCUS)) != 0;
     COLORREF border = (pressed || sel)
-        ? RGB(229, 57, 53)
-        : bp_lerp_cr(RGB(96, 96, 110), RGB(229, 57, 53), g);
+        ? bp_th(RGB(229, 57, 53))
+        : bp_lerp_cr(bp_th(RGB(96, 96, 110)), bp_th(RGB(229, 57, 53)), g);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
     SelectObject(tdc, pen); SelectObject(tdc, nb);
     if (pressed) {
-        HBRUSH sface = CreateSolidBrush(RGB(74, 40, 38));
+        HBRUSH sface = CreateSolidBrush(bp_th(RGB(74, 40, 38)));
         RECT r2 = rr; InflateRect(&r2, -1, -1); FillRect(tdc, &r2, sface);
         DeleteObject(sface);
     }
     Rectangle(tdc, rr.left, rr.top, rr.right, rr.bottom);
     DeleteObject(pen);
     wchar_t w[16]; MultiByteToWideChar(CP_UTF8, 0, "Okay", -1, w, 16);
-    SetTextColor(tdc, pressed ? RGB(255, 255, 255)
-        : bp_lerp_cr(RGB(235, 235, 238), RGB(255, 255, 255), g));
+    /* (r32) the text ramps end at the TEXT polarity (white on dark,
+     * ink on light -- the r31 white endpoint faded out on the light
+     * hover face); pressed keeps the same emphasis. */
+    SetTextColor(tdc, bp_txt_on_face(pressed ? bp_th(RGB(74, 40, 38))
+            : bp_lerp_cr(bp_th(RGB(56, 56, 64)), bp_th(RGB(88, 38, 34)), g),
+            pressed ? bp_txt_hi()
+                    : bp_lerp_cr(bp_th(RGB(235, 235, 238)), bp_txt_hi(), g)));
     SelectObject(tdc, g_bp_dlg_font);
     RECT tr = rr; InflateRect(&tr, -1, -1);
     DrawTextW(tdc, w, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -19507,7 +21779,7 @@ static void bp_dlg_draw_button(DRAWITEMSTRUCT *di) {
 static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
-        g_bp_dlg_font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+        g_bp_dlg_font = CreateFontW(-bpfs(13), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                                     0, 0, 0, CLEARTYPE_QUALITY,
                                     DEFAULT_PITCH, L"Segoe UI");
         g_bp_dlg_btn = CreateWindowExW(0, L"BUTTON", L"Okay",
@@ -19577,7 +21849,7 @@ static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (FAILED(hr))
                         p(h, 19 /* 1809's attr number for the same
                                   * switch */, &dark, 4);
-                    COLORREF cap = RGB(28, 28, 32);
+                    COLORREF cap = bp_th(RGB(28, 28, 32));
                     p(h, 35 /* DWMWA_CAPTION_COLOR (Win11+; E_INVALIDARG
                              * below Win11 -- ignored) */, &cap, 4);
                     ZLOG("dialog DWM dark caption hr_dark=0x%08lX",
@@ -19594,7 +21866,7 @@ static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(28, 28, 32));
+        HBRUSH bg = CreateSolidBrush(bp_th(RGB(28, 28, 32)));
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
         /* classic MessageBox geometry: glyph left, text right.
@@ -19607,7 +21879,7 @@ static LRESULT CALLBACK bp_err_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT tr; tr.left = 68; tr.top = 18;
         tr.right = rc.right - 18; tr.bottom = rc.bottom - 56;
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(230, 230, 234));
+        SetTextColor(dc, bp_th(RGB(230, 230, 234)));
         SelectObject(dc, g_bp_dlg_font);
         /* DT_WORD_ELLIPSIS -- any single word still too
          * wide for the (now hard-capped) text rect terminates with a
@@ -19786,6 +22058,9 @@ static void bp_dlglog(const char *line) {
     FlushFileBuffers(g_bp_dlglog_h);
 }
 static void bp_dlglog_open(void) {
+#ifdef BRAN_PUBLIC
+    return;   /* the public exe writes no files, ever */
+#else
     if (g_bp_dlglog_h != INVALID_HANDLE_VALUE) return;
     wchar_t wexe[MAX_PATH]; DWORD ne = GetModuleFileNameW(
         NULL, wexe, MAX_PATH);
@@ -19800,6 +22075,7 @@ static void bp_dlglog_open(void) {
     g_bp_dlglog_h = CreateFileW(wlog, GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+#endif
     if (g_bp_dlglog_h == INVALID_HANDLE_VALUE) return;
     /* a tiny inline preamble, no printf machinery */
     const char *pre =
@@ -19955,7 +22231,7 @@ static void bp_error_dialog2(HWND owner, const char *text_u8,
     int text_h = 32;               /* measured text height */
     int cw = 384, chh = 148;       /* CLIENT size (w,h below = window) */
     HDC dc = GetDC(NULL);
-    HFONT f = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    HFONT f = CreateFontW(-bpfs(13), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                           0, 0, 0, CLEARTYPE_QUALITY,
                           DEFAULT_PITCH, L"Segoe UI");
     SelectObject(dc, f);
@@ -20781,10 +23057,35 @@ static void bp_playlist_append(const char *path) {
     pl->count++;
 }
 
+/* (r32) bp_txt_hi + the theme globals are declared EARLY now (the
+ * dialogs + the wizard + the title bar all live before the
+ * bran_settings.c include) -- this block keeps the include-time notes
+ * only. */
+
 #include "branpl_ui.c"   /* the.branpl wizard + open path body
                           * (single TU; needs the helpers above, serves
                           * OpenMediaFile / HandleKeyDown / WM_DESTROY
                           * / the registration list below) */
+#include "bran_d2d.c"       /* the Settings window's Direct2D canvas
+                             * (the v1.0.6 r31 UI rewrite: shapes + icons
+                             * + the deck miniatures, GDI AA fallback). */
+#include "bran_settings.c"  /* the Settings window + the theme engine
+                             * (the v1.0.6 feature round).  AFTER
+                             * branpl_ui.c: it reuses the wizard's
+                             * painters (bpw_dark_caption, bpw_glow_t)
+                             * and the mutual-exclusion contract pairs
+                             * with bp_branpl_wizard. */
+#include "bran_rpc.c"       /* the Discord Rich Presence client (the
+                             * named-pipe thread; no new DLL imports) */
+
+/* ---- the bridge definitions (declared above / in bran_settings.c) ----- */
+
+/* the DisplayFit gate: dfd_monitor_target lives ABOVE the includes, so
+ * it reaches the setting through this indirection (g_set is owned by
+ * bran_settings.c, loaded at boot, hot-updated by the settings Apply) */
+static int bp_settings_displayfit_on(void) {
+    return g_set.displayfit;
+}
 
 /* ---- instance arbitration (the Explorer-open messenger) ------------------ */
 
@@ -21750,7 +24051,8 @@ static int arm_audio_track_mp4(void) {
             uint32_t nf = audio_track->sample_count;
             int chn = audio_track->channels > 0
                     ? audio_track->channels : 2;
-            const int RING_BITS = 21;
+            /* v1.0.6 RAM: 2^21 -> 2^20 samples (4MB stereo / 2MB mono) */
+            const int RING_BITS = 20;
             int ring_samples = 1 << RING_BITS;
             int64_t full_samples = (int64_t)nf * 1024 + 8192;
             int retain = (int64_t)((size_t)(full_samples * chn *
@@ -22115,6 +24417,65 @@ static void ApplyVideoOpenResult(load_result_t *r)
         char *dot=strrchr(g_app.meta.title,'.'); if(dot)*dot=0;
         g_app.meta.has_meta=1;
     }
+    /* (r37) THE EMBEDDED COVER (the Discord RPC carry-over): an MP4
+     * covr atom or an MKV cover attachment becomes the track's art
+     * bytes -- the SAME stash the MP3 APIC path fills, so the RPC
+     * cover pipeline has one uniform source.  The bytes are COPIED
+     * here: the mkv handle dies at this apply's tail, the mp4 view
+     * at StopPlayback, and the copy outlives both. */
+    free(g_app.meta.art_data);
+    g_app.meta.art_data = NULL;
+    g_app.meta.art_size = 0;
+    {
+        const uint8_t *cv = NULL;
+        size_t cs = 0;
+        if (is_mkv) {
+            int best = -1, best_named = -1;
+            for (int ai = 0; ai < mkv_attachment_count(mkv); ai++) {
+                const char *mi = mkv_attachment_mime(mkv, ai);
+                const char *nm = mkv_attachment_name(mkv, ai);
+                size_t abytes = 0;
+                if (!mkv_attachment_data(mkv, ai, &abytes)) continue;
+                if (abytes < 32) continue;
+                int img = (mi && _strnicmp(mi, "image/", 6) == 0);
+                if (!img && nm) {
+                    size_t nl = strlen(nm);
+                    if (nl > 4) {
+                        const char *e = nm + nl - 4;
+                        if (!_stricmp(e, ".png") || !_stricmp(e, ".jpg"))
+                            img = 1;
+                        else if (!_stricmp(e - 1, ".jpeg")
+                                 || !_stricmp(e - 1, ".webp"))
+                            img = 1;
+                    }
+                }
+                if (!img) continue;
+                best = ai;
+                if (nm && (!_strnicmp(nm, "cover", 5)
+                           || !_strnicmp(nm, "poster", 6)
+                           || !_strnicmp(nm, "front", 5)
+                           || !_strnicmp(nm, "album", 5))) {
+                    best_named = ai;
+                    break;
+                }
+            }
+            if (best_named >= 0) best = best_named;
+            if (best >= 0)
+                cv = mkv_attachment_data(mkv, best, &cs);
+        } else {
+            cv = mp4_cover_data(mp4, &cs);
+        }
+        if (cv && cs > 32 && cs <= 8 * 1024 * 1024) {
+            uint8_t *cp = (uint8_t *)malloc(cs);
+            if (cp) {
+                memcpy(cp, cv, cs);
+                g_app.meta.art_data = cp;
+                g_app.meta.art_size = (int)cs;
+                ZLOG("  rpc art: embedded cover (%zu bytes)", cs);
+            }
+        }
+    }
+    bp_rpc_art_refreshed();
     for(int i=0;i<mp4_track_count(mp4);i++) { const mp4_track_t *t=mp4_get_track(mp4,i);
         ZLOG("  track[%d]: type=%d fourcc='%s' %dx%d samples=%u lang='%s' name='%s'",
              i, t->type, t->codec_fourcc, t->width, t->height, t->sample_count,
@@ -22177,7 +24538,7 @@ static void ApplyVideoOpenResult(load_result_t *r)
                  * bleeds into the next video" class. Zeroed pages can
                  * only ever read black. */
                 g_app.video_frame_rgb=calloc(1,rgb_sz);
-                if(g_app.video_frame_rgb) { size_t vsz=0; const uint8_t *vd=mp4_sample_view(mp4,g_app.video_track,0,&vsz);
+                if(g_app.video_frame_rgb) { g_app.video_rgb_w=g_app.video_width; g_app.video_rgb_h=g_app.video_height; size_t vsz=0; const uint8_t *vd=mp4_sample_view(mp4,g_app.video_track,0,&vsz);
                     ZLOG("  MJPEG first sample: vsz=%zu", vsz);
                     if(vsz>0) { jpeg_image_t img={0}; int jrc=jpeg_decode(vd,vsz,&img); ZLOG("  jpeg_decode rc=%d img=%dx%d", jrc, img.width, img.height);
                         if(jrc==0&&img.width==g_app.video_width&&img.height==g_app.video_height) { memcpy(g_app.video_frame_rgb,img.rgb,rgb_sz); g_app.video_supported=1; ZLOG("  MJPEG first frame OK"); } jpeg_image_free(&img); } }  /* view, no free */
@@ -22185,6 +24546,7 @@ static void ApplyVideoOpenResult(load_result_t *r)
                 ZLOG("  codec: H.264 (avc1/avc3)");
                 g_app.video_frame_rgb=calloc(1,rgb_sz);   /* see MJPEG note: never the old session's pages */
                 if(g_app.video_frame_rgb) {
+                    g_app.video_rgb_w=g_app.video_width; g_app.video_rgb_h=g_app.video_height;
                     if(g_app.video_track->codec_config&&g_app.video_track->codec_config_size>0) {
                         ZLOG("  creating H.264 decoder, config_size=%d", g_app.video_track->codec_config_size);
                         g_app.h264_dec=h264dec_create(g_app.video_track->codec_config,g_app.video_track->codec_config_size,g_app.video_width,g_app.video_height);
@@ -22230,6 +24592,20 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                         h264dec_decode_frame(
                                             hprobe, NULL, 0,
                                             g_app.video_frame_rgb);
+                                } else {
+                                    /* the v1.0.6 refusal lane: a video
+                                     * track the decoder cannot serve
+                                     * used to fall back to audio mode
+                                     * SILENTLY (a 3840x2160 High@L5.1
+                                     * CABAC file, refused at SPS parse
+                                     * under the old 2048x2048 cap).
+                                     * Say WHY, in the same status
+                                     * voice the AV1 branch uses. */
+                                    const char *why = h264_last_refusal();
+                                    if (why && why[0])
+                                        SetStatus("H.264 not supported"
+                                                  " (%s) -- audio only",
+                                                  why);
                                 }
                                 if(hprobe) h264dec_destroy(hprobe);
                                 /* view, no free */
@@ -22246,6 +24622,7 @@ static void ApplyVideoOpenResult(load_result_t *r)
                  * exactly this size. */
                 g_app.video_frame_rgb=calloc(1,rgb_sz);
                 if(g_app.video_frame_rgb) {
+                    g_app.video_rgb_w=g_app.video_width; g_app.video_rgb_h=g_app.video_height;
                     ZLOG("  creating AV1 decoder %dx%d", g_app.video_width, g_app.video_height);
                     g_app.av1_dec=av1dec_create(g_app.video_width,g_app.video_height);
                     if(g_app.av1_dec && g_app.video_track->codec_config &&
@@ -22260,6 +24637,32 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                                      g_app.video_track->codec_config,
                                                      g_app.video_track->codec_config_size);
                         ZLOG("  av1C seed: %d seq headers", nseq);
+                        /* the DFD arm rides BEFORE the sample-0 probe
+                         * so the first frame's planes allocate at
+                         * the fit geometry (the engine latches off the
+                         * seeded seq header; in-band-only streams
+                         * latch at the probe's own seq parse) */
+                        dfd_session_arm();
+                        /* THE RGB-STAGING PACK-DOWN (the sixteenth
+                         * round): every DFD frame is fit-sized, so
+                         * the legacy fallback's staging never needs
+                         * the native 4Kx3 extent -- 23.7MB -> 5.9MB
+                         * at 4K-on-1080p. calloc (zeroed) per the
+                         * open-time contract above; nothing has
+                         * published yet at this point (the sample-0
+                         * probe runs after us). */
+                        if (g_dfd_on && g_dfd_w >= 2 && g_dfd_h >= 2
+                            && g_dfd_w < g_app.video_width) {
+                            size_t fsz = (size_t)g_dfd_w
+                                       * (size_t)g_dfd_h * 3;
+                            uint8_t *nb = (uint8_t *)calloc(1, fsz);
+                            if (nb) {
+                                free(g_app.video_frame_rgb);
+                                g_app.video_frame_rgb = nb;
+                                g_app.video_rgb_w = g_dfd_w;
+                                g_app.video_rgb_h = g_dfd_h;
+                            }
+                        }
                         /* the seek-planner scanners live for
                          * the whole file session (shadow + planner
                          * contexts, av1C-seeded like the codec) */
@@ -22273,7 +24676,20 @@ static void ApplyVideoOpenResult(load_result_t *r)
                         if(vsz>0) {
                             int arc=av1dec_decode_frame(g_app.av1_dec,vd,vsz,g_app.video_frame_rgb);
                             ZLOG("  av1dec_decode_frame rc=%d", arc);
-                            if(arc==0) g_app.video_supported=1;
+                            if(arc==0) {
+                                g_app.video_supported=1;
+                                /* the probe wrote the FIRST frame into
+                                 * video_frame_rgb at the decoder's
+                                 * ACTUAL output dims -- FIT under the
+                                 * DFD arm that rides above (the
+                                 * black-flash round: the UI's legacy
+                                 * lanes must present it at these
+                                 * dims, not the calloc record's
+                                 * native). */
+                                av1dec_last_out_dims(g_app.av1_dec,
+                                                     &g_app.video_rgb_w,
+                                                     &g_app.video_rgb_h);
+                            }
                             else if (av1dec_seq_unsupported(g_app.av1_dec)) {
                                 ZLOG("  AV1 geometry refused "
                                      "(4:4:4 / 4:2:2 / 10+bit)");
@@ -22326,6 +24742,8 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                             g_app.av1_dec,
                                             g_app.video_track->codec_config,
                                             g_app.video_track->codec_config_size);
+                                    dfd_session_arm();   /* fresh decoder:
+                                        same session target */
                                     ZLOG("  AV1 probe retry round %d",
                                          rnd);
                                     for (uint32_t rs = 0;
@@ -22344,6 +24762,10 @@ static void ApplyVideoOpenResult(load_result_t *r)
                                             seekscan_shadow(rv, rsz, 0);
                                         if (rc2 == 0) {
                                             g_app.video_supported = 1;
+                                            av1dec_last_out_dims(
+                                                g_app.av1_dec,
+                                                &g_app.video_rgb_w,
+                                                &g_app.video_rgb_h);
                                             ZLOG("  probe retry: frame "
                                                  "at sample %u -> "
                                                  "video ON", rs);
@@ -22365,6 +24787,10 @@ static void ApplyVideoOpenResult(load_result_t *r)
         }
     }
     ZLOG("  video_supported=%d", g_app.video_supported);
+    /* the v1.0.6 lane policy: a video-capable open arms the D2D lane
+     * for the session (the prewarm spawns inside the loader phase;
+     * audio-only sessions never do, and stay on the GDI lane). */
+    if (g_app.video_supported) bp_d2d_arm();
     QueryPerformanceCounter(&atB);   /* first-frame probe done */
     /* Audio: support raw PCM, AAC and Opus.
  * the arm is EXTRACTED (arm_audio_track_mp4, the
@@ -22441,6 +24867,11 @@ static void ApplyVideoOpenResult(load_result_t *r)
         SMTc_SetThumbnail(NULL, 0);   /* icon now; hunt upgrades it */
         SMTc_SetMetadata(wtitle, NULL);
     }
+    /* the session is live: the Discord presence lifts off here, and a
+     * pending DisplayFit-reload seek (the settings hot swap) fires
+     * exactly once, now that the session can really seek */
+    bp_rpc_update("open");
+    bp_pending_seek_fire();
     video_thumb_start();
     ZLOG("  smtc: video session begun (thumb hunt %s)",
          g_thumb_thread ? "launched" : "not applicable");
@@ -22805,7 +25236,7 @@ static HDC GetBackBuffer(HDC screen, int w, int h) {
      * touches this buffer). */
     {
         RECT zr = { 0, 0, w, h };
-        HBRUSH zb = CreateSolidBrush(RGB(10, 10, 12));  /* base canvas */
+        HBRUSH zb = CreateSolidBrush(bp_th(RGB(10, 10, 12)));  /* base canvas */
         if (zb) { FillRect(g_back_dc, &zr, zb); DeleteObject(zb); }
     }
     g_back_w = w; g_back_h = h;
@@ -22830,6 +25261,8 @@ static HDC GetBackBuffer(HDC screen, int w, int h) {
  * blit, not a window-sized filter. */
 static HDC     g_vcache_dc = NULL;
 static HBITMAP g_vcache_bm = NULL;
+static void  *g_vcache_bits = NULL;   /* the DIB section's memory
+ * (r22: kept for the paint witnesses -- the stretch output audit) */
 static int     g_vcache_w = 0, g_vcache_h = 0;
 static LONG    g_vcache_serial = -1;
 static int     g_vcache_dx, g_vcache_dy, g_vcache_dw, g_vcache_dh;
@@ -22900,7 +25333,7 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
             g_vcache_dc = CreateCompatibleDC(scr);
             g_vcache_bm = (g_vcache_dc != NULL)
                 ? CreateDIBSection(scr, &bi, DIB_RGB_COLORS,
-                                   NULL, NULL, 0) : NULL;
+                                   &g_vcache_bits, NULL, 0) : NULL;
             ReleaseDC(NULL, scr);
             if (!g_vcache_dc || !g_vcache_bm) {
                 if (g_vcache_dc) { DeleteDC(g_vcache_dc); g_vcache_dc = NULL; }
@@ -22958,6 +25391,40 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
         StretchDIBits(g_vcache_dc, 0, 0, dw, dh, 0, 0, src_w, src_h,
                       src, &bi, DIB_RGB_COLORS, SRCCOPY);
         SetStretchBltMode(g_vcache_dc, old_mode);
+#ifdef Z_DEBUG
+        /* R22 cache witness: the DIB's own bytes right after the
+         * stretch -- if the INPUT (R22BLIT) was colorful and THIS is
+         * gray, wine's StretchDIBits-HALFTONE-into-a-DIBSection is
+         * the corrupter; if this is colorful, the BitBlt out is. */
+        {
+            static int r22c_n = 0;
+            if (r22c_n < 4 && g_vcache_bits) {
+                r22c_n++;
+                double rs = 0, gs = 0, bs = 0, sat = 0;
+                long sn = 0, pn = 0;
+                const unsigned char *px =
+                    (const unsigned char *)g_vcache_bits;
+                for (int r = 0; r < dh; r += 4)
+                    for (int c = 0; c < dw; c += 8) {
+                        const unsigned char *q =
+                            px + ((size_t)r * dw + c) * 4;
+                        int rr = q[2], gg = q[1], bb = q[0];
+                        rs += rr; gs += gg; bs += bb; pn++;
+                        int mx = rr > gg ? (rr > bb ? rr : bb)
+                                : (gg > bb ? gg : bb);
+                        int mn = rr < gg ? (rr < bb ? rr : bb)
+                                : (gg < bb ? gg : bb);
+                        if (mx > 10) {
+                            sat += (mx - mn) * 100.0 / mx;
+                            sn++;
+                        }
+                    }
+                ZLOG("R22VCACHE: after stretch %dx%d RGB=(%.0f,%.0f,%.0f)"
+                     " meanSat=%.1f%%", dw, dh, rs / pn, gs / pn,
+                     bs / pn, sn ? sat / sn : -1.0);
+            }
+        }
+#endif
         g_vcache_serial = serial;
         g_vcache_blur = blurred;
         g_vcache_dx = dx; g_vcache_dy = dy;
@@ -22971,6 +25438,45 @@ static void vcache_stretch_blit(HDC buf, const uint8_t *src,
             BitBlt(buf, isr.left, isr.top,
                    isr.right - isr.left, isr.bottom - isr.top,
                    g_vcache_dc, isr.left - dx, isr.top - dy, SRCCOPY);
+#ifdef Z_DEBUG
+        /* R22 back-buffer witness: read pixels back out of the back
+         * buffer DC after the blit (GetPixel -- GetDIBits refuses a
+         * selected bitmap) -- if the VCACHE was colorful and THIS is
+         * gray, the DIB->DDB BitBlt is the corrupter; if this is
+         * colorful the final present is. */
+        {
+            static int r22d_n = 0;
+            if (r22d_n < 6 && isr.right > isr.left + 64
+                && isr.bottom > isr.top + 32) {
+                r22d_n++;
+                double rs = 0, gs = 0, bs = 0, sat = 0;
+                long sn = 0, pn = 0;
+                int cy = (isr.top + isr.bottom) / 2;
+                int cx = (isr.left + isr.right) / 2;
+                for (int r = cy - 16; r < cy + 16; r += 2)
+                    for (int c = cx - 32; c < cx + 32; c += 4) {
+                        COLORREF px = GetPixel(buf, c, r);
+                        if (px == CLR_INVALID) continue;
+                        int rr = (int)(px & 0xFF);
+                        int gg = (int)((px >> 8) & 0xFF);
+                        int bb = (int)((px >> 16) & 0xFF);
+                        rs += rr; gs += gg; bs += bb; pn++;
+                        int mx = rr > gg ? (rr > bb ? rr : bb)
+                                : (gg > bb ? gg : bb);
+                        int mn = rr < gg ? (rr < bb ? rr : bb)
+                                : (gg < bb ? gg : bb);
+                        if (mx > 10) {
+                            sat += (mx - mn) * 100.0 / mx;
+                            sn++;
+                        }
+                    }
+                if (pn)
+                    ZLOG("R22BACK: after blit RGB=(%.0f,%.0f,%.0f)"
+                         " meanSat=%.1f%%", rs / pn, gs / pn, bs / pn,
+                         sn ? sat / sn : -1.0);
+            }
+        }
+#endif
     }
 }
 
@@ -23011,8 +25517,9 @@ static COLORREF g_d2d_text_rgb = RGB(0, 0, 0);
 static int g_d2d_char_extra = 0; /* SetTextCharacterExtra twin */
 static int g_d2d_cur_fmt = -1;   /* current font: 0 g_hfont, 1 title,
                                   * 2 artist, 3 time, 4 rec */
-static IDWriteTextFormat *g_d2d_fmt[5] = {0};
-static int g_d2d_fmt_calib[5] = {0, 0, 0, 0, 0};
+static IDWriteTextFormat *g_d2d_fmt[6] = {0};   /* idx 5: the FIXED
+                                               * title-bar wordmark */
+static int g_d2d_fmt_calib[6] = {0, 0, 0, 0, 0, 0};
 
 /* D2D mode is active for THIS paint call: NULL HDC token + live RT. */
 #define D2D_PAINT(hdc) ((g_d2d_on == 1) && (g_d2d_rt != NULL) && ((hdc) == NULL))
@@ -23240,16 +25747,25 @@ static const wchar_t *d2d_font_family(int idx) {
     return idx == 2 ? L"Segoe UI Light" : L"Segoe UI";
 }
 static DWRITE_FONT_WEIGHT d2d_font_weight(int idx) {
-    if (idx == 1 || idx == 4) return DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    if (idx == 1 || idx == 4 || idx == 5) return DWRITE_FONT_WEIGHT_SEMI_BOLD;
     if (idx == 2) return DWRITE_FONT_WEIGHT_LIGHT;
     return DWRITE_FONT_WEIGHT_NORMAL;
 }
+/* (v1.0.6) drop every cached DWrite format -- the Font Size Apply
+ * rebuilds them at the new bpfs() scale (called on the UI thread,
+ * outside any paint).  fwd-declared for bp_ui_fonts_recreate. */
+static void d2d_fmt_drop(void);
 static int d2d_font_px(int idx) {
+    /* (v1.0.6) the Font Size setting scales every UI slot through
+     * bpfs(); the title bar's own two slots stay FIXED (the field's
+     * immunity rule). */
     switch (idx) {
-        case 1: return 22;
-        case 2: return 14;
-        case 3: case 4: return 12;
-        default: return 15;
+        case 1: return bpfs(22);
+        case 2: return bpfs(14);
+        case 3: return bpfs(12);
+        case 4: return 12;    /* FIXED: the Export pill (title bar) */
+        case 5: return 22;    /* FIXED: the wordmark (title bar) */
+        default: return bpfs(15);
     }
 }
 static HFONT d2d_font_handle(int idx) {
@@ -23258,12 +25774,180 @@ static HFONT d2d_font_handle(int idx) {
         case 2: return g_hfont_artist;
         case 3: return g_hfont_time;
         case 4: return g_hfont_rec;
+        case 5: return g_hfont_tbname;
         default: return g_hfont;
     }
 }
 
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+/* (r33 RIG INSTRUMENT -- BRAN_D2D_TEXTGDI=1, never the product)
+ * Wine 8.0's d2d1 draws NOTHING for ID2D1RenderTarget::DrawText /
+ * DrawTextLayout (the symbol names are in the DLL, the pixels are not):
+ * every DirectWrite string of the D2D lane -- title bar wordmark, deck
+ * title/artist/time, overlay labels -- was MISSING from the Linux rig
+ * captures while the GDI lane showed all of it.  With this flag the rig
+ * creates its Hwnd target GDI-compatible, BATCHES every d2d_text_out
+ * string (x, y, format index, colour, character extra, the D2D clip
+ * stack top) and draws the batch once per frame through
+ * ID2D1GdiInteropRenderTarget::GetDC with the SAME HFONT / colour /
+ * spacing / clip rect the D2D lane uses.  The capture then shows the
+ * complete frame: D2D shapes + text at the D2D positions (GDI metrics;
+ * the DWrite formats are calibrated to those same GDI extents).
+ * TextExtU8 measures through the same GDI font while the flag is on,
+ * so every centering computation matches the drawn glyphs. */
+static int g_d2d_tg = -1;                       /* -1: env not read yet */
+static ID2D1GdiInteropRenderTarget *g_d2d_gi = NULL;
+typedef struct {
+    int x, y, fmt, extra, n;
+    COLORREF col;
+    int clipped;
+    RECT clip;
+    wchar_t s[300];
+} d2d_tg_item;
+static d2d_tg_item g_d2d_tgq[256];
+static int g_d2d_tgq_n = 0;
+static RECT g_d2d_tg_clip_st[8];
+static int g_d2d_tg_clip_n = 0;
+
+static int d2d_tg_on(void) {
+    if (g_d2d_tg < 0) {
+        const char *e = getenv("BRAN_D2D_TEXTGDI");
+        g_d2d_tg = (e && e[0] == '1') ? 1 : 0;
+    }
+    return g_d2d_tg;
+}
+
+/* rig-only: BRAN_SEEKLOG=<file> appends one line per seek-bar paint
+ * (fill width, progress, the transformed track and fill colours) so a
+ * capture's bar geometry can be checked against the numbers. */
+static void d2d_seek_log(int seek_w, int fill_w, int pmil, int track, int fill) {
+    static int n_log = 0;
+    const char *e = getenv("BRAN_SEEKLOG");
+    FILE *f;
+    if (!e || !*e || n_log >= 40) return;
+    f = fopen(e, "a");
+    if (!f) return;
+    n_log++;
+    fprintf(f, "seek_w=%d fill_w=%d progress=%d/1000 track=%06X fill=%06X\n",
+            seek_w, fill_w, pmil, (unsigned)track, (unsigned)fill);
+    fclose(f);
+}
+static void d2d_gi_drop(void) {
+    if (g_d2d_gi) { ID2D1GdiInteropRenderTarget_Release(g_d2d_gi); g_d2d_gi = NULL; }
+    g_d2d_tgq_n = 0;
+    g_d2d_tg_clip_n = 0;
+}
+/* the D2D PushAxisAlignedClip stack: each level INTERSECTS the one under
+ * it (SelectClipRgn would replace -- the GDI lane's own quirk); the
+ * proxy applies the intersected rect to the GDI DC per string. */
+static void d2d_tg_clip_push(int x, int y, int w, int h) {
+    if (g_d2d_tg_clip_n >= 8) return;
+    RECT r = { x, y, x + w, y + h };
+    if (g_d2d_tg_clip_n > 0) {
+        RECT t = g_d2d_tg_clip_st[g_d2d_tg_clip_n - 1];
+        if (r.left < t.left) r.left = t.left;
+        if (r.top < t.top) r.top = t.top;
+        if (r.right > t.right) r.right = t.right;
+        if (r.bottom > t.bottom) r.bottom = t.bottom;
+    }
+    g_d2d_tg_clip_st[g_d2d_tg_clip_n++] = r;
+}
+static void d2d_tg_clip_pop(void) {
+    if (g_d2d_tg_clip_n > 0) g_d2d_tg_clip_n--;
+}
+static void d2d_tg_queue(int x, int y, const char *s) {
+    if (g_d2d_tgq_n >= (int)(sizeof(g_d2d_tgq) / sizeof(g_d2d_tgq[0]))) return;
+    d2d_tg_item *it = &g_d2d_tgq[g_d2d_tgq_n];
+    it->x = x; it->y = y;
+    it->fmt = g_d2d_cur_fmt < 0 ? 0 : g_d2d_cur_fmt;
+    it->col = g_d2d_text_rgb;
+    it->extra = g_d2d_char_extra;
+    it->clipped = g_d2d_tg_clip_n > 0;
+    if (it->clipped) it->clip = g_d2d_tg_clip_st[g_d2d_tg_clip_n - 1];
+    it->n = u8_to_w16(s, it->s, 300);
+    if (it->n > 299) it->n = 299;
+    if (it->n <= 0) return;
+    g_d2d_tgq_n++;
+}
+static void d2d_tg_measure(const char *s, int *ow, int *oh) {
+    *ow = *oh = 0;
+    HFONT f = d2d_font_handle(g_d2d_cur_fmt < 0 ? 0 : g_d2d_cur_fmt);
+    wchar_t w[1024];
+    int n = u8_to_w16(s, w, 1024);
+    if (!f || n <= 0) return;
+    HDC dc = GetDC(NULL);
+    HFONT of = (HFONT)SelectObject(dc, f);
+    int oe = SetTextCharacterExtra(dc, g_d2d_char_extra);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, w, n, &sz);
+    SetTextCharacterExtra(dc, oe);
+    SelectObject(dc, of);
+    ReleaseDC(NULL, dc);
+    *ow = sz.cx; *oh = sz.cy;
+}
+/* one GDI pass over the batch, inside the frame's Begin/EndDraw */
+static void d2d_tg_flush(void) {
+    if (!g_d2d_tgq_n || !g_d2d_gi || !g_d2d_rt || !g_d2d_drawing) {
+        g_d2d_tgq_n = 0;
+        return;
+    }
+    HDC dc = NULL;
+    if (FAILED(ID2D1GdiInteropRenderTarget_GetDC(
+            g_d2d_gi, D2D1_DC_INITIALIZE_MODE_COPY, &dc)) || !dc) {
+        g_d2d_tgq_n = 0;
+        return;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    HFONT of = (HFONT)SelectObject(dc, d2d_font_handle(0));
+    for (int i = 0; i < g_d2d_tgq_n; i++) {
+        d2d_tg_item *it = &g_d2d_tgq[i];
+        HFONT f = d2d_font_handle(it->fmt);
+        if (!f) continue;
+        SelectObject(dc, f);
+        SetTextColor(dc, it->col);
+        SetTextCharacterExtra(dc, it->extra);
+        int sv = -1;
+        if (it->clipped) {
+            sv = SaveDC(dc);
+            IntersectClipRect(dc, it->clip.left, it->clip.top,
+                              it->clip.right, it->clip.bottom);
+        }
+        TextOutW(dc, it->x, it->y, it->s, it->n);
+        if (sv >= 0) RestoreDC(dc, sv);
+    }
+    SelectObject(dc, of);
+    g_d2d_tgq_n = 0;
+    ID2D1GdiInteropRenderTarget_ReleaseDC(g_d2d_gi, NULL);
+}
+#endif /* Z_DEBUG || BRAN_RIG */
+
+static IDWriteTextFormat *d2d_get_noto_fmt(int idx);   /* fwd */
+static void d2d_noto_fmt_drop(void);                    /* fwd */
+static void d2d_fmt_drop(void) {
+    for (int i = 0; i < 6; i++) {
+        if (g_d2d_fmt[i]) {
+            IDWriteTextFormat_Release(g_d2d_fmt[i]);
+            g_d2d_fmt[i] = NULL;
+        }
+        /* (r32) THE CALIBRATION FLAG STAYS ARMED.  The r31 build reset
+         * it to 0 here, but the flag is only ever SET at d2d_init -- so
+         * after the FIRST Font Size Apply every format recreated
+         * UNCALIBRATED: DWrite drew at the raw DIP size while the GDI
+         * fonts (and every layout metric) kept the calibrated size, and
+         * the whole D2D UI -- the title bar's FIXED wordmark included
+         * -- visibly jumped ~20-25% until the app was relaunched ("the
+         * BranPlayer text on the title bar still changes when you
+         * change the text size, fixes itself when you relaunch the
+         * app").  Keeping the flag at 1 makes every drop re-calibrate
+         * against the CURRENT GDI fonts -- which is exactly what a
+         * font-scale Apply wants, and a no-op for the fixed slots. */
+        g_d2d_fmt_calib[i] = 1;   /* calibrate lazily, forever */
+    }
+    d2d_noto_fmt_drop();
+}
+
 static IDWriteTextFormat *d2d_get_fmt(int idx) {
-    if (idx < 0 || idx > 4) return NULL;
+    if (idx < 0 || idx > 5) return NULL;
     if (g_d2d_fmt[idx]) return g_d2d_fmt[idx];
     if (!g_dw_factory) return NULL;
     float size = (float)d2d_font_px(idx);
@@ -23579,7 +26263,18 @@ static int d2d_noto_redirect(uint32_t cp) {
 
 /* the Noto twin of d2d_get_fmt's sizes (one per UI format slot, no
  * GDI calibration -- there is no GDI twin of Noto to calibrate to). */
-static IDWriteTextFormat *g_d2d_noto_fmt[5] = { NULL, NULL, NULL, NULL, NULL };
+static IDWriteTextFormat *g_d2d_noto_fmt[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+
+/* (v1.0.6) the Noto sidecar formats die with the main formats on a
+ * Font Size Apply */
+static void d2d_noto_fmt_drop(void) {
+    for (int i = 0; i < 6; i++) {
+        if (g_d2d_noto_fmt[i]) {
+            IDWriteTextFormat_Release(g_d2d_noto_fmt[i]);
+            g_d2d_noto_fmt[i] = NULL;
+        }
+    }
+}
 static IDWriteTextFormat *d2d_get_noto_fmt(int idx) {
     if (idx < 0 || idx > 4) return NULL;
     if (g_d2d_noto_fmt[idx]) return g_d2d_noto_fmt[idx];
@@ -23601,6 +26296,9 @@ static IDWriteTextFormat *d2d_get_noto_fmt(int idx) {
  * letter-spacing extra (SetTextCharacterExtra twin) per character. */
 static void d2d_text_out(int x, int y, const char *s) {
     if (!g_d2d_rt || !g_dw_factory) return;
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    if (g_d2d_tg == 1 && g_d2d_gi) { d2d_tg_queue(x, y, s); return; }
+#endif
     wchar_t w[1024];
     int n = u8_to_w16(s, w, 1024);
     if (n <= 0) return;
@@ -23759,6 +26457,9 @@ static void d2d_text_out(int x, int y, const char *s) {
 static void d2d_text_ext(const char *s, int *ow, int *oh) {
     *ow = *oh = 0;
     if (!g_dw_factory) return;
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    if (g_d2d_tg == 1 && g_d2d_gi) { d2d_tg_measure(s, ow, oh); return; }
+#endif
     wchar_t w[1024];
     int n = u8_to_w16(s, w, 1024);
     if (n <= 0) return;
@@ -23825,6 +26526,9 @@ static void d2d_teardown(void) {
     bg_d2d_drop();        /* background canvas twin (RT-bound) */
     if (g_d2d_oplayer) { ID2D1Layer_Release(g_d2d_oplayer); g_d2d_oplayer = NULL; }
     if (g_d2d_brush) { ID2D1SolidColorBrush_Release(g_d2d_brush); g_d2d_brush = NULL; }
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    d2d_gi_drop();
+#endif
     if (g_d2d_rt) { ID2D1HwndRenderTarget_Release(g_d2d_rt); g_d2d_rt = NULL; }
     for (int i = 0; i < 5; i++)
         if (g_d2d_fmt[i]) { IDWriteTextFormat_Release(g_d2d_fmt[i]); g_d2d_fmt[i] = NULL; }
@@ -23873,9 +26577,21 @@ static int d2d_init(HWND hwnd, int w, int h) {
     htp.pixelSize.width = w > 0 ? w : 1;
     htp.pixelSize.height = h > 0 ? h : 1;
     htp.presentOptions = D2D1_PRESENT_OPTIONS_NONE;
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    if (d2d_tg_on()) rtp.usage = D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE;
+#endif
     if (FAILED(ID2D1Factory_CreateHwndRenderTarget(g_d2d_factory, &rtp, &htp,
                                                    &g_d2d_rt)) || !g_d2d_rt)
         { d2d_teardown(); g_d2d_on = 0; return 0; }
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    if (g_d2d_tg == 1) {
+        /* the proxy's interop interface; a QI failure simply leaves
+         * the lane drawing its normal DrawText (nothing on wine) */
+        if (FAILED(ID2D1HwndRenderTarget_QueryInterface(g_d2d_rt,
+                    &IID_ID2D1GdiInteropRenderTarget, (void **)&g_d2d_gi)))
+            g_d2d_gi = NULL;
+    }
+#endif
     D2D1_COLOR_F blk = { 0, 0, 0, 1 };
     if (FAILED(ID2D1RenderTarget_CreateSolidColorBrush(
             (ID2D1RenderTarget *)g_d2d_rt, &blk, NULL,
@@ -23891,7 +26607,7 @@ static int d2d_init(HWND hwnd, int w, int h) {
      * the size ourselves is exact and dodges the whole class.) */
     g_d2d_rt_w = htp.pixelSize.width;
     g_d2d_rt_h = htp.pixelSize.height;
-    for (int i = 0; i < 5; i++) g_d2d_fmt_calib[i] = 1;  /* calibrate lazily */
+    for (int i = 0; i < 6; i++) g_d2d_fmt_calib[i] = 1;  /* calibrate lazily */
     /* renderer banner -- on-box logs must say which backend is
  * live (the subtitle bug was invisible because every wine run
      * silently used GDI while real Windows silently used D2D). */
@@ -23954,6 +26670,9 @@ static int d2d_resize_eager(int w, int h) {
         /* the F34 path: the dead RT's caches die WITH it */
         d2d_drop_cached_bitmaps();   /* includes the ASS twin */
         d2d_video_drop();
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        d2d_gi_drop();
+#endif
         ID2D1HwndRenderTarget_Release(g_d2d_rt);
         g_d2d_rt = NULL;
         g_d2d_rt_w = g_d2d_rt_h = 0;
@@ -23969,6 +26688,13 @@ static int d2d_resize_eager(int w, int h) {
 
 static int d2d_begin(HWND hwnd, int w, int h) {
     if (g_d2d_on == 0) return 0;          /* fell back / forced GDI */
+    if (g_d2d_want == 0) return 0;        /* the v1.0.6 lane policy:
+                                          * an audio session stays on
+                                          * the GDI lane -- the D2D stack
+                                          * (d2d1/dwrite/d3d11/driver,
+                                          * ~25-35MB private) never
+                                          * loads (bp_d2d_arm latches
+                                          * this to 1 at a video open) */
     if (g_boot_d2d_hold) return 0;        /* 4: boot paints GDI */
     /* (round 8: the round-6 sizemove decline is RETIRED.  It sent
      * every drag to the GDI lane -- "the player goes GDI", the
@@ -24040,6 +26766,9 @@ static int d2d_begin(HWND hwnd, int w, int h) {
                  * hang that ends in "not responding" and a crash. */
                 d2d_drop_cached_bitmaps();   /* includes the ASS twin */
                 d2d_video_drop();
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+                d2d_gi_drop();
+#endif
                 ID2D1HwndRenderTarget_Release(g_d2d_rt);
                 g_d2d_rt = NULL;
                 return 0;
@@ -24048,6 +26777,10 @@ static int d2d_begin(HWND hwnd, int w, int h) {
             g_d2d_rt_h = nh;
         }
     }
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    g_d2d_tgq_n = 0;            /* a fresh frame: no stale text batch */
+    g_d2d_tg_clip_n = 0;
+#endif
     ID2D1RenderTarget_BeginDraw((ID2D1RenderTarget *)g_d2d_rt);
     g_d2d_drawing = 1;
     return 1;
@@ -24056,6 +26789,9 @@ static int d2d_begin(HWND hwnd, int w, int h) {
 /* Returns 1 when the target needs a full repaint next frame. */
 static int d2d_end(void) {
     if (!g_d2d_rt || !g_d2d_drawing) return 0;
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+    d2d_tg_flush();             /* the GDI text proxy, inside the frame */
+#endif
     g_d2d_drawing = 0;
     HRESULT hr = ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)g_d2d_rt, NULL, NULL);
     if (hr == (HRESULT)D2DERR_RECREATE_TARGET) {
@@ -24064,6 +26800,9 @@ static int d2d_end(void) {
         d2d_video_drop();
         if (g_d2d_oplayer) { ID2D1Layer_Release(g_d2d_oplayer); g_d2d_oplayer = NULL; }
         if (g_d2d_brush) { ID2D1SolidColorBrush_Release(g_d2d_brush); g_d2d_brush = NULL; }
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        d2d_gi_drop();
+#endif
         ID2D1HwndRenderTarget_Release(g_d2d_rt);
         g_d2d_rt = NULL;
         return 1;
@@ -24140,6 +26879,7 @@ static void SelFontU(HDC hdc, HFONT f) {
         else if (f == g_hfont_artist) g_d2d_cur_fmt = 2;
         else if (f == g_hfont_time)   g_d2d_cur_fmt = 3;
         else if (f == g_hfont_rec)    g_d2d_cur_fmt = 4;
+        else if (f == g_hfont_tbname) g_d2d_cur_fmt = 5;
         else                          g_d2d_cur_fmt = 0;
         return;
     }
@@ -24175,6 +26915,9 @@ static void PushClipRect(HDC hdc, int x, int y, int w, int h) {
         ID2D1RenderTarget_PushAxisAlignedClip(
             (ID2D1RenderTarget *)g_d2d_rt, &rc,
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        if (g_d2d_tg == 1) d2d_tg_clip_push(x, y, w, h);
+#endif
         return;
     }
     HRGN rgn = CreateRectRgn(x, y, x + w, y + h);
@@ -24184,6 +26927,9 @@ static void PushClipRect(HDC hdc, int x, int y, int w, int h) {
 static void PopClip(HDC hdc) {
     if (d2d_paint_token(hdc)) {
         ID2D1RenderTarget_PopAxisAlignedClip((ID2D1RenderTarget *)g_d2d_rt);
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        if (g_d2d_tg == 1) d2d_tg_clip_pop();
+#endif
         return;
     }
     SelectClipRgn(hdc, NULL);
@@ -24248,6 +26994,154 @@ static void d2d_drop_cached_bitmaps(void) {
     g_d2d_art_src = g_d2d_icon_src = g_d2d_icon32_src = NULL;
 }
 
+/* r33 -- the GDI lane's alpha twins of the D2D PREMULTIPLIED upload.
+ * A 32bpp DIB section that carries alpha (the idle clapperboard logo and
+ * the title-bar icon: CreateBitmapFromRGBA) has to be ALPHA-BLENDED: the
+ * plain SRCCOPY StretchBlt ignores the alpha channel and stamped the logo
+ * on an opaque BLACK slab -- invisible on the dark field, a black box on
+ * the light paper ("Light mode still looks horrible" on the GDI fallback
+ * lane).  DIBs with no alpha byte set anywhere keep the plain blit: the
+ * same test d2d_bitmap_from_hbitmap makes for the D2D lane. */
+
+/* a 32bpp DIB section's geometry; 0 unless the handle is one.  GetObject
+ * with a DIBSECTION buffer answers sizeof(DIBSECTION) only for a DIB
+ * section (a DDB answers sizeof(BITMAP)). */
+static int hbm_dib32(HBITMAP hbm, int *w, int *h) {
+    DIBSECTION ds;
+    int n = GetObjectW(hbm, sizeof ds, &ds);
+    if (n < (int)sizeof ds || ds.dsBmih.biBitCount != 32 || !ds.dsBm.bmBits)
+        return 0;
+    *w = ds.dsBmih.biWidth;
+    *h = ds.dsBmih.biHeight;
+    if (*h < 0) *h = -*h;
+    return *w > 0 && *h > 0;
+}
+
+/* the pixels of a 32bpp DIB section as a TOP-DOWN premultiplied-BGRA
+ * buffer (malloc'd, 4*w*h bytes), read through GetDIBits exactly the way
+ * d2d_bitmap_from_hbitmap reads the same DIB for the D2D lane.  Reading
+ * bmBits directly was the r33 first cut: Wine and Windows disagree on
+ * the sign a DIB section reports for a top-down DIB, and the GDI lane
+ * drew the icon upside down under Wine until a capture diff caught it. */
+static unsigned char *hbm_pixels32(HBITMAP hbm, int *w, int *h) {
+    int sw, sh;
+    if (!hbm_dib32(hbm, &sw, &sh)) return NULL;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = sw;
+    bi.bmiHeader.biHeight = -sh;   /* top-down, whatever the DIB says */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    unsigned char *px = malloc((size_t)sw * sh * 4);
+    if (!px) return NULL;
+    HDC dc = GetDC(NULL);
+    int got = GetDIBits(dc, hbm, 0, sh, px, &bi, DIB_RGB_COLORS);
+    ReleaseDC(NULL, dc);
+    if (got != sh) { free(px); return NULL; }
+    *w = sw;
+    *h = sh;
+    return px;
+}
+
+/* resample a top-down premultiplied-BGRA buffer into a fresh 32bpp
+ * top-down DIB.  GDI's own stretch is not alpha-safe (StretchBlt can
+ * clear the alpha byte; AlphaBlend ignores the HALFTONE mode), so the
+ * scale is done here, on the premultiplied data: linear filtering of
+ * premultiplied colours and their alpha keeps the bitmap premultiplied.
+ * Each output pixel averages K x K bilinear taps spread over its source
+ * footprint (K = the shrink factor, at most 4): smooth on the 64 -> 153
+ * upscale of the idle logo, alias-free on the 64 -> 18 title-bar icon. */
+static HBITMAP hbm_premul_scaled(HDC hdc, const unsigned char *src, int sw, int sh,
+                                 int dw, int dh) {
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = dw;
+    bi.bmiHeader.biHeight = -dh;   /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits;
+    HBITMAP out = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!out) return NULL;
+    int k = 1;
+    if (sw > dw) k = (sw + dw - 1) / dw;
+    if (sh > dh && (sh + dh - 1) / dh > k) k = (sh + dh - 1) / dh;
+    if (k > 4) k = 4;
+    const float fx = (float)sw / dw, fy = (float)sh / dh;
+    unsigned char *dst = (unsigned char *)bits;
+    for (int y = 0; y < dh; y++) {
+        for (int x = 0; x < dw; x++) {
+            float sb = 0, sg = 0, sr = 0, sa = 0;
+            for (int j = 0; j < k; j++) {
+                float sy = (y + (j + 0.5f) / k) * fy - 0.5f;   /* bilinear taps */
+                for (int i = 0; i < k; i++) {
+                    float sx = (x + (i + 0.5f) / k) * fx - 0.5f;
+                    int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
+                    float tx = sx - x0, ty = sy - y0;
+                    if (x0 < 0) { x0 = 0; tx = 0; }
+                    if (y0 < 0) { y0 = 0; ty = 0; }
+                    if (x0 > sw - 1) { x0 = sw - 1; tx = 0; }
+                    if (y0 > sh - 1) { y0 = sh - 1; ty = 0; }
+                    int x1 = x0 + 1 < sw ? x0 + 1 : x0;
+                    int y1 = y0 + 1 < sh ? y0 + 1 : y0;
+                    const unsigned char *p00 = src + ((size_t)y0 * sw + x0) * 4;
+                    const unsigned char *p10 = src + ((size_t)y0 * sw + x1) * 4;
+                    const unsigned char *p01 = src + ((size_t)y1 * sw + x0) * 4;
+                    const unsigned char *p11 = src + ((size_t)y1 * sw + x1) * 4;
+                    float w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty);
+                    float w01 = (1 - tx) * ty,      w11 = tx * ty;
+                    sb += p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+                    sg += p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+                    sr += p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+                    sa += p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+                }
+            }
+            float n = (float)k * k;
+            unsigned char *o = dst + ((size_t)y * dw + x) * 4;
+            o[0] = (unsigned char)(sb / n + 0.5f);
+            o[1] = (unsigned char)(sg / n + 0.5f);
+            o[2] = (unsigned char)(sr / n + 0.5f);
+            o[3] = (unsigned char)(sa / n + 0.5f);
+        }
+    }
+    return out;
+}
+
+/* GDI only: draw the alpha DIB scaled into (x,y,dw,dh) through a fresh
+ * 1:1 AlphaBlend (premultiplied source, AC_SRC_ALPHA).  Returns 0 when
+ * the bitmap carries no alpha or the temp DIB could not be made -- the
+ * caller then takes the plain blit. */
+static int hbm_alpha_blend(HDC hdc, HBITMAP hbm, int x, int y, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return 0;
+    int sw = 0, sh = 0;
+    unsigned char *px = hbm_pixels32(hbm, &sw, &sh);
+    if (!px) return 0;
+    /* the D2D upload's test: opaque unless the DIB really carries alpha */
+    int has_alpha = 0;
+    for (size_t i = 0; i < (size_t)sw * sh && !has_alpha; i++)
+        has_alpha = (px[i * 4 + 3] != 0);
+    HBITMAP tmp = has_alpha ? hbm_premul_scaled(hdc, px, sw, sh, dw, dh) : NULL;
+    free(px);
+    if (!tmp) return 0;
+    HDC mem = CreateCompatibleDC(hdc);
+    if (!mem) { DeleteObject(tmp); return 0; }
+    HBITMAP hold = (HBITMAP)SelectObject(mem, tmp);
+    BLENDFUNCTION bf;
+    memset(&bf, 0, sizeof bf);
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    AlphaBlend(hdc, x, y, dw, dh, mem, 0, 0, dw, dh, bf);
+    SelectObject(mem, hold);
+    DeleteDC(mem);
+    DeleteObject(tmp);
+    return 1;
+}
+
 /* Draw an HBITMAP source scaled into (x,y,w,h) -- both backends. */
 static void DrawHBitmapC(HDC hdc, HBITMAP hbm, int sw, int sh,
                          int x, int y, int dw, int dh) {
@@ -24277,11 +27171,16 @@ static void DrawHBitmapC(HDC hdc, HBITMAP hbm, int sw, int sh,
         }
         return;
     }
+    /* r33: see the hbm_alpha_blend note above -- alpha DIBs blend, the
+     * rest take the plain HALFTONE blit exactly as before. */
+    if (hbm_alpha_blend(hdc, hbm, x, y, dw, dh))
+        return;
     HDC mem = CreateCompatibleDC(hdc);
-    SelectObject(mem, hbm);
+    HBITMAP hold = (HBITMAP)SelectObject(mem, hbm);
     int om = SetStretchBltMode(hdc, HALFTONE);
     StretchBlt(hdc, x, y, dw, dh, mem, 0, 0, sw, sh, SRCCOPY);
     SetStretchBltMode(hdc, om);
+    SelectObject(mem, hold);
     DeleteDC(mem);
 }
 
@@ -24458,7 +27357,18 @@ static int d2d_video_snapshot(void) {
         s282_tag = &s282_branch;
     }
 #endif
-    int vw = g_app.video_width, vh = g_app.video_height;
+    /* the legacy lane reads the RECORDED write dims (the black-flash
+     * round: a DFD-lane legacy present writes a fit-sized frame into
+     * the native-sized buffer; presenting it at native dims painted a
+     * quarter frame over black). The container dims remain the
+     * fallback until the first writer records (the sealed native
+     * behavior -- and the probe paths record native at calloc). */
+    int vw = g_app.video_rgb_w, vh = g_app.video_rgb_h;
+    if (vw <= 0 || vw > g_app.video_width
+        || vh <= 0 || vh > g_app.video_height) {
+        vw = g_app.video_width;
+        vh = g_app.video_height;
+    }
     if (vw <= 0 || vh <= 0) return 0;
     /* BGRA publication -- upload DIRECTLY from the video
      * thread's stage: no widen, no staging copy, no lock held across
@@ -24499,6 +27409,18 @@ static int d2d_video_snapshot(void) {
                 return 1;   /* bitmap already holds these pixels */
             }
             InterlockedIncrement(&g_app.video_bgra_inflight);
+        } else if (g_app.video_bgra
+                   && g_app.video_bgra_serial < bser
+                   && InterlockedAdd(&g_app.video_bgra_inflight, 0) == 0) {
+            /* STALE-PUBLICATION ACK (the DisplayFit round): see the
+             * GDI grab's twin note -- a publication the serial stream
+             * moved past is dead to the grab; ack it so the video
+             * thread's stage rotation un-sticks.  The inflight fence
+             * keeps any live upload's stage un-acked. */
+            LONG bs = g_app.video_bgra_serial;
+            LONG ud = InterlockedAdd(&vq_bgra_ui_done, 0);
+            if (bs > ud)
+                InterlockedExchange(&vq_bgra_ui_done, bs);
         }
         LeaveCriticalSection(&g_app.video_lock);
         if (bst) {
@@ -24979,8 +27901,16 @@ static HBITMAP CreateBitmapFromRGBA(HDC screen, const unsigned char *rgba, int w
 #define TITLE_BAR_H 36
 #define TB_BTN_W 46
 #define TB_BTN_H TITLE_BAR_H
-static int g_tb_hover = 0;   /* 0=none, 1=min, 2=max, 3=close */
+static int g_tb_hover = 0;   /* 0=none, 1=min, 2=max, 3=close, 4=gear */
 static int g_tb_pressed = 0;
+/* THE SETTINGS GEAR (the v1.0.6 feature round): sits on the title
+ * bar to the RIGHT of the "BranPlayer" text, with a comfortable
+ * gap so it never feels crammed ("should not be directly next, but
+ * add a little bit of space").  The painter publishes the hit rect;
+ * TitleBarHitTest answers 4 inside it.  The title bar is immune to
+ * every setting (fonts + theme), and the gear inherits that: it is
+ * drawn with the title bar's own fixed glyph colors. */
+static int g_gear_x = 0, g_gear_w = 0;   /* published by the painter */
 /* Volume control state */
 static int g_vol_dragging = 0;   /* 1 when dragging volume slider */
 static int g_vol_drag_overlay = 0; /* 1 = the OVERLAY deck slider
@@ -25048,6 +27978,34 @@ static int g_vol_x = 0, g_vol_y = 0, g_vol_w = 0, g_vol_h = 0; /* cached geometr
                                  * -- one bar below the window block
                                  * only) */
 static HFONT g_wmenu_font = NULL;          /* "Segoe UI" -11, lazy */
+
+/* ---- the UI font set (the v1.0.6 Font Size setting) ------------------
+ * Every UI font height flows through bpfs() (the resolved scale).
+ * The ONE exempt surface is the title bar (the field's own rule:
+ * "not the title bar, title bar shouldn't change, I will say this
+ * now so it applies to all settings in the future"): g_hfont_tbname
+ * (the "BranPlayer" wordmark) and g_hfont_rec (the Export pill) are
+ * created at FIXED sizes and never rescaled.  Recreated at WM_CREATE
+ * and by the settings Apply whenever Font Size changes. */
+static void bp_ui_fonts_recreate(void) {
+    if (g_hfont) DeleteObject(g_hfont);
+    if (g_hfont_title) DeleteObject(g_hfont_title);
+    if (g_hfont_artist) DeleteObject(g_hfont_artist);
+    if (g_hfont_time) DeleteObject(g_hfont_time);
+    if (g_hfont_tbname) DeleteObject(g_hfont_tbname);
+    g_hfont = CreateFontW(bpfs(15),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
+    g_hfont_title = CreateFontW(bpfs(22),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
+    g_hfont_artist = CreateFontW(bpfs(14),0,0,0,FW_LIGHT,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI Light");
+    g_hfont_time = CreateFontW(bpfs(12),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
+    /* the title-bar wordmark: FIXED 22px whatever the setting says */
+    g_hfont_tbname = CreateFontW(22,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
+    /* g_hfont_rec (Export pill) stays FIXED too: created at WM_CREATE */
+    /* the window menu font recreates lazily at its next draw */
+    if (g_wmenu_font) { DeleteObject(g_wmenu_font); g_wmenu_font = NULL; }
+    /* the DWrite format cache rebuilds at the new bpfs() scale (the
+     * fixed title-bar slots keep their fixed pixels) */
+    d2d_fmt_drop();
+}
 static int   g_wmenu_zoomed = 0;           /* IsZoomed at open time */
 static HMENU g_wmenu_live = NULL;         /* the
                                            * menu currently in its
@@ -25166,8 +28124,8 @@ static void bp_bran_open_dialog(HWND main) {
  * (button down) from the plain hover. */
 static COLORREF bp_wmenu_hot_fill(int pressed) {
     if (pressed)
-        return RGB(94, 34, 34);    /* #5E2222: brighter red */
-    return RGB(68, 26, 28);        /* #441A1C: faint red */
+        return bp_th(RGB(94, 34, 34));    /* #5E2222: brighter red */
+    return bp_th(RGB(68, 26, 28));        /* #441A1C: faint red */
 }
 
 /* one row's glyph in the gutter, 12x12 centered,
@@ -25205,7 +28163,7 @@ static void bp_wmenu_glyph(HDC dc, int row, int x, int y,
          * the back's bottom-right edge with the row's dark fill
          * first, then the 1px outline */
         RECT fr = { cx - 3, cy - 3, cx + 6, cy + 6 };
-        HBRUSH db = CreateSolidBrush(RGB(28, 28, 32));
+        HBRUSH db = CreateSolidBrush(bp_th(RGB(28, 28, 32)));
         RECT fillr = { fr.left + 1, fr.top + 1,
                        fr.right - 1, fr.bottom - 1 };
         FillRect(dc, &fillr, db);
@@ -25497,7 +28455,7 @@ static void bp_wmenu_draw_row(DRAWITEMSTRUCT *di) {
         && (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
     int hot = sel && !dis;
     HBRUSH fb = CreateSolidBrush(
-        hot ? bp_wmenu_hot_fill(pressed) : RGB(28, 28, 32));
+        hot ? bp_wmenu_hot_fill(pressed) : bp_th(RGB(28, 28, 32)));
     FillRect(di->hDC, &di->rcItem, fb);
     DeleteObject(fb);
     if (row == 5 || row == 12) {
@@ -25514,7 +28472,7 @@ static void bp_wmenu_draw_row(DRAWITEMSTRUCT *di) {
                                      * the BOTTOM (12), still last. */
         int cy = (di->rcItem.top + di->rcItem.bottom) / 2;
         HPEN p = CreatePen(PS_SOLID | PS_ENDCAP_ROUND, 1,
-                           RGB(229, 57, 53));
+                           bp_th(RGB(229, 57, 53)));
         HPEN op = (HPEN)SelectObject(di->hDC, p);
         MoveToEx(di->hDC, di->rcItem.left + 10, cy, NULL);
         LineTo(di->hDC, di->rcItem.right - 10, cy);
@@ -25525,9 +28483,13 @@ static void bp_wmenu_draw_row(DRAWITEMSTRUCT *di) {
     SetBkMode(di->hDC, TRANSPARENT);
     /* greyed = the classic 40% text; enabled = the chrome's
      * near-white; hot = pure white on the red */
+    /* (r34) the hot label is WHITE on the dark faint-red band -- but the
+     * light ramp themes that band to a light-red tint, where white is
+     * ink-on-nothing: on the light themes the hot row keeps its ink. */
     SetTextColor(di->hDC,
-        dis ? RGB(122, 122, 130)
-            : hot ? RGB(255, 255, 255) : RGB(230, 230, 234));
+        dis ? bp_th(RGB(122, 122, 130))
+            : hot ? ((g_theme_light) ? bp_txt_hi() : bp_th(RGB(255, 255, 255)))
+                  : bp_th(RGB(230, 230, 234)));
     /* the icon gutter (every row reserves it; glyphs only where a
      * classic system menu shows one) */
     bp_wmenu_glyph(di->hDC, row, di->rcItem.left + 7, di->rcItem.top,
@@ -25548,7 +28510,7 @@ static void bp_wmenu_draw_row(DRAWITEMSTRUCT *di) {
          * listed. */
         RECT ar = di->rcItem;
         ar.right -= 10;
-        SetTextColor(di->hDC, RGB(160, 160, 170));
+        SetTextColor(di->hDC, bp_th(RGB(160, 160, 170)));
         DrawTextW(di->hDC, g_wmenu_acc[row], -1, &ar,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
@@ -25612,7 +28574,7 @@ static void bp_wmenu_show(HWND main, int sx, int sy) {
      * no light gutter, on every Windows and wine. */
     {
         static HBRUSH s_face = NULL;
-        if (!s_face) s_face = CreateSolidBrush(RGB(28, 28, 32));
+        if (!s_face) s_face = CreateSolidBrush(bp_th(RGB(28, 28, 32)));
         MENUINFO minfo;
         memset(&minfo, 0, sizeof minfo);
         minfo.cbSize = sizeof minfo;
@@ -25799,6 +28761,17 @@ static void DrawAALine(HDC hdc, int x1, int y1, int x2, int y2, int thick, COLOR
     int bw = (maxx - minx) + pad * 2;
     int bh = (maxy - miny) + pad * 2;
     if(bw <= 0 || bh <= 0) return;
+    /* (r33) an axis-aligned 1-px rule needs no key: fill it directly.
+     * The magenta-key downscale below came out of the GDI lane as (r,0,b)
+     * and 2px thick -- the settings window's top/bottom rules were
+     * magenta (214,0,213) on the light base, purple (56,0,66) on dark. */
+    if (thick == 1 && (y1 == y2 || x1 == x2)) {
+        RECT lr = { minx, miny, maxx + 1, maxy + 1 };
+        HBRUSH lb = CreateSolidBrush(c);
+        FillRect(hdc, &lr, lb);
+        DeleteObject(lb);
+        return;
+    }
     int scale = AA_SCALE;
     int hw = bw * scale, hh = bh * scale, hthick = thick * scale;
     HDC mem = CreateCompatibleDC(hdc);
@@ -26004,7 +28977,13 @@ static void DrawVolumeGlyph(HDC buf, int cx, int cy, int vol, int muted,
          * X (state 2 == variant 2) and mute rendered one wave. */
         int variant = muted ? 2 : (vol >= 50 ? 1 : 0);
         const vol_mask_t *mk = vol_mask(variant);
-        int base = muted ? 150 : (hover ? 244 : 226);
+        /* (r32) the glyph colors ride the theme transform now -- the
+         * r31 build drew fixed near-white pixels, invisible on the
+         * light-mode title bar. */
+        COLORREF base_c = bp_th(RGB(muted ? 150 : (hover ? 244 : 226),
+                                     muted ? 150 : (hover ? 244 : 226),
+                                     (muted ? 150 : (hover ? 244 : 226)) + 8));
+        int base = GetRValue(base_c);
         int dimv = base * 80 / 100;      /* tier 3: dim outer arc */
         unsigned char rgba[VOL_GW * VOL_GH * 4];
         for (int i = 0; i < VOL_GW * VOL_GH; i++) {
@@ -26012,7 +28991,7 @@ static void DrawVolumeGlyph(HDC buf, int cx, int cy, int vol, int muted,
             int r, g, b;
             if (mk->c[i] == 2) { r = GetRValue(g_app.accent_color); g = GetGValue(g_app.accent_color); b = GetBValue(g_app.accent_color); }   /* follows the theme */
             else if (mk->c[i] == 3) { r = g = dimv; b = dimv + 8; }
-            else { r = g = base; b = base + 8; }
+            else { r = GetRValue(base_c); g = GetGValue(base_c); b = GetBValue(base_c); }
             unsigned char *q = rgba + i * 4;
             q[0] = (unsigned char)(r * a / 255);
             q[1] = (unsigned char)(g * a / 255);
@@ -26035,8 +29014,10 @@ static void DrawVolumeGlyph(HDC buf, int cx, int cy, int vol, int muted,
         DeleteDC(mem);
         return;
     }
-    /* D2D: the video glyph itself, direct primitives. */
-    DrawSpeakerIcon(buf, cx, cy, 0.95f, state, 255, 0, 0.72f,
+    /* D2D: the video glyph itself, direct primitives -- mono=2 is the
+     * (r32) TITLE-BAR lane: the base color rides bp_th (invisible on
+     * the light bar otherwise). */
+    DrawSpeakerIcon(buf, cx, cy, 0.95f, state, 255, 2, 0.72f,
                     muted ? 0 : (hover ? 244 : 0));
 }
 
@@ -26125,14 +29106,14 @@ static void ComputeLayout(layout_t *L, int w, int h) {
 
     /* Artist */
     L->artist_x = L->title_x;
-    L->artist_y = L->title_y + 32;
+    L->artist_y = L->title_y + bpfs(32);
 
     /* Seek bar - thin modern pill */
     L->seek_x = w * 18 / 100;
     L->seek_w = w * 64 / 100;
-    L->seek_y = L->artist_y + 34;
+    L->seek_y = L->artist_y + bpfs(34);
     L->seek_h = 4;
-    L->time_y = L->seek_y + L->seek_h + 10;
+    L->time_y = L->seek_y + L->seek_h + bpfs(10);
 
     /* Controls - circular, modern */
     L->ctrl_cy = L->time_y + 32;
@@ -26262,7 +29243,22 @@ static void DrawSpeakerIcon(HDC buf, int cx, int cy, float s, int state,
                             int A, int mono, float thin, int bright)
 {
     int base_r, base_g, base_b;
-    if (mono) { base_r = base_g = base_b = 255; }
+    if (mono == 2 || mono == 3) {
+        /* (r32) the title-bar lane: the glyph follows the theme.
+         * (r34) mono == 3 is the volume-OSD lane: the speaker sits on
+         * the OSD pill, which the r33 ramp themes to paper -- the
+         * literal (226,226,234) glyph was white-on-paper, invisible
+         * on light.  The DECK call (mono 0) stays literal: it sits on
+         * the picture. */
+        COLORREF bc = bp_th(state == 0
+                            ? RGB(150, 150, 158)
+                            : (bright > 0
+                               ? RGB(bright, bright, bright + 8)
+                               : RGB(226, 226, 234)));
+        base_r = GetRValue(bc);
+        base_g = GetGValue(bc);
+        base_b = GetBValue(bc);
+    } else if (mono) { base_r = base_g = base_b = 255; }
     else if (state == 0) { base_r = 150; base_g = 150; base_b = 158; }
     else if (bright > 0) { base_r = base_g = bright; base_b = bright + 8; }
     else { base_r = 226; base_g = 226; base_b = 234; }
@@ -26280,12 +29276,17 @@ static void DrawSpeakerIcon(HDC buf, int cx, int cy, float s, int state,
     FillTriangle(buf, lx, cy - ly, lx, cy + ly, rx, cy - ry, ic);
     FillTriangle(buf, lx, cy + ly, rx, cy - ry, rx, cy + ry, ic);
     if (state == 0) {
-        /* muted: soft red X to the right of the cone */
+        /* muted: soft red X to the right of the cone (themed on the
+         * title-bar lane) */
         int xr = (int)(6.4f * s), xh = (int)(3.4f * s);
         int xt = (int)(2.0f * thin + 0.5f);
         if (xt < 1) xt = 1;
-        int xr_r = mono ? 255 : 229, xr_g = mono ? 255 : 57,
-            xr_b = mono ? 255 : 53;
+        int xr_r, xr_g, xr_b;
+        if (mono == 2) {
+            COLORREF xc0 = bp_th(RGB(229, 57, 53));
+            xr_r = GetRValue(xc0); xr_g = GetGValue(xc0); xr_b = GetBValue(xc0);
+        } else if (mono) { xr_r = xr_g = xr_b = 255; }
+        else { xr_r = 229; xr_g = 57; xr_b = 53; }
         COLORREF xc = RGB(xr_r * A / 255, xr_g * A / 255, xr_b * A / 255);
         DrawAALine(buf, cx + xr - xh, cy - xh, cx + xr + xh, cy + xh,
                    xt, xc);
@@ -27373,6 +30374,13 @@ static void sub_paint(HDC dc, int dx, int dy, int dw, int dh, int vbot) {
         SIZE sz; TextExtU8(dc, L.lines[i], &sz);
         int x = L.bx + (L.bw - sz.cx) / 2;
         int y = L.by + i * L.lh;
+        /* LITERAL black / white -- never through bp_th(): the caption
+         * sits on the picture, not on chrome, so the theme's ink/white
+         * polarity has no say.  r33 themed the two literals: on the
+         * light theme the outline came out PAPER (244,241,241) under a
+         * white core -- the caption lost its outline on the one theme
+         * that is brightest (r34 sweep; the D2D twin below never themed
+         * them, so only this GDI branch showed it). */
         SetTextColor(dc, RGB(0, 0, 0));
         for (int k = 0; k < 8; k++)
             TextOutU8(dc, x + off8[k][0] * o, y + off8[k][1] * o,
@@ -33014,11 +36022,19 @@ static void trk_dib_drop_d2d(void);
 static void wave_dib_build(int variant, int cr, int cg, int cb) {
     wavedib_t *W = &g_wave_dib[variant];
     if (W->ok) return;
+    /* (r34) the glyph's own DIB is the COMPACT 14x14 image.  It used to be
+     * the 56x56 raster DIB with the downscaled image memcpy'd into its
+     * first 196 pixels: the D2D upload is told a 14-px pitch and read it
+     * right, but GDI AlphaBlend reads its source rect at the DIB's REAL
+     * pitch -- 14 px of each raster row -- so the GDI lane showed image
+     * rows 0/4/8/12 as four stray rows and nothing else, in both themes.
+     * A 14-wide DIB gives both backends the same pitch.  The 4x raster is
+     * drawn in a scratch DIB below. */
     BITMAPINFO bi;
     memset(&bi, 0, sizeof bi);
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = 56;             /* 4x of 14 */
-    bi.bmiHeader.biHeight = -56;           /* top-down */
+    bi.bmiHeader.biWidth = 14;
+    bi.bmiHeader.biHeight = -14;            /* top-down */
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -33027,58 +36043,77 @@ static void wave_dib_build(int variant, int cr, int cg, int cb) {
     W->bm = (W->dc != NULL)
         ? CreateDIBSection(scr, &bi, DIB_RGB_COLORS,
                            (void **)&W->bits, NULL, 0) : NULL;
+    /* the scratch 4x raster (56x56, top-down) */
+    BITMAPINFO b4 = bi;
+    b4.bmiHeader.biWidth = 56;             /* 4x of 14 */
+    b4.bmiHeader.biHeight = -56;
+    uint8_t *r4 = NULL;
+    HDC sdc = CreateCompatibleDC(scr);
+    HBITMAP bm4 = (sdc != NULL)
+        ? CreateDIBSection(scr, &b4, DIB_RGB_COLORS, (void **)&r4, NULL, 0)
+        : NULL;
     ReleaseDC(NULL, scr);
-    if (!W->dc || !W->bm || !W->bits) {
+    if (!W->dc || !W->bm || !W->bits || !sdc || !bm4 || !r4) {
         if (W->dc) DeleteDC(W->dc);
         if (W->bm) DeleteObject(W->bm);
         W->dc = NULL; W->bm = NULL; W->bits = NULL;
+        if (bm4) DeleteObject(bm4);
+        if (sdc) DeleteDC(sdc);
         return;
     }
     SelectObject(W->dc, W->bm);
     if (W->d2dbmp) { ID2D1Bitmap_Release(W->d2dbmp); W->d2dbmp = NULL; }
+    HGDIOBJ o4 = SelectObject(sdc, bm4);
+    /* (r34) LITERAL black / white: this is a COVERAGE raster -- the
+     * downscale below reads the coverage off the red channel, so the
+     * backdrop must be true black and the bars true white (the track-row
+     * DIB's rule).  r33 themed the pair: on the light theme the backdrop
+     * came back paper (243,230,227) and every texel read ~96% covered --
+     * the four staircase bars fused into one solid 14x14 square ((181,
+     * 181,192) on the black video bar: "dark: a staircase glyph, light:
+     * a solid square").  The glyph is painted in literal dark-palette
+     * colours on the always-black bar, so nothing here is themed. */
     {
         RECT bgr = { 0, 0, 56, 56 };
         HBRUSH bk = CreateSolidBrush(RGB(0, 0, 0));
-        FillRect(W->dc, &bgr, bk);
+        FillRect(sdc, &bgr, bk);
         DeleteObject(bk);
     }
     {
         HBRUSH wh = CreateSolidBrush(RGB(255, 255, 255));
-        HGDIOBJ op = SelectObject(W->dc, GetStockObject(NULL_PEN));
-        HGDIOBJ ob = SelectObject(W->dc, wh);
+        HGDIOBJ op = SelectObject(sdc, GetStockObject(NULL_PEN));
+        HGDIOBJ ob = SelectObject(sdc, wh);
         static const int bh4[4] = { 24, 44, 56, 36 };  /* 6/11/14/9 * 4 */
         for (int i = 0; i < 4; i++) {
             int x = i * 16;                 /* 0/4/8/12 * 4 */
             int y = 56 - bh4[i];            /* bottom-aligned */
-            RoundRect(W->dc, x, y, x + 8, 56, 8, 8);
+            RoundRect(sdc, x, y, x + 8, 56, 8, 8);
         }
-        SelectObject(W->dc, ob);
-        SelectObject(W->dc, op);
+        SelectObject(sdc, ob);
+        SelectObject(sdc, op);
         DeleteObject(wh);
     }
     /* (the 4x raster: the WHITE capsule bars were drawn above; GDI
      * leaves alpha 0 -- the RGB channels carry the coverage) */
-    /* box-filter 4:1 downscale into a premultiplied 14x14 (staged in a
-     * scratch buffer -- the source and target overlap in the DIB) */
-    {
-        uint8_t out[14 * 14 * 4];
-        for (int y = 0; y < 14; y++) {
-            for (int x = 0; x < 14; x++) {
-                int sum = 0;
-                for (int j = 0; j < 4; j++)
-                    for (int i = 0; i < 4; i++)
-                        sum += W->bits[((y * 4 + j) * 56 +
-                                        (x * 4 + i)) * 4 + 2];  /* R */
-                int a = sum / 16;           /* 0..255 coverage */
-                uint8_t *p = out + (y * 14 + x) * 4;
-                p[0] = (uint8_t)(cb * a / 255);
-                p[1] = (uint8_t)(cg * a / 255);
-                p[2] = (uint8_t)(cr * a / 255);
-                p[3] = (uint8_t)a;
-            }
+    /* box-filter 4:1 downscale into the premultiplied 14x14 glyph DIB
+     * (raster and glyph are separate bitmaps: no staging needed) */
+    for (int y = 0; y < 14; y++) {
+        for (int x = 0; x < 14; x++) {
+            int sum = 0;
+            for (int j = 0; j < 4; j++)
+                for (int i = 0; i < 4; i++)
+                    sum += r4[((y * 4 + j) * 56 + (x * 4 + i)) * 4 + 2];  /* R */
+            int a = sum / 16;               /* 0..255 coverage */
+            uint8_t *p = W->bits + (y * 14 + x) * 4;
+            p[0] = (uint8_t)(cb * a / 255);
+            p[1] = (uint8_t)(cg * a / 255);
+            p[2] = (uint8_t)(cr * a / 255);
+            p[3] = (uint8_t)a;
         }
-        memcpy(W->bits, out, sizeof out);
     }
+    SelectObject(sdc, o4);
+    DeleteObject(bm4);
+    DeleteDC(sdc);
     W->ok = 1;
 }
 
@@ -33410,12 +36445,21 @@ static trkrow_dib_t *trkrow_dib(HDC ref, int which, int row,
     SelectObject(R->dc, R->bm);
     {
         RECT bgr = { 0, 0, w, h };
+        /* LITERAL mask colours -- never through bp_th().  This DIB is a
+         * coverage MASK ("white text on black"), not chrome: the
+         * premultiply walk below reads the red channel as alpha.  The
+         * r33 light ramp turned both literals into near-white paper /
+         * pure white, so alpha came out 244 everywhere and every Cc /
+         * AU bubble row and pill text became an opaque block in the
+         * row colour (r34 FIELD: "subtitle contents in video mode
+         * aren't visible" -- dark rectangles the size of "Off" /
+         * "English" on the paper card). */
         HBRUSH bk = CreateSolidBrush(RGB(0, 0, 0));
         FillRect(R->dc, &bgr, bk);
         DeleteObject(bk);
     }
     SetBkMode(R->dc, TRANSPARENT);
-    SetTextColorU(R->dc, RGB(255, 255, 255));
+    SetTextColorU(R->dc, RGB(255, 255, 255));   /* literal mask white */
     SelFontU(R->dc, font);
     TextOutU8(R->dc, 0, 0, text);
     /* premultiply by the row color (a = the red channel = coverage) */
@@ -33449,6 +36493,7 @@ static trkrow_dib_t *trkrow_dib(HDC ref, int which, int row,
  * calls both land free.  Hover/selection color changes rebuild their
  * row on demand exactly as in (one small DIB, off the hot
  * path). */
+static COLORREF bp_on_face(COLORREF face_dark, COLORREF text_dark);
 static void trk_prewarm_rows(void) {
     if (!g_hfont) return;
     int acc_r = GetRValue(g_app.accent_color);
@@ -33458,26 +36503,29 @@ static void trk_prewarm_rows(void) {
     int p_g = 214 + (acc_g - 214) * 45 / 100;
     int p_b = 222 + (acc_b - 222) * 45 / 100;
     HFONT pill_font = g_hfont_rec ? g_hfont_rec : g_hfont_time;
+    /* the exact colours paint_track_row will ask for (themed, so the
+     * warm cache is also HIT on the light / HC themes -- r33 prewarmed
+     * the dark literals only and every light-theme first open rebuilt
+     * the whole bubble inline). */
+    COLORREF c_plain = bp_th(RGB(190, 190, 202));
+    COLORREF c_cur = bp_txt_hi();
+    COLORREF c_pill = bp_on_face(RGB(26, 26, 32), RGB(p_r, p_g, p_b));
     /* the CC bubble: row 0 = "Off" (no pill), rows 1..n = tracks */
     for (int r = 0; r <= g_sub_n && r <= 12; r++) {
         const char *lbl = (r == 0) ? "Off" : g_sub[r - 1].label;
         const char *pill = (r == 0) ? NULL : g_sub[r - 1].pill;
         int is_cur = (r == g_sub_sel + 1);
-        trkrow_dib(NULL, 0, r, lbl,
-                   RGB(is_cur ? 255 : 190, is_cur ? 255 : 190,
-                       is_cur ? 250 : 202), g_hfont);
+        trkrow_dib(NULL, 0, r, lbl, is_cur ? c_cur : c_plain, g_hfont);
         if (pill && pill[0])
-            trkrow_dib(NULL, 0, r, pill, RGB(p_r, p_g, p_b), pill_font);
+            trkrow_dib(NULL, 0, r, pill, c_pill, pill_font);
     }
     /* the AU bubble: one row per playable audio track */
     for (int r = 0; r < g_atrack_n && r < 12; r++) {
         int is_cur = (r == g_atrack_sel);
         trkrow_dib(NULL, 1, r, g_atrack_text[r],
-                   RGB(is_cur ? 255 : 190, is_cur ? 255 : 190,
-                       is_cur ? 250 : 202), g_hfont);
+                   is_cur ? c_cur : c_plain, g_hfont);
         if (g_atrack_pill[r][0])
-            trkrow_dib(NULL, 1, r, g_atrack_pill[r],
-                       RGB(p_r, p_g, p_b), pill_font);
+            trkrow_dib(NULL, 1, r, g_atrack_pill[r], c_pill, pill_font);
     }
     ZLOG("prewarmed row DIBs (%d cc rows, %d au rows)",
          g_sub_n + 1, g_atrack_n);
@@ -33576,6 +36624,43 @@ static void trk_dib_drop_d2d(void) {
         }
 }
 
+
+/* ---- r33: themed translucent surfaces ---------------------------------
+ * The speech bubbles, the HUDs and the toast pre-multiplied their DARK
+ * card colors by the fade alpha (RGB(18 * A / 255, ...)), so on the
+ * Light theme they stayed black cards -- and on the paper field their
+ * white text went grey-on-paper.  bp_fade themes the OPAQUE color first
+ * (identity in the dark default: byte-exact history) and scales the
+ * result by the alpha; bp_on_face picks the text that contrasts a
+ * chip's THEMED face. */
+static COLORREF bp_fade(COLORREF c, int A) {
+    COLORREF t = bp_th(c);
+    if (A < 0) A = 0;
+    if (A > 255) A = 255;
+    return RGB(GetRValue(t) * A / 255, GetGValue(t) * A / 255,
+               GetBValue(t) * A / 255);
+}
+/* (r34) alpha ONLY -- for a colour that is already themed (bp_txt_hi,
+ * bp_on_face, bp_txt_on_face).  r33 fed those back through bp_fade, which
+ * themes a second time: the light ink (26,25,28) has the dark field's
+ * own luminance, so it came back PAPER -- the speed bubble's current
+ * label and its check were paper on a light-red chip (r34 FIELD: "speed
+ * contents aren't visible").  Dark (identity transform) is byte-identical. */
+static COLORREF bp_scale(COLORREF c, int A) {
+    if (A < 0) A = 0;
+    if (A > 255) A = 255;
+    return RGB(GetRValue(c) * A / 255, GetGValue(c) * A / 255,
+               GetBValue(c) * A / 255);
+}
+static COLORREF bp_on_face(COLORREF face_dark, COLORREF text_dark) {
+    if (!g_theme_light && !g_hc) return text_dark;
+    COLORREF f = bp_th(face_dark);
+    int lum = (GetRValue(f) * 30 + GetGValue(f) * 59 + GetBValue(f) * 11) / 100;
+    if (lum >= 128)
+        return g_hc ? RGB(0, 0, 0) : bp_light_ink();
+    return g_hc ? RGB(255, 255, 255) : bp_light_paper();
+}
+
 /* THE row painter.  `which`: 0 = the CC bubble (row 0 = "Off"), 1 = the
  * AU bubble.  `pill` NULL = the bare Off row (no pill, no fade zone,
  * never marquees).  A = the bubble fade alpha; acc_* = the accent. */
@@ -33594,21 +36679,25 @@ static void paint_track_row(HDC buf, int rx, int ry, int rw, int row_h,
         int b_r = 24 + (acc_r * 26 / 100);
         int b_g = 24 + (acc_g * 26 / 100);
         int b_b = 27 + (acc_b * 26 / 100);
-        rowbg = RGB(b_r, b_g, b_b);
+        rowbg = bp_th(RGB(b_r, b_g, b_b));
         FillAARoundRect(buf, rx, ry, rw, row_h, rr2,
-                        RGB(b_r * A / 255, b_g * A / 255, b_b * A / 255));
-        tr_ = 255; tg_ = 255; tb_ = 255;
+                        bp_fade(RGB(b_r, b_g, b_b), A));
+        /* the step that contrasts the THEMED chip (HC: the chip is
+         * the control grey, 2.96:1 under the base-polarity white) */
+        { COLORREF ct = bp_txt_on_face(RGB(b_r, b_g, b_b), bp_txt_hi());
+      tr_ = GetRValue(ct);
+      tg_ = GetGValue(ct); tb_ = GetBValue(ct); }
     } else {
         if (hov) {
-            rowbg = RGB(46, 46, 53);
+            rowbg = bp_th(RGB(46, 46, 53));
             FillAARoundRect(buf, rx, ry, rw, row_h, rr2,
-                            RGB(46 * A / 255, 46 * A / 255, 53 * A / 255));
+                            bp_fade(RGB(46, 46, 53), A));
         } else {
-            rowbg = RGB(18, 18, 23);   /* the card shows through */
+            rowbg = bp_th(RGB(18, 18, 23));   /* the card shows through */
         }
-        tr_ = hov ? 244 : 190;
-        tg_ = hov ? 244 : 190;
-        tb_ = hov ? 250 : 202;
+        { COLORREF tt = bp_th(RGB(hov ? 244 : 190, hov ? 244 : 190,
+                                  hov ? 250 : 202));
+      tr_ = GetRValue(tt); tg_ = GetGValue(tt); tb_ = GetBValue(tt); }
     }
     /* ---- the pill ( metrics, verbatim) ---- */
     int pill_w = 0;
@@ -33627,24 +36716,32 @@ static void paint_track_row(HDC buf, int rx, int ry, int rw, int row_h,
         int t_g = 214 + (acc_g - 214) * 45 / 100;
         int t_b = 222 + (acc_b - 222) * 45 / 100;
         FillAARoundRect(buf, px, py, cw, ch, ch / 2,
-                        RGB(26 * A / 255, 26 * A / 255, 32 * A / 255));
+                        bp_fade(RGB(26, 26, 32), A));
         FrameRoundRect(buf, px, py, cw, ch, ch / 2,
-                       RGB(b_r * A / 255, b_g * A / 255, b_b * A / 255), 1);
+                       bp_fade(RGB(b_r, b_g, b_b), A), 1);
         /* the pill TEXT rides the SAME dual-backend DIB path as the
          * row text (GDI raster in the cached DIB; D2D token = the
          * cached bitmap upload; wine's DWrite stub renders neither
          * measurement nor glyphs, so the DIB is the only path that
          * works EVERYWHERE) */
         {
+            /* the pill text: decided on the pill's FILL (26,26,32 -- a
+             * dark capsule on the dark card, paper/white on the light
+             * card), never on its frame.  r33 asked bp_on_face about
+             * the FRAME colour (b_*): the light ramp themes that to
+             * the dark accent, so the helper answered "dark face ->
+             * light text" and returned the pink DARK pill text -- which
+             * landed on the near-white fill: invisible pill labels
+             * (r34 FIELD screenshot: bare accent outline, no text). */
+            COLORREF pill_face = RGB(26, 26, 32);
             trkrow_dib_t *P = trkrow_dib(buf, which, row_idx, pill,
-                                         RGB(t_r, t_g, t_b), pill_font);
+                                         bp_on_face(pill_face, RGB(t_r, t_g, t_b)), pill_font);
             if (P)
                 dib_blend(buf, P->dc, P->bits, P->w, P->h, &P->d2dbmp,
                           px + 9, py + (ch - P->h) / 2, P->w, P->h,
                           0, 0, P->w, P->h, A);
             else {
-                SetTextColorU(buf, RGB(t_r * A / 255, t_g * A / 255,
-                                       t_b * A / 255));
+                SetTextColorU(buf, bp_scale(bp_on_face(pill_face, RGB(t_r, t_g, t_b)), A));
                 SetBkMode(buf, TRANSPARENT);
                 TextOutU8(buf, px + 9, py + (ch - pill_th) / 2, pill);
             }
@@ -33892,6 +36989,34 @@ static void paint_speedo_gauge(HDC dc, int cx, int cy, int R,
     #undef GM
 }
 
+/* video OSD text (r34): the deck's title, timecodes and volume readout
+ * sit ON the picture, so they draw WHITE with a small black outline in
+ * EVERY theme -- dark, light and both HC variants -- and in both lanes.
+ * The theme's ink/white polarity has no say here: the r33 light ramp
+ * turned these labels to INK, which on a dark scene is invisible
+ * (r34 FIELD: "in video mode the title on screen should always be, no
+ * matter the theme, white text with black outline; same for the
+ * timestamp").  Eight 1-px offsets of the glyph in black, then the
+ * white core on top -- the same classic broadcast outline the embedded
+ * captions use.  `mask` = the GDI lane's coverage pass: everything
+ * draws white (coverage is read from that canvas, never its colour). */
+static void TextOutOSDU(HDC dc, int x, int y, const char *s, int mask)
+{
+    static const int off8[8][2] = {
+        { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+    };
+    /* The coverage pass must draw all NINE copies: blend_canvas_pair
+     * erases every pixel the mask does not cover, so a mask with the core
+     * alone showed no outline in the GDI lane (r34).  Both passes end on
+     * the white core, so its interior stays solid. */
+    if (!mask) SetTextColorU(dc, RGB(0, 0, 0));
+    for (int k = 0; k < 8; k++)
+        TextOutU8(dc, x + off8[k][0], y + off8[k][1], s);
+    SetTextColorU(dc, RGB(255, 255, 255));
+    TextOutU8(dc, x, y, s);
+}
+
 static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
 {
     #define M(c) ((mask) ? 255 : (int)(c))
@@ -33911,8 +37036,8 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
 
     /* ---- info row: the media title, big + bold in BOTH modes ----
      * order: "the title should be big and bolded ... it is bolded when
- * fullscreen, but it should be bolded when unfullscreened"). 
- * an ENCODER CHIP follows the title -- the codec the video
+     * fullscreen, but it should be bolded when unfullscreened"). 
+     * an ENCODER CHIP follows the title -- the codec the video
      * track decodes as ("AV1") plus the muxer/encoder tool string the
      * file itself declares (MP4 (c)too / Matroska WritingApp), e.g.
      * [AV1] Lavf61.19.100.  It fades in with enc_badge_alpha and keeps
@@ -33924,15 +37049,15 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
         if (have_title) {
             SelFontU(dc, g_hfont_title);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColorU(dc, RGB(M(236), M(236), M(242)));
+            SetTextColorU(dc, RGB(M(255), M(255), M(255)));
             TextExtU8(dc, vt, &tsz);
         }
         int tw = w - 2 * V.seek_x;           /* title budget */
         if (tw > 40) {
-            PushClipRect(dc, V.seek_x, V.info_y - 22, tw, 44);
+            PushClipRect(dc, V.seek_x, V.info_y - bpfs(22), tw, bpfs(44));
             if (have_title) {
                 int ty = V.info_y + slide - tsz.cy / 2;
-                TextOutU8(dc, V.seek_x, ty, vt);
+                TextOutOSDU(dc, V.seek_x, ty, vt, mask);
             }
             /* ---- the encoder chip ---- */
             if (g_app.enc_badge_alpha > 0 && g_app.enc_codec[0]) {
@@ -34104,7 +37229,7 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
                            RGB(ar * k / 255, ag * k / 255, ab * k / 255));
             }
             FillCircleAA(dc, kx, ky, kr,
-                         RGB(M(255), M(255), M(255)));
+                         bp_th(RGB(M(255), M(255), M(255))));
         }
         /* time labels flanking the bar */
         {
@@ -34117,16 +37242,17 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
             fmt_time(tot_s, ts2, sizeof(ts2));
             /* semibold for the timecodes (rec font: same 12px, FW_SEMIBOLD
              * -- the normal-weight 1px strokes AA'd down to ~130 peaks and
-             * read as faint); near-white for contrast on busy video */
-            SetTextColorU(dc, RGB(M(238), M(238), M(246)));
+             * read as faint); white with the black outline on busy video
+             * (r34: unthemed in every theme -- see TextOutOSDU) */
+            SetTextColorU(dc, RGB(M(255), M(255), M(255)));
             SelFontU(dc, g_hfont_rec ? g_hfont_rec : g_hfont_time);
             SetBkMode(dc, TRANSPARENT);
             SIZE csz, tsz;
             TextExtU8(dc, cs, &csz);
             TextExtU8(dc, ts2, &tsz);
             int ty = V.seek_y + slide - csz.cy / 2;
-            TextOutU8(dc, sk_x - 10 - csz.cx, ty, cs);
-            TextOutU8(dc, sk_x + sk_w + 10, ty, ts2);
+            TextOutOSDU(dc, sk_x - 10 - csz.cx, ty, cs, mask);
+            TextOutOSDU(dc, sk_x + sk_w + 10, ty, ts2, mask);
         }
         /* ---- hover/drag time bubble above the bar (, YouTube idiom).
          * Transient: draws last, on top of the info row if they meet. */
@@ -34225,15 +37351,15 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
             /* pause bars (click = pause) */
             int pw = r * 3 / 10, ph = r * 9 / 10;
             FillRoundRect(dc, cx - pw - 3, cy - ph / 2, pw + 2, ph,
-                          2, 2, RGB(M(255), M(255), M(255)));
+                          2, 2, bp_th(RGB(M(255), M(255), M(255))));
             FillRoundRect(dc, cx + 1, cy - ph / 2, pw + 2, ph,
-                          2, 2, RGB(M(255), M(255), M(255)));
+                          2, 2, bp_th(RGB(M(255), M(255), M(255))));
         } else {
             /* play triangle (click = play) */
             int ir = r * 7 / 10;
             FillTriangle(dc, cx - ir / 3, cy - ir, cx - ir / 3, cy + ir,
                          cx + ir * 2 / 3, cy,
-                         RGB(M(255), M(255), M(255)));
+                         bp_th(RGB(M(255), M(255), M(255))));
         }
     }
     /* Next: ghost icon + soft hover lift */
@@ -34272,7 +37398,7 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
             int vsy = V.vol_sy + slide;
             FillAARoundRect(dc, V.vol_sx, vsy, vr_w, V.vol_sh,
                             V.vol_sh / 2,
-                            RGB(M(64), M(64), M(70)));
+                            bp_th(RGB(M(64), M(64), M(70))));
             int vfill = (g_app.muted ? 0 : g_app.volume) * vr_w / 100;
             if (vfill > 2)
                 FillAARoundRect(dc, V.vol_sx, vsy, vfill, V.vol_sh,
@@ -34281,7 +37407,7 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
             if (g_app.vol_reveal > 0.4f) {
                 int kr = (int)(4 + (g_app.vol_reveal - 0.4f) * 3.0f);
                 FillCircleAA(dc, V.vol_sx + vfill, vsy + V.vol_sh / 2,
-                             kr, RGB(M(255), M(255), M(255)));
+                             kr, bp_th(RGB(M(255), M(255), M(255))));
             }
             /* % label past the slider tail ( spice) */
             if (g_app.vol_reveal > 0.55f) {
@@ -34290,9 +37416,11 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
                          g_app.muted ? 0 : g_app.volume);
                 SelFontU(dc, g_hfont_time);
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColorU(dc, RGB(M(176), M(176), M(186)));
-                TextOutU8(dc, V.vol_sx + vr_w + 8,
-                          vsy - 4 + V.vol_sh / 2 - 6, vs);
+                /* the readout sits on the picture like the timecodes:
+                 * white + outline in every theme (r34; was a themed
+                 * grey that turned to secondary INK on light) */
+                TextOutOSDU(dc, V.vol_sx + vr_w + 8,
+                            vsy - 4 + V.vol_sh / 2 - 6, vs, mask);
             }
         }
     }
@@ -34322,7 +37450,7 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
         int active = g_sub_sel >= 0;
         if (g_app.hover_btn == 9 && have) {
             FillAARoundRect(dc, cx - 19, cy - 18, 38, 36, 9,
-                            RGB(M(46), M(46), M(52)));
+                            bp_th(RGB(M(46), M(46), M(52))));
         }
         int cw = 32, ch = 30;
         int x0 = cx - cw / 2, y0 = cy - ch / 2;
@@ -34363,7 +37491,7 @@ static void paint_deck_elements(HDC dc, int w, int vh, int slide, int mask)
         int have = (g_atrack_n > 0);
         if (g_app.hover_btn == 10 && have) {
             FillAARoundRect(dc, cx - 19, cy - 18, 38, 36, 9,
-                            RGB(M(46), M(46), M(52)));
+                            bp_th(RGB(M(46), M(46), M(52))));
         }
         wave_button_paint(dc, cx, cy, have,
                           (g_app.hover_btn == 10), g_app.au_panel_open,
@@ -34481,7 +37609,17 @@ static void blend_canvas_pair(deck_canvas_t *pair, HDC dst, int x, int y,
          * Solid draws (FillRectC/TextOut/GradientRect) put coverage in
          * every channel, so green is correct for them too. */
         int a = (int)((m[i] >> 8) & 0xFF);
-        if (a >= 255) continue;             /* opaque: color as drawn */
+        if (a >= 255) {                 /* opaque: color as drawn */
+            /* ...but NEVER the alpha byte GDI left behind.  GDI does not
+             * write alpha on a 32bpp DIB section (measured under Wine 8.0:
+             * FillRect, TextOut and the AA helpers' TransparentBlt all
+             * leave it 0), so "as drawn" came out fully transparent and
+             * every solid-drawn deck pixel vanished -- only the AA fringes
+             * rendered (r34: the GDI lane showed no title, timecode or
+             * button glyph).  The mask says fully covered: make it so. */
+            c[i] |= 0xFF000000u;
+            continue;
+        }
         if (a <= 0) { c[i] = 0; continue; } /* fully transparent */
         uint32_t cp = c[i];
         int r = (int)((cp >> 16) & 0xFF), g = (int)((cp >> 8) & 0xFF),
@@ -34544,14 +37682,16 @@ static void paint_topstrip_elements(HDC dc, int w, int vh, int slide,
 {
     const char *vt_title = g_app.meta.title[0] ? g_app.meta.title : "";
     if (!vt_title[0]) return;
-    SetTextColorU(dc, RGB(mask ? 255 : 242, mask ? 255 : 242,
-                          mask ? 255 : 248));
+    /* white + the small black outline in every theme (r34; the strip
+     * scrim alone left the title hard to read on bright scenes at the
+     * scrim's faded lower edge) */
+    SetTextColorU(dc, RGB(255, 255, 255));   /* TextOutOSDU sets its own */
     SelFontU(dc, g_hfont_title);
     SetBkMode(dc, TRANSPARENT);
     SIZE tsz;
     TextExtU8(dc, vt_title, &tsz);
     PushClipRect(dc, 24, 0, w - 48, vh);
-    TextOutU8(dc, 24, (vh - tsz.cy) / 2 + slide, vt_title);
+    TextOutOSDU(dc, 24, (vh - tsz.cy) / 2 + slide, vt_title, mask);
     PopClip(dc);
 }
 
@@ -34863,12 +38003,15 @@ typedef struct {
     COLORREF acc;         /* key */
     int has_media;        /* key */
     int ax, ay, asize;    /* key: art rect */
-    HDC dc;               /* memory DC with the DIB selected (GDI lane) */
-    HBITMAP bm;
-    uint32_t *px;         /* top-down BGRA, opaque */
+    HDC dc;               /* memory DC with the canvas selected (GDI lane) */
+    HBITMAP bm;           /* the canvas bitmap (the v1.0.6 DDB -- see
+                          * bg_ensure: GDI session pool, ~0 process RAM) */
+    uint32_t *strip_px;   /* the 64-row feed strip's pixels (build time) */
+    HBITMAP strip_bm;     /* the strip DIB section */
     ID2D1Bitmap *d2d;     /* D2D twin, created lazily by the first D2D paint */
 } bg_canvas_t;
 static bg_canvas_t g_bg;
+#define BG_STRIP_ROWS 64      /* the feed strip's row count */
 
 static void bg_d2d_drop(void) {
     if (g_bg.d2d) { ID2D1Bitmap_Release(g_bg.d2d); g_bg.d2d = NULL; }
@@ -34937,14 +38080,22 @@ static void bg_fill_run(uint32_t *row, int x0, int x1,
         p[i] = chunk[i];
 }
 
-static void bg_render(bg_canvas_t *B, COLORREF acc, int has_media,
-                      int ax, int ay, int asize) {
+static void bg_render_rows(bg_canvas_t *B, int y0, int y1,
+                          COLORREF acc, int has_media,
+                          int ax, int ay, int asize) {
     bg_luts();
     int w = B->w, h = B->h;
-    uint32_t *px = B->px;
+    uint32_t *px = B->strip_px;   /* the feed strip: rows [y0,y1) land at
+                                  * strip rows [0,y1-y0) */
     int ar = GetRValue(acc), ag = GetGValue(acc), ab = GetBValue(acc);
-    /* base: the near-black with a 2% accent tint */
-    int base_r = 10 + ar * 2 / 100, base_g = 10 + ag * 2 / 100, base_b = 12 + ab * 2 / 100;
+    /* base: the near-black with a 2% accent tint.  (v1.0.6) the whole
+     * composed base then runs through the theme lift -- the Light
+     * theme's "a little bit whiter/lighter" field, the High Contrast
+     * pass on top; identity in the Dark default (bit-exact history). */
+    COLORREF base_c = bp_th(RGB(10 + ar * 2 / 100, 10 + ag * 2 / 100,
+                                12 + ab * 2 / 100));
+    int base_r = GetRValue(base_c), base_g = GetGValue(base_c),
+        base_b = GetBValue(base_c);
     /* glow color: the accent lifted 10% toward white, never darker than a
      * 150 max channel (a near-black cover still produces a glow) */
     int gr = ar + (255 - ar) / 10, gg = ag + (255 - ag) / 10, gb = ab + (255 - ab) / 10;
@@ -34954,6 +38105,16 @@ static void bg_render(bg_canvas_t *B, COLORREF acc, int has_media,
         if (gr > 255) gr = 255;
         if (gg > 255) gg = 255;
         if (gb > 255) gb = 255;
+    }
+    /* r33: the glow is the DARK theme's atmosphere.  Light: a pale
+     * whisper of it (30% toward the paper -- no pink fog); High
+     * Contrast: none at all (a flat pure field, the HC contract). */
+    if (g_hc) {
+        gr = base_r; gg = base_g; gb = base_b;
+    } else if (g_theme_light) {
+        gr = base_r + (gr - base_r) * 30 / 100;
+        gg = base_g + (gg - base_g) * 30 / 100;
+        gb = base_b + (gb - base_b) * 30 / 100;
     }
     float b0 = bg_lin_lut[base_r], b1 = bg_lin_lut[base_g], b2 = bg_lin_lut[base_b];
     float g0 = bg_lin_lut[gr], g1 = bg_lin_lut[gg], g2 = bg_lin_lut[gb];
@@ -34974,11 +38135,11 @@ static void bg_render(bg_canvas_t *B, COLORREF acc, int has_media,
     float shalf = asize * 0.5f, srad = 12.0f;
     int sh_y0 = ay + 10 - sblur, sh_y1 = ay + 10 + asize + sblur;
     int sh_x0 = ax - sblur, sh_x1 = ax + asize + sblur;
-    for (int y = 0; y < h; y++) {
+    for (int y = y0; y < y1; y++) {
         float t = (float)y / ((float)h * top_len);
         if (t > 1.0f) t = 1.0f;
         float it = top_amp * powf(1.0f - t, top_exp);
-        uint32_t *row = px + (size_t)y * w;
+        uint32_t *row = px + (size_t)(y - y0) * w;
         float dy = ((float)y + 0.5f - hcy) / hry;
         float dy2 = dy * dy;
         int in_halo = dy2 < 1.0f;
@@ -35051,14 +38212,14 @@ static void bg_render(bg_canvas_t *B, COLORREF acc, int has_media,
             float R = b0 + (g0 - b0) * I;
             float G = b1 + (g1 - b1) * I;
             float Bl = b2 + (g2 - b2) * I;
-            if (in_shadow && x >= sh_x0 && x <= sh_x1) {
+            if (in_shadow && !g_hc && x >= sh_x0 && x <= sh_x1) {
                 float qx = fabsf((float)x + 0.5f - scx) - (shalf - srad);
                 float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
                 float inside = qx > qy ? qx : qy;
                 float d = sqrtf(ox * ox + oy * oy) + (inside < 0 ? inside : 0) - srad;
                 if (d < (float)sblur) {
                     float u = d <= 0.0f ? 1.0f : 1.0f - d / (float)sblur;
-                    float s = 0.55f * u * u * (2.0f - u * u);   /* smooth falloff */
+                    float s = (g_theme_light ? 0.22f : 0.55f) * u * u * (2.0f - u * u);   /* smooth falloff */
                     R *= 1.0f - s; G *= 1.0f - s; Bl *= 1.0f - s;
                 }
             }
@@ -35086,30 +38247,90 @@ static int bg_ensure(int w, int h, COLORREF acc, int has_media,
         return 1;
     if (B->dc) { DeleteDC(B->dc); B->dc = NULL; }
     if (B->bm) { DeleteObject(B->bm); B->bm = NULL; }
-    B->px = NULL;
+    if (B->strip_bm) { DeleteObject(B->strip_bm); B->strip_bm = NULL; }
+    B->strip_px = NULL;
     bg_d2d_drop();
+    /* THE v1.0.6 CACHE STORAGE (the RAM round).  The pre-split cache
+     * held the gradient in a window-sized CreateDIBSection -- a full
+     * window of 32bpp pixels INSIDE the process (17.8MB at a
+     * 2880x1620 client; the dev ledger's bgcache= line).  The canvas is
+     * now a CreateCompatibleBitmap DDB (the GDI session pool -- the
+     * exact class the paint backbuffer already uses: ~0 private
+     * bytes) fed at BUILD time through a 64-row strip DIB, so even
+     * the transient build peak is w*64*4 bytes.  Pixel-exact by
+     * construction: bg_render_rows runs the same per-pixel math into
+     * the strip, SetDIBitsToDevice stores the same 32bpp values into
+     * the DDB, the per-frame BitBlt is byte-identical, and the D2D
+     * twin builds from the same HBITMAP (d2d_bitmap_from_hbitmap,
+     * the DrawHBitmapC path).  Both lanes keep the same pixels they
+     * blitted pre-split. */
+    HDC screen = GetDC(NULL);
+    if (!screen) return 0;
+    HBITMAP bm = CreateCompatibleBitmap(screen, w, h);
+    ReleaseDC(NULL, screen);
+    if (!bm) return 0;
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) { DeleteObject(bm); return 0; }
+    SelectObject(dc, bm);
+    /* the feed strip: BG_STRIP_ROWS top-down 32bpp */
     BITMAPINFO bi;
     memset(&bi, 0, sizeof bi);
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;             /* top-down */
+    bi.bmiHeader.biHeight = -BG_STRIP_ROWS;  /* top-down */
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
     void *bits = NULL;
-    HBITMAP bm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!bm || !bits) { if (bm) DeleteObject(bm); return 0; }
-    HDC dc = CreateCompatibleDC(NULL);
-    if (!dc) { DeleteObject(bm); return 0; }
-    SelectObject(dc, bm);
-    B->dc = dc; B->bm = bm; B->px = (uint32_t *)bits;
+    HBITMAP sbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits,
+                                  NULL, 0);
+    if (!sbm || !bits) {
+        if (sbm) DeleteObject(sbm);
+        DeleteObject(bm); DeleteDC(dc);
+        return 0;
+    }
+    B->dc = dc; B->bm = bm; B->strip_bm = sbm;
+    B->strip_px = (uint32_t *)bits;
     B->w = w; B->h = h; B->acc = acc; B->has_media = has_media;
     B->ax = ax; B->ay = ay; B->asize = asize;
-    bg_render(B, acc, has_media, ax, ay, asize);
+    for (int y0 = 0; y0 < h; y0 += BG_STRIP_ROWS) {
+        int y1 = y0 + BG_STRIP_ROWS;
+        if (y1 > h) y1 = h;
+        bg_render_rows(B, y0, y1, acc, has_media, ax, ay, asize);
+        bi.bmiHeader.biHeight = -(y1 - y0);
+        SetDIBitsToDevice(dc, 0, y0, w, y1 - y0, 0, 0, 0, y1 - y0,
+                          bits, &bi, DIB_RGB_COLORS);
+    }
     return 1;
 }
 
 /* Blit the cached canvas onto the frame (both lanes). */
+/* the bgcache= probe for the dev memory ledger (GetObject by header
+ * -- no DC touched, safe off the UI lane).  Unconditional: the dev
+ * lanes call it; the split keeps it. */
+double bp_bg_cache_bytes(void) {
+    BITMAP bm;
+    if (g_bg.bm && GetObjectW(g_bg.bm, sizeof bm, &bm) == sizeof bm)
+        return (double)abs(bm.bmWidth) * (double)abs(bm.bmHeight)
+               * (double)(bm.bmBitsPixel ? bm.bmBitsPixel : 32);
+    return 0.0;
+}
+
+/* (v1.0.6) the theme-change drop: the background canvas pixels are
+ * THEME-BAKED (the field base color lifts in the Light theme), so every
+ * theme / high-contrast Apply frees it here and the next paint renders
+ * the new look from scratch.  Declared by bran_settings.c (its Apply
+ * pipeline) -- defined here, next to the canvas it drops. */
+static void bp_canvas_theme_drop(void) {
+    bg_canvas_t *B = &g_bg;
+    if (B->dc) { DeleteDC(B->dc); B->dc = NULL; }
+    if (B->bm) { DeleteObject(B->bm); B->bm = NULL; }
+    if (B->strip_bm) { DeleteObject(B->strip_bm); B->strip_bm = NULL; }
+    B->strip_px = NULL;
+    B->w = B->h = 0;
+    bg_d2d_drop();
+}
+
 static void bg_paint(HDC buf, int w, int h, COLORREF acc, int has_media,
                      int ax, int ay, int asize) {
     /* ---- round 8 (the live drag, cost gate 2): THE DRAG STRETCH ---
@@ -35179,19 +38400,16 @@ static void bg_paint(HDC buf, int w, int h, COLORREF acc, int has_media,
         }
     }
     if (!bg_ensure(w, h, acc, has_media, ax, ay, asize)) {
-        FillRectC(buf, 0, 0, w, h, RGB(10, 10, 12));   /* allocation failure */
+        FillRectC(buf, 0, 0, w, h, bp_th(RGB(10, 10, 12)));   /* allocation failure */
         return;
     }
     if (D2D_PAINT(buf)) {
-        if (!g_bg.d2d && g_d2d_rt) {
-            D2D1_BITMAP_PROPERTIES bp;
-            memset(&bp, 0, sizeof bp);
-            bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;  /* opaque: == straight */
-            bp.dpiX = 96.0f; bp.dpiY = 96.0f;
-            D2D1_SIZE_U bsz = { (UINT32)w, (UINT32)h };
-            ID2D1RenderTarget_CreateBitmap((ID2D1RenderTarget *)g_d2d_rt,
-                bsz, g_bg.px, (UINT32)(w * 4), &bp, &g_bg.d2d);
+        if (!g_bg.d2d && g_d2d_rt && g_bg.bm) {
+            /* the v1.0.6 twin: built from the DDB (the same
+             * d2d_bitmap_from_hbitmap path DrawHBitmapC uses for the
+             * art/icon bitmaps) -- the cache no longer carries a
+             * CPU-side pixel view */
+            g_bg.d2d = d2d_bitmap_from_hbitmap(g_bg.bm);
         }
         if (g_bg.d2d) {
             D2D1_RECT_F dr = { 0.0f, 0.0f, (float)w, (float)h };
@@ -35204,10 +38422,168 @@ static void bg_paint(HDC buf, int w, int h, COLORREF acc, int has_media,
 
 /* The cached canvas pixel at (x, y) -- the marquee fade samples it. */
 static COLORREF bg_sample(int x, int y) {
-    if (!g_bg.px || x < 0 || y < 0 || x >= g_bg.w || y >= g_bg.h)
-        return RGB(10, 10, 12);
-    uint32_t p = g_bg.px[(size_t)y * g_bg.w + x];   /* 0x00RRGGBB */
-    return RGB((int)((p >> 16) & 0xFF), (int)((p >> 8) & 0xFF), (int)(p & 0xFF));
+    if (!g_bg.dc || x < 0 || y < 0 || x >= g_bg.w || y >= g_bg.h)
+        return bp_th(RGB(10, 10, 12));
+    /* the v1.0.6 cache is a DDB: read through its DC (the marquee
+     * fade samples a handful of pixels per frame; GetPixel is exact
+     * for the same 32bpp values the DDB stores) */
+    return GetPixel(g_bg.dc, x, y);
+}
+
+/* ---- the title-bar gear glyph (r32) --------------------------------------
+ * ONE 8x-supersampled coverage mask, blended once.  The colorkey helpers
+ * (FillCircleAA / DrawAALine) fringe magenta wherever two of their AA
+ * edges overlap, and a gear is exactly that: a ring plus eight teeth.
+ * The mask has no key to leak, so the glyph is clean at 16px in the GDI
+ * lane.
+ * (r32) THE SILHOUETTE: the r31 geometry drew a FILLED DISC in the D2D
+ * lane (FillEllipse r=6.0) while the mask lane drew a ring -- the two
+ * lanes disagreed and the field's D2D gear read as a blob with eight
+ * stubs ("the settings icon on the title bar needs to look better").
+ * Both lanes now draw the SAME Fluent-style cog: an annulus plus eight
+ * round-capped teeth -- the D2D lane as a thick-stroke ellipse +
+ * round-cap lines, the mask lane as the same shape sampled.
+ * (r33) ONE TABLE for both lanes ("make the gear icon on the title bar a
+ * little bit smaller"): the r32 numbers (annulus 2.55..7.60, teeth
+ * 7.0..9.2 wide 1.7: a ~22 px glyph) shrink ~15% to the values below --
+ * an ~18.5 px glyph, still 4.25 px of annulus and 2.9 px teeth.  The
+ * first r33 cut changed the mask table only and left the D2D lane's
+ * numbers typed in: the two lanes disagreed again (the D2D teeth still
+ * reached 9.2) until the capture diff caught it. */
+#define TBG_RING_RO  6.4f           /* annulus outer radius */
+#define TBG_RING_RI  2.15f          /* annulus inner radius */
+#define TBG_TOOTH_R0 5.9f           /* tooth capsule start (inside the ring) */
+#define TBG_TOOTH_R1 7.8f          /* tooth capsule end (the tip is + the
+                                   * half width further: 9.25) */
+#define TBG_TOOTH_HW 1.45f          /* tooth half width */
+#define TBG_W 22
+#define TBG_H 22
+#define TBG_SS 8
+typedef struct { unsigned char a[TBG_W * TBG_H]; } tbg_mask_t;
+
+static const tbg_mask_t *tbg_mask(void) {
+    static tbg_mask_t m;
+    static int ready = 0;
+    if (ready) return &m;
+    static unsigned char cc[TBG_H * TBG_SS][TBG_W * TBG_SS];
+    memset(cc, 0, sizeof cc);
+    const float cx = TBG_W / 2.0f, cy = TBG_H / 2.0f;
+    const float ring_ro = TBG_RING_RO, ring_ri = TBG_RING_RI;
+    const float tooth_r0 = TBG_TOOTH_R0, tooth_r1 = TBG_TOOTH_R1,
+                tooth_hw = TBG_TOOTH_HW;
+    for (int y = 0; y < TBG_H * TBG_SS; y++) {
+        for (int x = 0; x < TBG_W * TBG_SS; x++) {
+            float px = (x + 0.5f) / TBG_SS - cx;
+            float py = (y + 0.5f) / TBG_SS - cy;
+            float r = sqrtf(px * px + py * py);
+            int inside = (r >= ring_ri && r <= ring_ro);
+            if (!inside) {
+                /* one capsule tooth per 45-degree spoke */
+                for (int i = 0; i < 8; i++) {
+                    float a = (float)i * 3.14159265f / 4.0f;
+                    float ca = cosf(a), sa = sinf(a);
+                    float ax = ca * tooth_r0, ay = sa * tooth_r0;
+                    float bx = ca * tooth_r1, by = sa * tooth_r1;
+                    float dx = bx - ax, dy = by - ay;
+                    float t = ((px - ax) * dx + (py - ay) * dy)
+                              / (dx * dx + dy * dy);
+                    if (t < 0) t = 0;
+                    if (t > 1) t = 1;
+                    float qx = ax + dx * t - px, qy = ay + dy * t - py;
+                    if (qx * qx + qy * qy <= tooth_hw * tooth_hw) {
+                        inside = 1;
+                        break;
+                    }
+                }
+            }
+            cc[y][x] = inside ? 255 : 0;
+        }
+    }
+    for (int y = 0; y < TBG_H; y++)
+        for (int x = 0; x < TBG_W; x++) {
+            int sum = 0;
+            for (int sy = 0; sy < TBG_SS; sy++)
+                for (int sx = 0; sx < TBG_SS; sx++)
+                    sum += cc[y * TBG_SS + sy][x * TBG_SS + sx];
+            m.a[y * TBG_W + x] = (unsigned char)(sum / (TBG_SS * TBG_SS));
+        }
+    ready = 1;
+    return &m;
+}
+
+static void DrawGearGlyph(HDC buf, int cx, int cy, COLORREF col) {
+    if (D2D_PAINT(buf)) {
+        /* the D2D lane: the SAME silhouette as the mask -- a thick
+         * round-cap STROKE ellipse for the annulus (never a filled
+         * disc) plus eight round-capped tooth lines. */
+        static ID2D1StrokeStyle *round_style;
+        if (!round_style && g_d2d_factory) {
+            D2D1_STROKE_STYLE_PROPERTIES sp;
+            ZeroMemory(&sp, sizeof sp);
+            sp.startCap = D2D1_CAP_STYLE_ROUND;
+            sp.endCap = D2D1_CAP_STYLE_ROUND;
+            sp.dashCap = D2D1_CAP_STYLE_ROUND;
+            sp.lineJoin = D2D1_LINE_JOIN_ROUND;
+            sp.miterLimit = 4.0f;
+            sp.dashStyle = D2D1_DASH_STYLE_SOLID;
+            ID2D1Factory_CreateStrokeStyle(g_d2d_factory, &sp, NULL, 0,
+                                           &round_style);
+        }
+        D2D1_ELLIPSE e;
+        e.point.x = (float)cx; e.point.y = (float)cy;
+        e.radiusX = (TBG_RING_RO + TBG_RING_RI) / 2;   /* the annulus mid-line */
+        e.radiusY = e.radiusX;
+        D2D_RT->lpVtbl->DrawEllipse(D2D_RT, &e,
+            (ID2D1Brush *)d2d_brush(col), TBG_RING_RO - TBG_RING_RI, round_style);
+        D2D1_POINT_2F a, b;
+        for (int i = 0; i < 8; i++) {
+            double ang = (double)i * 3.14159265358979 / 4.0;
+            a.x = (float)(cx + cos(ang) * TBG_TOOTH_R0);
+            a.y = (float)(cy + sin(ang) * TBG_TOOTH_R0);
+            b.x = (float)(cx + cos(ang) * TBG_TOOTH_R1);
+            b.y = (float)(cy + sin(ang) * TBG_TOOTH_R1);
+            D2D_RT->lpVtbl->DrawLine(D2D_RT, a, b,
+                (ID2D1Brush *)d2d_brush(col), TBG_TOOTH_HW * 2, round_style);
+        }
+        return;
+    }
+    const tbg_mask_t *m = tbg_mask();
+    HDC mem = CreateCompatibleDC(buf);
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = TBG_W;
+    bi.bmiHeader.biHeight = -TBG_H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP bm = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bm || !bits) {
+        if (bm) DeleteObject(bm);
+        DeleteDC(mem);
+        return;
+    }
+    HGDIOBJ ob = SelectObject(mem, bm);
+    unsigned char *p = (unsigned char *)bits;
+    int cr = GetRValue(col), cg = GetGValue(col), cb = GetBValue(col);
+    for (int i = 0; i < TBG_W * TBG_H; i++) {
+        int a = m->a[i];
+        p[i * 4 + 0] = (unsigned char)(cb * a / 255);
+        p[i * 4 + 1] = (unsigned char)(cg * a / 255);
+        p[i * 4 + 2] = (unsigned char)(cr * a / 255);
+        p[i * 4 + 3] = (unsigned char)a;
+    }
+    BLENDFUNCTION bf;
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    AlphaBlend(buf, cx - TBG_W / 2, cy - TBG_H / 2, TBG_W, TBG_H,
+               mem, 0, 0, TBG_W, TBG_H, bf);
+    SelectObject(mem, ob);
+    DeleteObject(bm);
+    DeleteDC(mem);
 }
 
 static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
@@ -35260,14 +38636,28 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
     /* ---- Custom title bar (hidden in fullscreen) ---- */
     if(show_titlebar) {
     /* the bar is TINTED BY THE ACCENT (the bar was
-     * hard-coded red -- the wrong hue under every non-red cover). */
+     * hard-coded red -- the wrong hue under every non-red cover).
+     * (r32) every bar color rides bp_th: the light theme owns the bar
+     * too (a dark bar over a light deck is a broken light mode); the
+     * bar's FONT stays setting-immune per the field's standing rule. */
     int tb_r = 9 + ar * 35 / 1000, tb_g = 8 + ag * 35 / 1000, tb_b = 9 + ab * 35 / 1000;
     int tb_r2 = 12 + ar * 75 / 1000, tb_g2 = 10 + ag * 75 / 1000, tb_b2 = 12 + ab * 75 / 1000;
+    /* (r34) the LIGHT bar is a rose wash.  The dark wash (9..48 red over
+     * 8..17) fails the ramp's red-family test (r >= g + 20) and landed on
+     * the paper, and its accent hairline (114,28,26) on the 1.08:1 tint --
+     * in light the bar had no accent at all and no visible edge.  The band
+     * is a rose wash (1.20:1 on the paper at its lower edge) and the
+     * hairline the deep rose (1.53:1 on the band, 1.84:1 on the paper);
+     * the wordmark and the control glyphs are ink on it (12:1).
+     * The dark and HC bars keep their accent-tinted wash byte for byte. */
+    int light_bar = (g_theme_light && !g_hc);
     GradientRectV(buf, 0, 0, w, TITLE_BAR_H,
-                  RGB(tb_r2, tb_g2, tb_b2), RGB(tb_r, tb_g, tb_b));
+                  light_bar ? bp_light_bar_top() : bp_th(RGB(tb_r2, tb_g2, tb_b2)),
+                  light_bar ? bp_light_bar_bot() : bp_th(RGB(tb_r, tb_g, tb_b)));
 
     /* Title bar bottom hairline - accent */
-    FillRoundRect(buf, 0, TITLE_BAR_H - 1, w, 1, 0, 0, RGB(ar/2, ag/2, ab/2));
+    FillRoundRect(buf, 0, TITLE_BAR_H - 1, w, 1, 0, 0,
+                  light_bar ? bp_light_bar_line() : bp_th(RGB(ar/2, ag/2, ab/2)));
 
     /* App icon + title text on the left, vertically centered */
     if(g_app.hbm_icon_sm) {
@@ -35276,13 +38666,15 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         int icon_y = (TITLE_BAR_H - icon_sz) / 2;
         DrawHBitmapC(buf, g_app.hbm_icon_sm, g_icon32_w, g_icon32_h,
                      icon_x, icon_y, icon_sz, icon_sz);
-        /* Title text - bold, vertically centered with icon */
+        /* Title text - bold, vertically centered with icon.
+         * (v1.0.6) g_hfont_tbname is the FIXED-size wordmark: the title
+         * bar is immune to every setting, Font Size included. */
         const char *app_name = "BranPlayer";
         SetBkMode(buf, TRANSPARENT);
-        SelFontU(buf, g_hfont_title);
+        SelFontU(buf, g_hfont_tbname);
         SIZE tsz;
         TextExtU8(buf, app_name, &tsz);
-        SetTextColorU(buf, RGB(250, 250, 252));
+        SetTextColorU(buf, bp_th(RGB(250, 250, 252)));
         SetCharExtraU(buf, 2);
         /* Center text vertically: icon center is at icon_y + icon_sz/2.
          * Text baseline should be at center + tsz.cy/2 */
@@ -35290,6 +38682,39 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         int name_x = icon_x + icon_sz + 8;
         TextOutU8(buf, name_x, text_y, app_name);
         SetCharExtraU(buf, 0);
+        /* (r31) the wordmark's REAL drawn width: the 2px character
+         * extra applies BETWEEN characters, so the ink runs
+         * (len-1)*2 px past the extent TextExtU8 measured.  The old code
+         * placed the gear off the measured extent alone, which put the
+         * glyph ON TOP of the last letters ("the settings icon
+         * obstructs the title bar text"). */
+        int name_ink = tsz.cx + 2 * 9;   /* "BranPlayer" = 10 chars */
+        /* ---- THE SETTINGS GEAR: right of the wordmark, a comfortable
+         * gap (16px) so it never feels crammed; the same soft-grey
+         * rest / bright-hover glyph language as min/max/close; the hit
+         * rect is published for TitleBarHitTest (answer 4).  Drawn
+         * with the AA primitives at the SAME fixed scale as the rest
+         * of the bar (the bar is setting-immune). */
+        {
+            int gear_cx = name_x + name_ink + 18 + 10;
+            int gear_cy = TITLE_BAR_H / 2;
+            g_gear_x = gear_cx - 12;
+            g_gear_w = 24;
+            /* the hover background, the min/max/close treatment */
+            int hp_r2 = 30 + ar * 8 / 100, hp_g2 = 28 + ag * 8 / 100,
+                hp_b2 = 32 + ab * 8 / 100;
+            if (g_tb_hover == 4 || g_tb_pressed == 4)
+                FillAARect(buf, g_gear_x - 2, 0, g_gear_w + 4,
+                           TITLE_BAR_H, bp_th(RGB(hp_r2, hp_g2, hp_b2)));
+            /* (r32) hover brightens in the TEXT polarity: white on the
+             * dark bar, ink on the light bar (a white-on-white gear was
+             * the r31 light look) */
+            COLORREF col = (g_tb_hover == 4) ? bp_txt_hi()
+                                             : bp_th(RGB(200, 200, 210));
+            /* (r31) one coverage-mask blend: the colorkey helpers
+             * fringed magenta on a glyph built from overlapping shapes */
+            DrawGearGlyph(buf, gear_cx, gear_cy, col);
+        }
         /* media title rode the title bar (windowed mode's answer
          * to the fullscreen top strip); clipped well short of the
          * volume/export cluster.
@@ -35317,15 +38742,19 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         /* Hover backgrounds - subtle, accent-tinted */
         int hp_r = 30 + ar * 8 / 100, hp_g = 28 + ag * 8 / 100, hp_b = 32 + ab * 8 / 100;
         if(g_tb_hover == 1 || g_tb_pressed == 1)
-            FillAARect(buf, min_x, btn_y, TB_BTN_W, btn_h, RGB(hp_r, hp_g, hp_b));
+            FillAARect(buf, min_x, btn_y, TB_BTN_W, btn_h, bp_th(RGB(hp_r, hp_g, hp_b)));
         if(g_tb_hover == 2 || g_tb_pressed == 2)
-            FillAARect(buf, max_x, btn_y, TB_BTN_W, btn_h, RGB(hp_r, hp_g, hp_b));
+            FillAARect(buf, max_x, btn_y, TB_BTN_W, btn_h, bp_th(RGB(hp_r, hp_g, hp_b)));
         if(g_tb_hover == 3 || g_tb_pressed == 3)
-            FillAARect(buf, close_x, btn_y, TB_BTN_W, btn_h, RGB(229, 57, 53));
+            FillAARect(buf, close_x, btn_y, TB_BTN_W, btn_h, bp_th(RGB(229, 57, 53)));
 
-        /* Glyph colors: bright white on hover, soft grey at rest */
-        COLORREF glyph_normal = RGB(200, 200, 210);
-        COLORREF glyph_hover = RGB(255, 255, 255);
+        /* Glyph colors: the rest glyph follows the theme; hover lifts
+         * in the TEXT polarity -- EXCEPT close, whose hover seat is the
+         * accent red and keeps the white glyph on both themes.  (r32:
+         * the r31 literals were invisible on the light bar.) */
+        COLORREF glyph_normal = bp_th(RGB(200, 200, 210));
+        COLORREF glyph_hover = bp_txt_hi();
+        COLORREF glyph_close_hover = RGB(255, 255, 255);
 
         /* Minimize: filled rounded bar at bottom-center (modern) */
         {
@@ -35348,7 +38777,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                                   gy - sz/2 - 1, sz, sz, 2, col);
                 /* Front square (bottom-left) - filled with bg color to create gap */
                 FillAARoundRect(buf, max_x + TB_BTN_W/2 - sz/2 - 1,
-                                gy - sz/2 + off, sz, sz, 1, RGB(28, 12, 14));
+                                gy - sz/2 + off, sz, sz, 1, bp_th(RGB(28, 12, 14)));
                 DrawAARectOutline(buf, max_x + TB_BTN_W/2 - sz/2 - 1,
                                   gy - sz/2 + off, sz, sz, 2, col);
             } else {
@@ -35361,7 +38790,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
 
         /* Close: bold X using two thick anti-aliased lines */
         {
-            COLORREF col = (g_tb_hover == 3) ? glyph_hover : glyph_normal;
+            COLORREF col = (g_tb_hover == 3) ? glyph_close_hover : glyph_normal;
             int sz = 7;
             DrawAALine(buf, close_x + TB_BTN_W/2 - sz, gy - sz,
                        close_x + TB_BTN_W/2 + sz, gy + sz, 2, col);
@@ -35401,11 +38830,12 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         /* Volume track */
         int track_col = g_vol_hover ? 50 : 35;
         FillRoundRect(buf, vol_x, vol_y, vol_w, vol_h, vol_h/2, vol_h/2,
-                      RGB(track_col, track_col, track_col+8));
+                      bp_th((g_theme_light || g_hc) ? RGB(70, 70, 78)
+                          : RGB(track_col, track_col, track_col + 8)));
         int vol_fill = (g_app.muted ? 0 : g_app.volume) * vol_w / 100;
         if(vol_fill > 0) {
             FillRoundRect(buf, vol_x, vol_y, vol_fill, vol_h, vol_h/2, vol_h/2,
-                          g_app.accent_color);
+                          bp_th(g_app.accent_color));
         }
         /* Thumb on hover/drag */
         if(g_vol_hover || g_vol_dragging) {
@@ -35445,31 +38875,40 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                         FillAARoundRect(buf, bx - gl * 2, by - gl, bw + gl * 4, bh + gl * 2,
                                         rr + gl, RGB(a, a / 6, a / 7));
                     }
-                    /* Glossy red pill */
+                    /* Glossy red pill (r32: themed endpoints) */
                     FillRoundRectGradient(buf, bx, by, bw, bh, rr,
-                                          RGB(237, 68, 58), RGB(173, 24, 20));
-                    FrameRoundRect(buf, bx, by, bw, bh, rr, RGB(255, 122, 112), 1);
+                                          bp_th(RGB(237, 68, 58)),
+                                          bp_th(RGB(173, 24, 20)));
+                    FrameRoundRect(buf, bx, by, bw, bh, rr,
+                                   bp_th(RGB(255, 122, 112)), 1);
                     /* Pulsing white status dot */
                     FillCircle(buf, bx + 16, by + bh / 2, 3 + (int)(ph * 1.5f),
                                RGB(255, 255, 255));
                     SetTextColorU(buf, RGB(255, 255, 255));
                 } else {
-                    /* Soft red halo on hover */
+                    /* Soft red halo on hover (r32: themed endpoints --
+                     * the r31 literals stayed dark chips on the light bar) */
                     if(g_rec_hover) {
                         for(int gl = 2; gl >= 1; gl--)
                             FillAARoundRect(buf, bx - gl * 2, by - gl, bw + gl * 4,
-                                            bh + gl * 2, rr + gl, RGB(36, 12, 12));
+                                            bh + gl * 2, rr + gl,
+                                            bp_th(RGB(36, 12, 12)));
                     }
                     FillAARoundRect(buf, bx, by, bw, bh, rr,
-                                    g_rec_hover ? RGB(58, 19, 18) : RGB(40, 14, 13));
+                                    bp_th(g_rec_hover ? RGB(58, 19, 18)
+                                                      : RGB(40, 14, 13)));
                     FrameRoundRect(buf, bx, by, bw, bh, rr,
-                                   g_rec_hover ? RGB(198, 62, 56) : RGB(126, 44, 41), 1);
+                                   bp_th(g_rec_hover ? RGB(198, 62, 56)
+                                                     : RGB(126, 44, 41)), 1);
                     /* Glossy export dot */
                     FillCircleGradient(buf, bx + 16, by + bh / 2, g_rec_hover ? 5 : 4,
-                                       RGB(255, 82, 70), RGB(176, 26, 22));
+                                       bp_th(RGB(255, 82, 70)),
+                                       bp_th(RGB(176, 26, 22)));
                     if(g_rec_hover)
-                        FillCircle(buf, bx + 15, by + bh / 2 - 1, 1, RGB(255, 202, 197));
-                    SetTextColorU(buf, g_rec_hover ? RGB(255, 158, 150) : RGB(226, 126, 120));
+                        FillCircle(buf, bx + 15, by + bh / 2 - 1, 1,
+                                   bp_th(RGB(255, 202, 197)));
+                    SetTextColorU(buf, bp_th(g_rec_hover ? RGB(255, 158, 150)
+                                                        : RGB(226, 126, 120)));
                 }
                 TextOutU8(buf, bx + 28, by + (bh - rsz.cy) / 2, rtxt);
             }
@@ -35584,7 +39023,15 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
          * NEW frame; GDI re-blits it every paint, so the private copy
          * is mandatory); the legacy path keeps its 24MB snap + widen
          * and lands in the same variables. */
-        int blit_w = g_app.video_width, blit_h = g_app.video_height;
+        int blit_w = g_app.video_rgb_w, blit_h = g_app.video_rgb_h;
+        if (blit_w <= 0 || blit_w > g_app.video_width
+            || blit_h <= 0 || blit_h > g_app.video_height) {
+            /* the sealed native fallback until a writer records
+             * (the black-flash round: the DFD lane's legacy presents
+             * are fit-sized and MUST blit at their real dims) */
+            blit_w = g_app.video_width;
+            blit_h = g_app.video_height;
+        }
         const uint8_t *blit_src = NULL;
         LONG blit_serial = -1;   /* the SNAPSHOT's serial */
         static uint8_t *snap32 = NULL;         /* UI-thread private */
@@ -35607,6 +39054,22 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                         InterlockedExchange(&vq_bgra_ui_done, gser - 1);
                 }
                 InterlockedIncrement(&g_app.video_bgra_inflight);
+            } else if (g_app.video_bgra
+                       && g_app.video_bgra_serial < gser
+                       && InterlockedAdd(&g_app.video_bgra_inflight, 0) == 0) {
+                /* STALE-PUBLICATION ACK (the DisplayFit round): the
+                 * serial stream moved past this BGRA publication (the
+                 * legacy arm bumped video_frame_serial), so the UI
+                 * will never grab it -- ack it so the stage rotates.
+                 * Without this a single boot-phase stall (all stages
+                 * unacked) pins the BGRA lane off permanently: the
+                 * grab can never match again and every present falls
+                 * to legacy.  The inflight fence keeps a live upload
+                 * (grabbed while it DID match) un-acked. */
+                LONG bs = g_app.video_bgra_serial;
+                LONG ud = InterlockedAdd(&vq_bgra_ui_done, 0);
+                if (bs > ud)
+                    InterlockedExchange(&vq_bgra_ui_done, bs);
             }
             LeaveCriticalSection(&g_app.video_lock);
             if (gbst) {
@@ -35630,6 +39093,45 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                         if (snap32_blurred)
                             scrub_blur_px(snap32, gbw, gbh, 4);
                         InterlockedExchange(&vq_bgra_ui_done, gser);
+#ifdef Z_DEBUG
+                        /* R22 blit witness: dump the EXACT bytes the
+                         * GDI lane is about to stretch (once per 2s).
+                         * If these are gray the grab tore; if colorful
+                         * the stretch/blit/capture is the corrupter. */
+                        {
+                            static DWORD r22b_t = 0;
+                            static int r22b_n = 0;
+                            if (GetTickCount() - r22b_t >= 2000
+                                && r22b_n < 4) {
+                                r22b_t = GetTickCount();
+                                double rs = 0, gs = 0, bs = 0, sat = 0;
+                                long sn = 0, pn = 0;
+                                for (int r = 0; r < gbh; r += 8)
+                                    for (int c = 0; c < gbw; c += 16) {
+                                        const unsigned char *q = snap32
+                                            + ((size_t)r * gbw + c) * 4;
+                                        int rr = q[2], gg = q[1], bb = q[0];
+                                        rs += rr; gs += gg; bs += bb; pn++;
+                                        int mx = rr > gg
+                                            ? (rr > bb ? rr : bb)
+                                            : (gg > bb ? gg : bb);
+                                        int mn = rr < gg
+                                            ? (rr < bb ? rr : bb)
+                                            : (gg < bb ? gg : bb);
+                                        if (mx > 10) {
+                                            sat += (mx - mn) * 100.0 / mx;
+                                            sn++;
+                                        }
+                                    }
+                                ZLOG("R22BLIT: snap32 %dx%d ser=%ld "
+                                     "RGB=(%.0f,%.0f,%.0f) meanSat=%.1f%%",
+                                     gbw, gbh, (long)gser,
+                                     rs / pn, gs / pn, bs / pn,
+                                     sn ? sat / sn : -1.0);
+                                r22b_n++;
+                            }
+                        }
+#endif
                     }
                     blit_src = snap32;
                     blit_w = gbw;
@@ -35649,7 +39151,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         static LONG     snap_serial = -1;
         static const uint8_t *snap_src = NULL;
         LONG serial = g_app.video_frame_serial;
-        size_t frame_sz = (size_t)g_app.video_width * g_app.video_height * 3;
+        size_t frame_sz = (size_t)blit_w * blit_h * 3;
         if (snap && snap_src == g_app.video_frame_rgb &&
             serial == snap_serial && snap_sz >= frame_sz) {
             /* cache hit: snap already holds this exact frame */
@@ -35678,7 +39180,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
          * (BI_RGB 32bpp color bytes are B,G,R -- byte-identical to
          * our BGRA with alpha ignored; stride width*4 is always
          * 4-aligned, so the old row-padding pass is gone too). */
-        int npix = g_app.video_width * g_app.video_height;
+        int npix = blit_w * blit_h;
         if (snap && npix > 0) {
             if (snap32 && snap32_serial == snap_serial
                 && snap32_sz >= (size_t)npix * 4
@@ -35697,8 +39199,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                     snap32_serial = snap_serial;
                     snap32_blurred = g_app.seek_dragging ? 1 : 0;
                     if (snap32_blurred)
-                        scrub_blur_px(snap32, g_app.video_width,
-                                      g_app.video_height, 4);
+                        scrub_blur_px(snap32, blit_w, blit_h, 4);
                     blit_src = snap32;
                     blit_serial = snap_serial;
                 }
@@ -35908,15 +39409,18 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 DeleteObject(rgn); DeleteDC(mem);
             }
             /* Very subtle inner border (1px white at 10% alpha) */
-            FrameRoundRect(buf, art_x, art_y, art_s, art_s, art_r, RGB(60, 60, 70), 1);
+            FrameRoundRect(buf, art_x, art_y, art_s, art_s, art_r, bp_th(RGB(60, 60, 70)), 1);
         } else if(g_app.type != MEDIA_NONE) {
             /* Gradient placeholder - accent-derived ( the
  * placeholder was hard-coded dark red) + note */
             FillRoundRectGradient(buf, art_x, art_y, art_s, art_s, art_r,
-                                  RGB(14 + ar * 20 / 100, 13 + ag * 20 / 100, 15 + ab * 20 / 100),
-                                  RGB(11 + ar * 7 / 100, 11 + ag * 7 / 100, 13 + ab * 7 / 100));
+                                  bp_th(RGB(14 + ar * 20 / 100, 13 + ag * 20 / 100,
+                                  15 + ab * 20 / 100)),
+                                  bp_th(RGB(11 + ar * 7 / 100, 11 + ag * 7 / 100,
+                                  13 + ab * 7 / 100)));
             FrameRoundRect(buf, art_x, art_y, art_s, art_s, art_r,
-                           RGB(40 + ar * 22 / 100, 38 + ag * 22 / 100, 42 + ab * 22 / 100), 1);
+                           bp_th(RGB(40 + ar * 22 / 100, 38 + ag * 22 / 100,
+                                  42 + ab * 22 / 100)), 1);
             /* Draw a clean, centered single music note (eighth note) */
             int cx = art_x + art_s / 2, cy = art_y + art_s / 2;
             int nr = art_s / 4;  /* Overall note size */
@@ -35932,9 +39436,9 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 e.radiusX = (float)head_rx; e.radiusY = (float)head_ry;
                 if (D2D_PAINT(buf)) {
                     D2D_RT->lpVtbl->FillEllipse(
-                        D2D_RT, &e, (ID2D1Brush *)d2d_brush(RGB(220, 220, 230)));
+                        D2D_RT, &e, (ID2D1Brush *)d2d_brush(bp_th(RGB(220, 220, 230))));
                 } else {
-                    HBRUSH head_br = CreateSolidBrush(RGB(220, 220, 230));
+                    HBRUSH head_br = CreateSolidBrush(bp_th(RGB(220, 220, 230)));
                     HBRUSH obb = (HBRUSH)SelectObject(buf, head_br);
                     HPEN open = (HPEN)SelectObject(buf, GetStockObject(NULL_PEN));
                     Ellipse(buf, head_cx - head_rx, head_cy - head_ry,
@@ -35953,9 +39457,9 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 D2D1_POINT_2F b = { (float)stem_x, (float)stem_top };
                 if (D2D_PAINT(buf)) {
                     d2d_DrawLine(a, b,
-                        (ID2D1Brush *)d2d_brush(RGB(220, 220, 230)), 3.0f);
+                        (ID2D1Brush *)d2d_brush(bp_th(RGB(220, 220, 230))), 3.0f);
                 } else {
-                    HPEN stem_pen = CreatePen(PS_SOLID, 3, RGB(220, 220, 230));
+                    HPEN stem_pen = CreatePen(PS_SOLID, 3, bp_th(RGB(220, 220, 230)));
                     HBRUSH ob = (HBRUSH)SelectObject(buf, GetStockObject(NULL_BRUSH));
                     SelectObject(buf, stem_pen);
                     MoveToEx(buf, stem_x, stem_bot, NULL);
@@ -35970,11 +39474,11 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 D2D1_POINT_2F p1 = { (float)(stem_x + nr / 2), (float)(stem_top + nr / 4) };
                 D2D1_POINT_2F p2 = { (float)(stem_x + nr / 2), (float)(stem_top + nr / 2) };
                 if (D2D_PAINT(buf)) {
-                    ID2D1Brush *nb = (ID2D1Brush *)d2d_brush(RGB(220, 220, 230));
+                    ID2D1Brush *nb = (ID2D1Brush *)d2d_brush(bp_th(RGB(220, 220, 230)));
                     d2d_DrawLine(p0, p1, nb, 3.0f);
                     d2d_DrawLine(p1, p2, nb, 3.0f);
                 } else {
-                    HPEN stem_pen = CreatePen(PS_SOLID, 3, RGB(220, 220, 230));
+                    HPEN stem_pen = CreatePen(PS_SOLID, 3, bp_th(RGB(220, 220, 230)));
                     HBRUSH ob = (HBRUSH)SelectObject(buf, GetStockObject(NULL_BRUSH));
                     SelectObject(buf, stem_pen);
                     MoveToEx(buf, stem_x, stem_top, NULL);
@@ -35985,7 +39489,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 }
             }
             /* Subtle highlight on note head */
-            FillCircle(buf, head_cx - 3, head_cy - 3, 2, RGB(255, 255, 255));
+            FillCircle(buf, head_cx - 3, head_cy - 3, 2, bp_th(RGB(255, 255, 255)));
         } else {
             /* Idle: show app icon large + hint text */
             if(g_app.hbm_icon) {
@@ -36017,9 +39521,12 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         }
 
         SetBkMode(buf, TRANSPARENT);
-        SetTextColorU(buf, RGB(255, 255, 255));  /* Pure white title */
+        /* (r32) the title follows the TEXT polarity: white on the dark
+         * deck, ink on the light deck (the r31 literal was pure white,
+         * invisible on the paper field). */
+        SetTextColorU(buf, bp_txt_hi());  /* the title */
         SelFontU(buf, g_hfont_title);
-        PushClipRect(buf, L.title_x, L.title_y, title_avail, 30);
+        PushClipRect(buf, L.title_x, L.title_y, title_avail, bpfs(30));
         TextOutU8(buf, L.title_x - scroll_off, L.title_y, title);
         if(is_scrolling)
             TextOutU8(buf, L.title_x - scroll_off + tsz.cx + 50, L.title_y, title);
@@ -36041,7 +39548,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 int cr = (bg_at_y_r * alpha + 255 * (256 - alpha)) / 256;
                 int cg = (bg_at_y_g * alpha + 255 * (256 - alpha)) / 256;
                 int cb = (bg_at_y_b * alpha + 255 * (256 - alpha)) / 256;
-                FillRectC(buf, fx, L.title_y, 1, 30, RGB(cr,cg,cb));
+                FillRectC(buf, fx, L.title_y, 1, bpfs(30), RGB(cr,cg,cb));
             }
         }
 
@@ -36065,17 +39572,19 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             if(r > bh / 2) r = bh / 2;
             /* Soft glow behind a loud bar (true alpha on both lanes) */
             if(bhf > 0.22f)
-                GlowRoundRect(buf, bx, by, wf_bar_w, bh, r, g_app.accent_color,
+                GlowRoundRect(buf, bx, by, wf_bar_w, bh, r,
+                              bp_th(g_app.accent_color),
                               (int)(26 + 70 * bhf), 6);
             /* flat accent fill. The lit gradient
              * (top lifted 24% toward white) and the peak-hold caps (a
              * "whiter bars inside the normal ones". */
-            FillRoundRect(buf, bx, by, wf_bar_w, bh, r, r, g_app.accent_color);
+            FillRoundRect(buf, bx, by, wf_bar_w, bh, r, r,
+                          bp_th(g_app.accent_color));
         }
 
         /* ---- Artist name (secondary text color) ---- */
         if(g_app.meta.artist[0]) {
-            SetTextColorU(buf, RGB(179, 179, 189));  /* #B3B3BD - secondary */
+            SetTextColorU(buf, bp_th(RGB(179, 179, 189)));  /* #B3B3BD - secondary */
             SelFontU(buf, g_hfont_artist);
             SetBkMode(buf, TRANSPARENT);
             TextOutU8(buf, L.artist_x, L.artist_y, g_app.meta.artist);
@@ -36097,13 +39606,18 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         int track_g = (seek_hover ? 60 : 38) + acc_g * 6 / 100;
         int track_b = (seek_hover ? 66 : 44) + acc_b * 6 / 100;
         FillRoundRect(buf, L.seek_x, L.seek_y, L.seek_w, L.seek_h, L.seek_h/2, L.seek_h/2,
-                      RGB(track_r, track_g, track_b));
+                      bp_th(RGB(track_r, track_g, track_b)));
 
         /* Filled portion - solid accent (no gradient, modern flat) */
         int fill_w = (int)(L.seek_w * progress);
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        d2d_seek_log(L.seek_w, fill_w, (int)(progress * 1000),
+                     (int)bp_th(RGB(track_r, track_g, track_b)),
+                     (int)bp_th(g_app.accent_color));
+#endif
         if(fill_w > 2) {
             FillRoundRect(buf, L.seek_x, L.seek_y, fill_w, L.seek_h, L.seek_h/2, L.seek_h/2,
-                          g_app.accent_color);
+                          bp_th(g_app.accent_color));
         }
 
         /* Thumb - only visible on hover/drag, modern white circle */
@@ -36111,9 +39625,9 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         if(seek_hover) {
             /* Soft glow ring on hover (true alpha; the ring was
              * an opaque disc that flattened the gradient under it) */
-            GlowCircle(buf, knob_x, knob_y, 7, g_app.accent_color, 170, 7);
+            GlowCircle(buf, knob_x, knob_y, 7, bp_th(g_app.accent_color), 170, 7);
             /* White thumb */
-            FillCircle(buf, knob_x, knob_y, 6, RGB(255, 255, 255));
+            FillCircle(buf, knob_x, knob_y, 6, bp_th(RGB(255, 255, 255)));
         }
 
         /* Time labels - muted tertiary color */
@@ -36122,7 +39636,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         double tot_s = (double)g_app.total_samples / (g_app.audio_sample_rate ? g_app.audio_sample_rate : 44100);
         fmt_time(cur_s, cs, sizeof(cs));
         fmt_time(tot_s, ts2, sizeof(ts2));
-        SetTextColorU(buf, RGB(140, 140, 152));  /* Tertiary text */
+        SetTextColorU(buf, bp_th(RGB(140, 140, 152)));  /* Tertiary text */
         SelFontU(buf, g_hfont_time);
         SetBkMode(buf, TRANSPARENT);
         TextOutU8(buf, L.seek_x, L.time_y, cs);
@@ -36133,7 +39647,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         if(g_app.playlist.count > 1) {
             char pl[64];
             snprintf(pl, sizeof(pl), "%d / %d", g_app.playlist.current + 1, g_app.playlist.count);
-            SetTextColorU(buf, RGB(120, 120, 132));
+            SetTextColorU(buf, bp_th(RGB(120, 120, 132)));
             SelFontU(buf, g_hfont_time);
             SetBkMode(buf, TRANSPARENT);
             SIZE psz; TextExtU8(buf, pl, &psz);
@@ -36152,7 +39666,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             /* Subtle hover background (elevation): a translucent tint over
  * the live gradient ( - was an opaque grey disc) */
             if(glow > 0.1f) {
-                FillCircleAlpha(buf, L.prev_cx, L.ctrl_cy, L.prev_r, RGB(255, 255, 255), (int)(glow * 14));
+                FillCircleAlpha(buf, L.prev_cx, L.ctrl_cy, L.prev_r, bp_th(RGB(255, 255, 255)), (int)(glow * 14));
                 FillCircleAlpha(buf, L.prev_cx, L.ctrl_cy, L.prev_r, g_app.accent_color, (int)(glow * 30));
             }
             /* Prev icon: clean triangle + bar */
@@ -36160,11 +39674,11 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 L.prev_cx - ir/3, L.ctrl_cy,
                 L.prev_cx + ir/2, L.ctrl_cy - ir*4/5,
                 L.prev_cx + ir/2, L.ctrl_cy + ir*4/5,
-                RGB(ic_r, ic_g, ic_b));
+                bp_th(g_theme_light ? RGB(160 + (int)(glow * 40), 160 + (int)(glow * 40), 168 + (int)(glow * 35)) : RGB(ic_r, ic_g, ic_b)));
             RECT bar = {L.prev_cx - ir/2 - 3, L.ctrl_cy - ir*4/5,
                         L.prev_cx - ir/2, L.ctrl_cy + ir*4/5};
             FillRectC(buf, bar.left, bar.top, bar.right - bar.left,
-                          bar.bottom - bar.top, RGB(ic_r, ic_g, ic_b));
+                          bar.bottom - bar.top, bp_th(g_theme_light ? RGB(160 + (int)(glow * 40), 160 + (int)(glow * 40), 168 + (int)(glow * 35)) : RGB(ic_r, ic_g, ic_b)));
         }
         /* Play/Pause button - accent-filled circle, prominent */
         {
@@ -36180,13 +39694,13 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 GlowCircle(buf, L.play_cx, L.ctrl_cy, L.play_r + 2,
                            g_app.accent_color, (int)(glow * 120), 18);
             /* Solid accent fill (flat, modern) */
-            FillCircle(buf, L.play_cx, L.ctrl_cy, L.play_r, RGB(r, g, b));
+            FillCircle(buf, L.play_cx, L.ctrl_cy, L.play_r, bp_th(RGB(r, g, b)));
             if(g_app.is_playing && !g_app.is_paused) {
                 /* Pause: two clean rounded bars */
                 int pw = L.play_r * 3 / 10;
                 int ph = L.play_r * 9 / 10;
-                FillRoundRect(buf, L.play_cx - pw - 3, L.ctrl_cy - ph/2, pw+2, ph, 2, 2, RGB(255,255,255));
-                FillRoundRect(buf, L.play_cx + 1, L.ctrl_cy - ph/2, pw+2, ph, 2, 2, RGB(255,255,255));
+                FillRoundRect(buf, L.play_cx - pw - 3, L.ctrl_cy - ph/2, pw+2, ph, 2, 2, bp_th(RGB(255,255,255)));
+                FillRoundRect(buf, L.play_cx + 1, L.ctrl_cy - ph/2, pw+2, ph, 2, 2, bp_th(RGB(255,255,255)));
             } else {
                 /* Play: clean triangle right */
                 int ir = L.play_r * 6 / 10;
@@ -36194,7 +39708,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                     L.play_cx - ir/3, L.ctrl_cy - ir,
                     L.play_cx - ir/3, L.ctrl_cy + ir,
                     L.play_cx + ir*2/3, L.ctrl_cy,
-                    RGB(255,255,255));
+                    bp_th(RGB(255,255,255)));
             }
         }
         /* Next button - no background, just icon, brightens on hover */
@@ -36205,18 +39719,18 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             int ic_g = 179 + (int)(glow * 76);
             int ic_b = 189 + (int)(glow * 66);
             if(glow > 0.1f) {
-                FillCircleAlpha(buf, L.next_cx, L.ctrl_cy, L.next_r, RGB(255, 255, 255), (int)(glow * 14));
+                FillCircleAlpha(buf, L.next_cx, L.ctrl_cy, L.next_r, bp_th(RGB(255, 255, 255)), (int)(glow * 14));
                 FillCircleAlpha(buf, L.next_cx, L.ctrl_cy, L.next_r, g_app.accent_color, (int)(glow * 30));
             }
             FillTriangle(buf,
                 L.next_cx - ir/2, L.ctrl_cy - ir*4/5,
                 L.next_cx - ir/2, L.ctrl_cy + ir*4/5,
                 L.next_cx + ir/3, L.ctrl_cy,
-                RGB(ic_r, ic_g, ic_b));
+                bp_th(g_theme_light ? RGB(160 + (int)(glow * 40), 160 + (int)(glow * 40), 168 + (int)(glow * 35)) : RGB(ic_r, ic_g, ic_b)));
             RECT bar = {L.next_cx + ir/2, L.ctrl_cy - ir*4/5,
                         L.next_cx + ir/2 + 3, L.ctrl_cy + ir*4/5};
             FillRectC(buf, bar.left, bar.top, bar.right - bar.left,
-                          bar.bottom - bar.top, RGB(ic_r, ic_g, ic_b));
+                          bar.bottom - bar.top, bp_th(g_theme_light ? RGB(160 + (int)(glow * 40), 160 + (int)(glow * 40), 168 + (int)(glow * 35)) : RGB(ic_r, ic_g, ic_b)));
         }
     } else if(g_app.type == MEDIA_NONE) {
         /* BUG FIX: the old bare `else` fired for VIDEO too (the music
@@ -36230,13 +39744,13 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         const char *hint1 = "Open a file to start";
         SelFontU(buf, g_hfont_title);
         SIZE h1sz; TextExtU8(buf, hint1, &h1sz);
-        SetTextColorU(buf, RGB(238, 238, 243));
+        SetTextColorU(buf, bp_th(RGB(238, 238, 243)));
         TextOutU8(buf, (w - h1sz.cx) / 2, L.art_y + L.art_size + 20,
                   hint1);
         const char *hint2 = "Drag and drop anywhere, or press Ctrl+O";
         SelFontU(buf, g_hfont_time);
         SIZE h2sz; TextExtU8(buf, hint2, &h2sz);
-        SetTextColorU(buf, RGB(148, 148, 160));
+        SetTextColorU(buf, bp_th(RGB(148, 148, 160)));
         TextOutU8(buf, (w - h2sz.cx) / 2,
                   L.art_y + L.art_size + 20 + h1sz.cy + 9, hint2);
     }
@@ -36256,7 +39770,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         /* soft dark disc so the gauge reads over any video (single
          * clean plate - no dotted rim) */
         FillCircleAA(buf, cx, cy, R + 14,
-                     RGB(11 * A / 255, 11 * A / 255, 15 * A / 255));
+                     bp_fade(RGB(11, 11, 15), A));
         /* the gauge itself (lamp = 1: the boost IS the lit pose) */
         paint_speedo_gauge(buf, cx, cy, R, g_app.spd_needle, 1.0f, 0.0f,
                            acc_r, acc_g, acc_b, 0);
@@ -36268,7 +39782,7 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             SetBkMode(buf, TRANSPARENT);
             SIZE lsz; TextExtU8(buf, lbl, &lsz);
             int tv = 150 + 105 * A / 255;
-            SetTextColorU(buf, RGB(tv, tv, tv + 4));
+            SetTextColorU(buf, (g_theme_light || g_hc) ? bp_txt_hi() : RGB(tv, tv, tv + 4));
             TextOutU8(buf, cx - lsz.cx / 2, cy + R - 34 + lsz.cy / 2 - 6, lbl);
         }
     }
@@ -36292,17 +39806,14 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             /* card: FLAT near-black, soft hairline border (no gradient
              * fill - the modern popover look) */
             FillAARoundRect(buf, bx, by, S.box_w, S.box_h, 12,
-                            RGB(18 * A / 255, 18 * A / 255,
-                                23 * A / 255));
+                            bp_fade(RGB(18, 18, 23), A));
             FrameRoundRect(buf, bx, by, S.box_w, S.box_h, 12,
-                           RGB(56 * A / 255, 56 * A / 255,
-                               66 * A / 255), 1);
+                           bp_fade(RGB(56, 56, 66), A), 1);
             /* the tail: base on the box edge, tip at the button */
             FillTriangle(buf, S.tail_cx - tw, S.tail_base_y + dy,
                          S.tail_cx + tw, S.tail_base_y + dy,
                          S.tail_cx, S.tail_tip_y + dy,
-                         RGB(18 * A / 255, 18 * A / 255,
-                             23 * A / 255));
+                         bp_fade(RGB(18, 18, 23), A));
             /*             * Rows are fully-rounded chips; the CURRENT option gets a
              * soft accent tint + a trailing CHECK glyph (the radio dot
              * is retired); hover is a flat lift. */
@@ -36319,22 +39830,28 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 int hov = (g_app.speed_hover_pill == r);
                 int is_cur = (r == cur);
                 if (is_cur) {
-                    /* current: accent tinted flat fill */
+                    /* current: accent tinted flat fill; the label and
+                     * the check take the step that contrasts the THEMED
+                     * chip (HC themes the chip to its control grey, where
+                     * the base-polarity white is only 2.96:1) */
                     int b_r = 24 + (acc_r * 26 / 100);
                     int b_g = 24 + (acc_g * 26 / 100);
                     int b_b = 27 + (acc_b * 26 / 100);
                     FillAARoundRect(buf, rx, ry, rw, S.row_h, rr2,
-                                    RGB(b_r * A / 255, b_g * A / 255,
-                                        b_b * A / 255));
-                    SetTextColorU(buf, RGB(255 * A / 255,
-                                           255 * A / 255,
-                                           255 * A / 255));
-                    /* the trailing check glyph */
+                                    bp_fade(RGB(b_r, b_g, b_b), A));
+                    COLORREF kc_txt = bp_txt_on_face(RGB(b_r, b_g, b_b), bp_txt_hi());
+                    /* already themed: alpha only (bp_scale -- bp_fade would
+                     * theme it twice and hand back paper on the light chip) */
+                    SetTextColorU(buf, bp_scale(kc_txt, A));
+                    /* the trailing check glyph -- the row's own ink.
+                     * (r33 and before computed 235 + accent*20% = 280
+                     * and fed it to the BYTE-casting RGB macro: the
+                     * glyph came out (24,24,28) on the dark chip and
+                     * PAPER on the light one -- the "which speed is
+                     * current" mark was invisible in BOTH themes.) */
                     {
                         int kx = rx + rw - 16, ky = ry + S.row_h / 2;
-                        int cv2 = 235 + (acc_r * 20 / 100);
-                        COLORREF kc = RGB(cv2 * A / 255, cv2 * A / 255,
-                                          (cv2 + 4) * A / 255);
+                        COLORREF kc = bp_scale(kc_txt, A);
                         DrawAALine(buf, kx - 5, ky, kx - 2, ky + 4,
                                    2, kc);
                         DrawAALine(buf, kx - 2, ky + 4, kx + 5,
@@ -36343,12 +39860,9 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 } else {
                     if (hov)
                         FillAARoundRect(buf, rx, ry, rw, S.row_h, rr2,
-                                        RGB(46 * A / 255, 46 * A / 255,
-                                            53 * A / 255));
+                                        bp_fade(RGB(46, 46, 53), A));
                     SetTextColorU(buf,
-                        RGB((hov ? 244 : 190) * A / 255,
-                            (hov ? 244 : 190) * A / 255,
-                            (hov ? 250 : 202) * A / 255));
+                        bp_fade(RGB(hov ? 244 : 190, hov ? 244 : 190, hov ? 250 : 202), A));
                 }
                 TextOutU8(buf, rx + 14, ry + (S.row_h - lsz.cy) / 2, lbl);
             }
@@ -36373,17 +39887,14 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             int bx = C.box_x, by = C.box_y + dy;
             int tw = C.tail_w / 2;
             FillAARoundRect(buf, bx, by, C.box_w, C.box_h, 12,
-                            RGB(18 * A / 255, 18 * A / 255,
-                                23 * A / 255));
+                            bp_fade(RGB(18, 18, 23), A));
             FrameRoundRect(buf, bx, by, C.box_w, C.box_h, 12,
-                           RGB(56 * A / 255, 56 * A / 255,
-                               66 * A / 255), 1);
+                           bp_fade(RGB(56, 56, 66), A), 1);
             /* the tail: base on the box edge, tip at the CC button */
             FillTriangle(buf, C.tail_cx - tw, C.tail_base_y + dy,
                          C.tail_cx + tw, C.tail_base_y + dy,
                          C.tail_cx, C.tail_tip_y + dy,
-                         RGB(18 * A / 255, 18 * A / 255,
-                             23 * A / 255));
+                         bp_fade(RGB(18, 18, 23), A));
             int cur_row = g_sub_sel + 1;   /* 0 = Off = row index 0 */
             g_mq_cc_any = 0;   /* the paint-time overflow flag */
             for (int r = 0; r < C.nrows; r++) {
@@ -36422,17 +39933,14 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             int tw = AU.tail_w / 2;
             g_mq_au_any = 0;   /* the paint-time overflow flag */
             FillAARoundRect(buf, bx, by, AU.box_w, AU.box_h, 12,
-                            RGB(18 * A / 255, 18 * A / 255,
-                                23 * A / 255));
+                            bp_fade(RGB(18, 18, 23), A));
             FrameRoundRect(buf, bx, by, AU.box_w, AU.box_h, 12,
-                           RGB(56 * A / 255, 56 * A / 255,
-                               66 * A / 255), 1);
+                           bp_fade(RGB(56, 56, 66), A), 1);
             /* the tail: base on the box edge, tip at the wave button */
             FillTriangle(buf, AU.tail_cx - tw, AU.tail_base_y + dy,
                          AU.tail_cx + tw, AU.tail_base_y + dy,
                          AU.tail_cx, AU.tail_tip_y + dy,
-                         RGB(18 * A / 255, 18 * A / 255,
-                             23 * A / 255));
+                         bp_fade(RGB(18, 18, 23), A));
             for (int r = 0; r < AU.nrows; r++) {
                 int rx = AU.row_x, rw = AU.row_w;
                 int ry = AU.row_y0 + r * (AU.row_h + AU.row_gap) + dy;
@@ -36461,19 +39969,20 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
             int pill_y = h - 118 - pill_h;
             if(pill_y < 0) pill_y = 0;
             FillAARoundRect(buf, pill_x, pill_y, pill_w, pill_h, pill_h / 2,
-                            RGB(14, 14, 18));
-            int bc = 52 * alpha / 255;
+                            bp_th(RGB(14, 14, 18)));
+            int bc = 52;
             FrameRoundRect(buf, pill_x, pill_y, pill_w, pill_h, pill_h / 2,
-                           RGB(bc, bc, bc + 10), 1);
+                           bp_fade(RGB(bc, bc, bc + 10), alpha), 1);
             int st = g_app.muted ? 0 : (g_app.volume >= 50 ? 2 : 1);
             int ia = 150 + 105 * alpha / 255;
             DrawSpeakerIcon(buf, pill_x + 26, pill_y + pill_h / 2, 0.85f,
-                            st, ia, 0, 1.0f, 0);
+                            st, ia, 3, 1.0f, 0);   /* mono 3: themed for
+                                                      * the OSD pill (r34) */
             char vt[32];
             if(g_app.muted) snprintf(vt, sizeof(vt), "Muted");
             else snprintf(vt, sizeof(vt), "Volume: %d%%", g_app.volume);
             int tv = 150 + 105 * alpha / 255;
-            SetTextColorU(buf, RGB(tv, tv, tv + 6));
+            SetTextColorU(buf, (g_theme_light || g_hc) ? bp_txt_hi() : RGB(tv, tv, tv + 6));
             SetBkMode(buf, TRANSPARENT);
             SelFontU(buf, g_hfont_rec);
             SIZE vsz; TextExtU8(buf, vt, &vsz);
@@ -36483,17 +39992,18 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
         int pill_x = (w - pill_w) / 2;
         int pill_y = h - pill_h - 60;
         /* Keep pill at full opacity, only fade the text */
-        FillRoundRect(buf, pill_x, pill_y, pill_w, pill_h, 22, 22, RGB(30, 14, 16));
+        FillRoundRect(buf, pill_x, pill_y, pill_w, pill_h, 22, 22, bp_th(RGB(30, 14, 16)));
         int acc_r = GetRValue(g_app.accent_color);
         int acc_g = GetGValue(g_app.accent_color);
         int acc_b = GetBValue(g_app.accent_color);
-        FrameRoundRect(buf, pill_x, pill_y, pill_w, pill_h, 22, RGB(acc_r, acc_g, acc_b), 2);
+        FrameRoundRect(buf, pill_x, pill_y, pill_w, pill_h, 22,
+                           bp_th(g_app.accent_color), 2);
         /* Volume text - fades but stays on dark pill */
         char vt[32];
         if(g_app.muted) snprintf(vt, sizeof(vt), "Muted");
         else snprintf(vt, sizeof(vt), "Volume: %d%%", g_app.volume);
         int tr = 200 + 55 * alpha / 255;
-        SetTextColorU(buf, RGB(tr, tr, tr));
+        SetTextColorU(buf, (g_theme_light || g_hc) ? bp_txt_hi() : RGB(tr, tr, tr));
         SetBkMode(buf, TRANSPARENT);
         SelFontU(buf, g_hfont_artist);
         SIZE vsz; TextExtU8(buf, vt, &vsz);
@@ -36537,23 +40047,22 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                                           card_h, 11, 11);
             ID2D1RenderTarget_FillRoundedRectangle(
                 (ID2D1RenderTarget *)g_d2d_rt, &rr,
-                (ID2D1Brush *)d2d_brush_a(RGB(15, 15, 20), alpha));
+                (ID2D1Brush *)d2d_brush_a(bp_th(RGB(15, 15, 20)), alpha));
             ID2D1RenderTarget_DrawRoundedRectangle(
                 (ID2D1RenderTarget *)g_d2d_rt, &rr,
-                (ID2D1Brush *)d2d_brush_a(RGB(64, 64, 76), alpha),
+                (ID2D1Brush *)d2d_brush_a(bp_th(RGB(64, 64, 76)), alpha),
                 1.0f, NULL);
             D2D1_ROUNDED_RECT bar = d2d_rr(card_x + 7, card_y + 9,
                                            4, card_h - 18, 2, 2);
             ID2D1RenderTarget_FillRoundedRectangle(
                 (ID2D1RenderTarget *)g_d2d_rt, &bar,
-                (ID2D1Brush *)d2d_brush_a(
-                    RGB(acc_r, acc_g, acc_b), alpha));
+                (ID2D1Brush *)d2d_brush_a(bp_th(g_app.accent_color), alpha));
             D2D1_ROUNDED_RECT chp = d2d_rr(card_x + pad + 2,
                                             card_y + (card_h - chip) / 2,
                                             chip, chip, 8, 8);
             ID2D1RenderTarget_FillRoundedRectangle(
                 (ID2D1RenderTarget *)g_d2d_rt, &chp,
-                (ID2D1Brush *)d2d_brush_a(RGB(30, 32, 40), alpha));
+                (ID2D1Brush *)d2d_brush_a(bp_th(RGB(30, 32, 40)), alpha));
             D2D1_RECT_F eqr = { (float)(card_x + pad + 2 + 6),
                                 (float)(card_y + (card_h - chip) / 2),
                                 (float)(card_x + pad + 2 + 6 + 23),
@@ -36564,23 +40073,18 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
              * scale every color by the fade (the card dissolves toward
              * the dark background it sits on) */
             FillAARoundRect(buf, card_x, card_y, card_w, card_h, 11,
-                            RGB(15 * alpha / 255, 15 * alpha / 255,
-                                20 * alpha / 255));
+                            bp_fade(RGB(15, 15, 20), alpha));
             FrameRoundRect(buf, card_x, card_y, card_w, card_h, 11,
-                           RGB(64 * alpha / 255, 64 * alpha / 255,
-                               76 * alpha / 255), 1);
+                           bp_fade(RGB(64, 64, 76), alpha), 1);
             FillAARoundRect(buf, card_x + 7, card_y + 9, 4, card_h - 18,
-                            2, RGB(acc_r * alpha / 255,
-                                   acc_g * alpha / 255,
-                                   acc_b * alpha / 255));
+                            2, bp_fade(g_app.accent_color, alpha));
         }
         /* icon chip + equalizer (both paths; colors alpha-scaled) */
         {
             int chx = card_x + pad + 2, chy = card_y + (card_h - chip) / 2;
             if (!D2D_PAINT(buf))
                 FillAARoundRect(buf, chx, chy, chip, chip, 8,
-                                RGB(30 * alpha / 255, 32 * alpha / 255,
-                                    40 * alpha / 255));
+                                bp_fade(RGB(30, 32, 40), alpha));
             float ph = (float)g_app.marquee_offset * 0.09f;
             static const int base_h[4] = { 6, 11, 8, 5 };
             for (int b = 0; b < 4; b++) {
@@ -36589,18 +40093,18 @@ static void PaintAllBody(HWND hwnd, HDC hdc, HDC buf, int d2d_frame,
                 if (bh2 < 3) bh2 = 3;
                 int bx2 = chx + 6 + b * 5;
                 int byy = chy + chip / 2 - bh2 / 2;
+                /* the toast icon bars: accent+70 pastel (dark); bp_fade's
+                 * ramp maps it to the light accent on the light theme */
+                int br = acc_r + 70 > 255 ? 255 : acc_r + 70;
+                int bg2 = acc_g + 70 > 255 ? 255 : acc_g + 70;
+                int bb2 = acc_b + 70 > 255 ? 255 : acc_b + 70;
                 FillRectC(buf, bx2, byy, 3, bh2,
-                          RGB((acc_r + 70 > 255 ? 255 : acc_r + 70)
-                              * alpha / 255,
-                              (acc_g + 70 > 255 ? 255 : acc_g + 70)
-                              * alpha / 255,
-                              (acc_b + 70 > 255 ? 255 : acc_b + 70)
-                              * alpha / 255));
+                          bp_fade(RGB(br, bg2, bb2), alpha));
             }
         }
         /* text: semibold, fading with the card */
         int t = 150 + 105 * alpha / 255;
-        SetTextColorU(buf, RGB(t, t, t + 4));
+        SetTextColorU(buf, (g_theme_light || g_hc) ? bp_txt_hi() : RGB(t, t, t + 4));
         TextOutU8(buf, card_x + pad + chip + 12,
                   card_y + (card_h - msz.cy) / 2, g_exp_msg);
     }
@@ -37366,6 +40870,14 @@ static void SeekCommit(int new_pos) {
                                                NULL, 0, NULL);
         }
     }
+    /* (v1.0.6) the Discord elapsed timer re-anchors at the new position
+     * on every committed seek; (r37) the SETTLE window then re-samples
+     * the anchor a few times over the next second so the bar lands
+     * wherever the seek pipeline actually lands (the anchor key
+     * absorbs a confirming sample for free and corrects a divergent
+     * one with exactly one frame). */
+    bp_rpc_update("seek");
+    bp_rpc_seek_settle();
 }
 
 static void SeekBy(int seconds) {
@@ -37816,22 +41328,24 @@ static void HandleKeyDown(WPARAM vk, int repeat) {
         sub_cycle();
         break;
     case 'P':
-        if(GetKeyState(VK_SHIFT) & 0x8000) SkipTo(-1); /* Shift+P = prev */
+        if (GetKeyState(VK_CONTROL) & 0x8000)
+            bp_settings_open(g_app.hwnd_main);  /* Ctrl+P = Settings */
+        else if(GetKeyState(VK_SHIFT) & 0x8000) SkipTo(-1); /* Shift+P = prev */
         break;
     case 'N':
         if(GetKeyState(VK_SHIFT) & 0x8000) SkipTo(1); /* Shift+N = next */
         break;
     case VK_LEFT:
-        SeekBy(-3); /* Left = seek -3s */
+        SeekBy(-g_set.near_l); /* Left = Near Seek back (the setting) */
         break;
     case VK_RIGHT:
-        SeekBy(3); /* Right = seek +3s */
+        SeekBy(g_set.near_r); /* Right = Near Seek forward (the setting) */
         break;
     case 'J':
-        SeekBy(-10); /* J = seek -10s */
+        SeekBy(-g_set.far_l); /* J = Far Seek back (the setting) */
         break;
     case 'L':
-        SeekBy(10); /* L = seek +10s */
+        SeekBy(g_set.far_r); /* L = Far Seek forward (the setting) */
         break;
     case 'M':
         /* Ctrl+M = the.branpl creation wizard; the bare M
@@ -37915,8 +41429,10 @@ static void HandleKeyDown(WPARAM vk, int repeat) {
         break;
     case '0': case '1': case '2': case '3': case '4':
     case '5': case '6': case '7': case '8': case '9':
-        /* Number keys 0-9 = seek to 0%, 10%, 20%, ... 90% */
-        if(g_app.audio_sample_count > 0) {
+        /* Number keys 0-9 = seek to 0%, 10%, 20%, ... 90% -- the
+         * General setting gates the whole row (default on) */
+        if (g_set.key09
+            && g_app.audio_sample_count > 0) {
             int pct = (vk - '0') * 10;
             int denom = g_app.total_samples > 0 ? g_app.total_samples
                                                 : g_app.audio_sample_count;
@@ -37981,6 +41497,10 @@ static void HandleKeyUp(WPARAM vk) {
 static int TitleBarHitTest(int x, int y) {
     if(y < 0 || y >= TITLE_BAR_H) return 0;
     if(x >= 0 && x < TB_BTN_W) return 0;
+    /* the settings gear (4): the painter publishes the rect; the gear
+     * is client area exactly like the window buttons */
+    if(g_gear_w > 0 && x >= g_gear_x - 3 && x < g_gear_x + g_gear_w + 3)
+        return 4;
     RECT rc;
     if(g_app.hwnd_main) GetClientRect(g_app.hwnd_main, &rc);
     else return 0;
@@ -38528,6 +42048,14 @@ typedef struct { DWORD t; int op; int a, b; int op2, op3; } at_ev_t;
  * the load-over-load swap repro op: boot with file A on the command
  * dropping a new file on the running player. */
 #define AT_OPEN 17
+#define AT_STG 47  /* rig: "stg" -- open the Settings window
+                      * through the REAL entry (the gear's handler,
+                      * bp_settings_open) on the UI thread; the keys ride
+                      * BRAN_AT_STGKEYS' posted pairs.  Rig build only. */
+#define AT_SPD 48  /* rig: "spd N" -- set the preset-ladder speed N
+                      * (0.25x..2x) through the REAL SetPlaybackSpeed path
+                      * on the UI thread; the Discord bar must re-anchor
+                      * scaled by the new rate.  Rig build only. */
 #define AT_PLW 46  /* rig: "plw" -- open the
                       .branpl creation wizard (Ctrl+M's real path) on
                       the UI thread.  Rig build only. */
@@ -38941,6 +42469,16 @@ static void at_parse(void) {
             }
             if (e->op2 <= 0) e->op2 = 10;
         }
+        else if (!strncmp(s + k, "spd ", 4)) {
+            /* (r37) the speed op -- MUST be checked BEFORE the "sN"
+            * seek branch (that one wants a digit after 's'). */
+            e->op = AT_SPD; k += 4;
+            while (s[k] == ' ') k++;
+            v = 0;
+            while (s[k] >= '0' && s[k] <= '9')
+                v = v * 10 + (DWORD)(s[k++] - '0');
+            e->a = (int)v;
+        }
         else if (s[k] == 's' && s[k + 1] >= '0' && s[k + 1] <= '9') {
             /* direct absolute-position seek (field-log replay) */
             e->op = AT_SEEK;
@@ -39086,6 +42624,9 @@ static void at_parse(void) {
         } else if (!strncmp(s + k, "plw", 3)) {
             /* the wizard opener */
             e->op = AT_PLW; k += 3;
+        } else if (!strncmp(s + k, "stg", 3)) {
+            /* the settings opener (the gear's real path) */
+            e->op = AT_STG; k += 3;
         } else if (s[k] == 'o') {
             /* "oN" -- swap to the Nth BRAN_AT_OPEN path. 'o'
              * collides with nothing (no op starts with 'o'; "mo" is
@@ -39182,15 +42723,16 @@ static void at_capture(HWND hwnd) {
     HBITMAP old = (HBITMAP)SelectObject(mem, bm);
     BitBlt(mem, 0, 0, w, h, wnd, 0, 0, SRCCOPY);
     SelectObject(mem, old);
-    /* F60b: the rows are read from a TOP-DOWN DIB (biHeight
-     * = -h above), so they must be written TOP-DOWN too.  The old
-     * loop wrote them bottom-up against the positive biHeight header
-     * -- every rig BMP decoded 180-degree flipped, and every rig
- * consumer (the e2e VLM check, the shot diff probes) had
-     * to un-flip first or read mirrored geometry.  The header is the
-     * ONLY thing that changed (positive biHeight stays: rows stored
-     * top-down + positive height = a normal bottom-up BMP reader
-     * presents it upright -- the double negation of the old form). */
+    /* R22 ORIENTATION FIX: the DIB is TOP-DOWN (biHeight = -h
+     * above), so `bits` row 0 IS the window's top row.  The FILE
+     * header declares POSITIVE biHeight -- the standard bottom-up
+     * row order -- so the rows must be written BOTTOM-FIRST for a
+     * normal reader to present the capture upright.  The F60b form
+     * wrote top-down rows against the positive header: every
+     * standard reader (PIL, browsers, image viewers) showed the
+     * capture VERTICALLY FLIPPED -- the r22 debug round chased a
+     * "flipped video present" for hours that was only ever in this
+     * writer.  (The pre-F60b form was correct by accident.) */
     char path[600];
     snprintf(path, sizeof path, "%s_%03d.bmp", g_at_prefix,
              ++g_at_shot);
@@ -39217,9 +42759,9 @@ static void at_capture(HWND hwnd) {
         fwrite(&(int){0}, 4, 1, f);
         fwrite(&(int){0}, 4, 1, f);
         const uint8_t *px = (const uint8_t *)bits;
-        for (int y = 0; y < h; y++) {   /* F60b: top-down, the DIB is
-             biHeight=-h; the old bottom-up write + positive header
-             flipped every rig BMP 180 degrees */
+        for (int y = h - 1; y >= 0; y--) {   /* R22: bottom-up rows
+             * against the positive biHeight -- upright in every
+             * standard reader; the DIB itself stays top-down */
             for (int x = 0; x < w; x++) {
                 const uint8_t *p = px + (size_t)y * w * 4
                                  + (size_t)x * 4;
@@ -39558,6 +43100,17 @@ static void at_tick(HWND hwnd) {
                  g_app.is_playing, g_app.is_paused);
             PostMessage(hwnd, WM_KEYDOWN, VK_SPACE, 0);
             PostMessage(hwnd, WM_KEYUP, VK_SPACE, 0);
+            break;
+        case AT_SPD:
+            /* (r37) the REAL speed-set path (the speech-bubble menu
+             * rows and the [ ] keys funnel through SetPlaybackSpeed
+             * -> speed_commit): the Discord presence must re-sample
+             * and re-anchor scaled by the new rate. */
+            if (e->a < 0) e->a = 0;
+            if (e->a >= SL_NPRESETS) e->a = SL_NPRESETS - 1;
+            ZLOG("autotest: spd preset %d (%.2fx) at %lums",
+                 e->a, sl_presets[e->a], (unsigned long)el);
+            SetPlaybackSpeed(sl_presets[e->a]);
             break;
         case AT_DKEY: {
             HWND d = FindWindowW(L"BranPlayerErr", NULL);
@@ -40212,6 +43765,13 @@ static void at_tick(HWND hwnd) {
             ZLOG("autotest: plw -> the .branpl wizard");
             bp_branpl_wizard(hwnd);
             break;
+        case AT_STG:
+            /* Settings through the REAL entry (the gear click's
+             * handler); the modal pump runs inside this timer tick and
+             * the keyboard contract rides BRAN_AT_STGKEYS. */
+            ZLOG("autotest: stg -> the settings window");
+            bp_settings_open(hwnd);
+            break;
         case AT_OPEN:
             /* the swap op. Runs ON THE UI THREAD inside this
              * timer tick -- exactly where a menu-Open / drop dispatch
@@ -40263,6 +43823,9 @@ static void s_ready_emit(int kb);
 
 /* 5: the file-type advertisement thread shim */
 static DWORD WINAPI bp_ft_thread(LPVOID arg) {
+#ifdef BRAN_TELEM
+    bp_thread_named("filetype");
+#endif
     (void)arg;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bp_register_file_types();
@@ -40285,18 +43848,45 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         {
             static LONG s_pw_armed = 0;
             if (!InterlockedExchange(&s_pw_armed, 1)) {
-                const char *pe = getenv("BRAN_PREWARM");
-                if (pe && pe[0] == '0')
+                const char *re = getenv("BRAN_RENDERER");
+                if (re && re[0] && !_stricmp(re, "gdi")) {
+                    /* forced GDI: the prewarm never spawns --
+                     * g_d2d_prewarm is latched ANSWERED so no paint
+                     * ever waits on a thread that does not exist. */
                     InterlockedExchange(&g_d2d_prewarm, -1);
-                else {
-                    /* stamp the giveup deadline BEFORE the
-                     * thread exists (plain UI-thread store, the
-                     * thread never reads it). */
-                    g_pw_deadline_ms = GetTickCount() + 1500;
-                    HANDLE t = CreateThread(NULL, 0, d2d_prewarm_thread,
-                                             NULL, 0, NULL);
-                    if (t) CloseHandle(t);
-                    else InterlockedExchange(&g_d2d_prewarm, -1);
+                } else {
+                    /* THE BOOT-LANE FLIP (this round's field report:
+                     * "when you open BranPlayer, it is on the GDI
+                     * render, not D2D, but switches to D2D when video
+                     * is active"). The under-30 RAM-round lane policy
+                     * parked every boot on GDI and only armed D2D at a
+                     * video open; the field wants the app ON D2D from
+                     * the moment it opens. The pre-split boot arm is
+                     * back as THE DEFAULT: arm + warm at WM_CREATE
+                     * (the prewarm hides its ~60ms warm cost in
+                     * parallel with the boot's own remaining work),
+                     * the boot hold keeps the boot paints themselves
+                     * on GDI, and the prewarm's answer (WM_APP+109)
+                     * lifts the hold when no file open is pending --
+                     * the idle UI renders D2D from the first content
+                     * frame. The audio-session RAM note (~25-35MB for
+                     * the d2d1/dwrite/d3d11 stack) is superseded by
+                     * the field directive. BRAN_PREWARM=0 keeps its
+                     * disable; BRAN_RENDERER=gdi keeps the forced-GDI
+                     * twin; the video-probe arm (WM_APP+111) is now
+                     * an idempotent no-op on every default boot. */
+                    InterlockedExchange(&g_d2d_want, 1);
+                    bp_d2d_prewarm_spawn_once();
+                    /* BRAN_PREWARM=0 corner: the spawn latched -1
+                     * synchronously (no thread will ever answer,
+                     * no giveup deadline was stamped) -- the hold
+                     * must not outlive the boot then either, or the
+                     * disable degenerates into "stay GDI forever"
+                     * on a bare launch. Lift it: the first paint
+                     * inits D2D inline (the prewarm's documented
+                     * fallback semantics). */
+                    if (g_d2d_prewarm == -1 && !g_boot_sync)
+                        g_boot_d2d_hold = 0;
                 }
             }
         }
@@ -40356,10 +43946,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * Title: Semibold for strong but not heavy look
          * Artist: Light for elegant contrast
          * Title bar: uppercase with letter-spacing */
-        g_hfont = CreateFontW(15,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
-        g_hfont_title = CreateFontW(22,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
-        g_hfont_artist = CreateFontW(14,0,0,0,FW_LIGHT,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI Light");
-        g_hfont_time = CreateFontW(12,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
+        /* The UI font set (v1.0.6: every height through bpfs(), the
+         * Font Size setting's resolved scale; the title bar's own two
+         * fonts -- the wordmark + the Export pill -- stay FIXED).
+         * bp_ui_fonts_recreate is the single creation site, shared
+         * with the settings Apply. */
+        bp_ui_fonts_recreate();
         g_hfont_rec = CreateFontW(12,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,L"Segoe UI");
         /* Load icons from embedded resource (proper .ico for taskbar).
  * the.rc names the icon group `1 ICON`, so
@@ -40995,6 +44587,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: if(wp == 1) {
+        /* R23 WEDGE WITNESS: the UI-thread liveness heartbeat (read by
+         * vq_free's drain witness at session teardown). */
+        InterlockedIncrement(&g_ui_hb);
+        /* (r37) the RPC seek-settle drain: a just-committed seek gets
+         * its anchor re-sampled at +200/+500/+800/+1100ms */
+        bp_rpc_settle_tick();
         /* Animation tick — runs at ~60fps (or 4Hz once fully idle) */
         /* the SC_MOVE park arm's stale guard. The
          * arm is consumed by WM_ENTERSIZEMOVE (the loop we armed
@@ -41065,6 +44663,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_d2d_prewarm == 0 && g_pw_deadline_ms
             && (int)(GetTickCount() - g_pw_deadline_ms) >= 0) {
             InterlockedExchange(&g_d2d_prewarm, -1);
+            /* THE BOOT-LANE FLIP, giveup half: a bare boot's hold
+             * must not outlive the giveup (the prewarm never
+             * answered, so WM_APP+109 never comes; without this
+             * lift the idle UI would stay GDI for the whole
+             * session on exactly the boxes whose driver is slowest
+             * to warm -- double the field report). Same open-lane
+             * and bootsync guards as the answer-lane lift. */
+            if (!g_open_pending && !g_boot_sync) g_boot_d2d_hold = 0;
             stat_emit("PW-GIVEUP: prewarm silent past the 1500ms "
                       "deadline -- inline D2D init on next paint; "
                       "animated-GDI frames during hold=%ld",
@@ -41810,6 +45416,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    case WM_APP+111:
+        /* THE v1.0.6 D2D ARM (the RAM round).  The video probe (load
+         * thread) found a decodable video track: this session wants
+         * the D2D lane from its first video frame.  Spawn the prewarm
+         * NOW (the open's loader phase hides the warm cost; the giveup
+         * deadline still bounds a wedged driver); its answer post
+         * (WM_APP+109) kicks the first D2D paint -- the boot contract,
+         * shifted to the open.  One-shot per process; audio-only
+         * sessions never arrive here. */
+        if (g_d2d_want == 1 && g_d2d_prewarm == -1 && g_d2d_on != 0)
+            bp_d2d_prewarm_spawn_once();
+        return 0;
     case WM_APP+109:
         /* THE PREWARM ANSWER. The prewarm thread set
          * the latch (1 = stack warm, -1 = failed) and posted this
@@ -41825,6 +45443,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * The leak count is the rig's backend-first gate: it counts
          * content frames that slipped through the suppression (a
          * stray exposure/input paint) -- 0 in every scripted run. */
+        /* THE BOOT-LANE FLIP, hold-lift half: a boot with NO file
+         * open lifts the D2D boot hold HERE -- the prewarm answered
+         * (or failed: d2d_begin inits inline, still D2D) and the
+         * idle UI's first content frame should ride the armed lane,
+         * not wait forever for an open that may never come (the old
+         * lifts lived only in the open-lane apply/refuse paths, so a
+         * bare launch stayed GDI for the whole session -- exactly
+         * the field's "on the GDI render" report). g_open_pending
+         * keeps an open-lane boot on its own lift semantics;
+         * bootsync stays synchronous by design. */
+        if (!g_open_pending && !g_boot_sync) g_boot_d2d_hold = 0;
         stat_emit("PW-ANSWER: prewarm latch=%ld after the boot hold; "
                   "animated-GDI frames during hold=%ld",
                   (long)g_d2d_prewarm, (long)g_boot_anim_hold_leak);
@@ -42628,6 +46257,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     else ShowWindow(hwnd, SW_MAXIMIZE);
                 }
                 else if(tb_hit == 3) SendMessage(hwnd, WM_CLOSE, 0, 0);
+                else if(tb_hit == 4)
+                    bp_settings_open(g_app.hwnd_main);  /* the gear */
             }
             g_tb_pressed = 0;
             ReleaseCapture();
@@ -42937,6 +46568,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * The 10ms poll stays as the fallback for the paused/EOF
          * paths where no frames arrive.) */
         if (g_ass_wake) SetEvent(g_ass_wake);
+#if defined(Z_DEBUG) || defined(BRAN_RIG)
+        /* rig: the autotest script engine keeps wall-clock time here
+         * too.  On a software-lane box (Wine: every frame paint costs
+         * tens of ms) the UI thread never reaches its WM_TIMER --
+         * posted frames + paints always sit ahead of it in the
+         * queue -- so a whole 12 s clip's script fired in ONE tick
+         * at END (r34 baseline: `sub`, `shot` and `quit` all stamped
+         * 13758 ms, the bubble shot 180 ms into its fade-in = no
+         * bubble in the capture).  Shipping code is untouched: the
+         * tick is a no-op without BRAN_AUTOTEST. */
+        at_tick(hwnd);
+#endif
 #ifdef Z_DEBUG
         /* count arrivals -- the frozen-screen repro needs to
          * know whether the UI even SAW the video thread's posts */
@@ -43159,15 +46802,94 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
          * 0 here; an advancing track re-shows them via ApplyLoadResult
          * / TogglePlayPause's own update). */
         UpdateTaskbarButtons(g_hwnd_main);
+        /* r46: THE PRESENCE HEARS THE END.  This handler zeroed
+         * is_playing/is_paused and told the taskbar -- never the
+         * Discord client -- so a finished track stayed "Listening to
+         * ..." with a bar that ran past the end until the next open or
+         * the quit (bench M12).  The sample lands as a BLANK want (the
+         * r42 transition window: an auto-advance that swapped the next
+         * track in above already sampled it as PLAYING, and this
+         * re-sample agrees with it -- one key, no frame). */
+        bp_rpc_update("end");
         return 0;
     }
     case WM_CLOSE:
+        /* r46: THE PRESENCE HEARS THE CLOSE FIRST.  Until this round it
+         * heard it last -- after StopPlayback and the WM_DESTROY
+         * teardown (whose RAM-census join alone holds the rig lanes for
+         * 2s) -- so a cooldown hold for a pause kept running for a
+         * session that no longer existed: the PAUSED frame went out
+         * two seconds AFTER the window was gone, and the goodbye clear
+         * followed 4s later (bench M11: pause at 1s, close at 2s).  The
+         * clear is the want from the first line of the close now:
+         * nothing but the goodbye can go out, and it leaves at the next
+         * legal slot -- while the teardown runs in parallel. */
+        bp_rpc_clear("close");
         StopPlayback(1);
         DestroyWindow(hwnd);
         return 0;
+    case WM_RPC_RESAMPLE:
+        /* r46: the RPC thread's truth poll found the player and the
+         * want disagreeing (a change nobody sampled) -- the UI thread
+         * owns the tags and the art bytes, so IT takes the sample */
+        bp_rpc_update("truth");
+        return 0;
+    case WM_SETTINGCHANGE:
+        /* the System Default theme is hot-swappable with the OS: the
+         * ImmersiveColorSet broadcast re-reads AppsUseLightTheme and,
+         * when the resolved theme flips, drops the baked background
+         * canvas and repaints (the field's "hot-swappable when changing
+         * system settings" requirement, verbatim).
+         * (r32) THE ENCODING BUG THAT KILLED IT ON REAL WINDOWS: this
+         * main window is an ANSI window (CreateWindowExA), so the
+         * system hands WM_SETTINGCHANGE's lParam to us as an ANSI
+         * string -- but the r31 handler read it as UTF-16 (wcscmp), so
+         * the comparison NEVER matched on a real box and the theme only
+         * changed on relaunch ("I have to reopen BranPlayer for it to
+         * actually change").  The check accepts BOTH encodings, guarded
+         * so a wide string is never run through strcmp and vice versa:
+         * byte 1 of "ImmersiveColorSet" is 'm' (ANSI) or 0 (the high
+         * byte of the 'I' wchar, UTF-16). */
+        if (lp) {
+            const char *sa = (const char *)lp;
+            int match = 0;
+            if (sa[0] == 'I' && sa[1] == 'm'
+                && !strcmp(sa, "ImmersiveColorSet"))
+                match = 1;
+            else if (sa[0] == 'I' && sa[1] == 0
+                     && !wcscmp((LPCWSTR)lp, L"ImmersiveColorSet"))
+                match = 1;
+            if (match) {
+                int old = g_theme_light;
+                bp_sys_theme_refresh();
+                bp_set_recompute();
+                if (g_theme_light != old) {
+                    bp_canvas_theme_drop();
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    /* every open themed surface follows the flip: the
+                     * settings window, its confirm popup, the wizard */
+                    if (g_bps_hwnd && IsWindow(g_bps_hwnd))
+                        InvalidateRect(g_bps_hwnd, NULL, FALSE);
+                    if (g_bps_pop_hwnd && IsWindow(g_bps_pop_hwnd))
+                        InvalidateRect(g_bps_pop_hwnd, NULL, FALSE);
+                    if (g_bpw_hwnd && IsWindow(g_bpw_hwnd))
+                        InvalidateRect(g_bpw_hwnd, NULL, FALSE);
+                    stat_emit("settings: OS theme flip -> %s",
+                              g_theme_light ? "LIGHT" : "DARK");
+                }
+            }
+        }
+        return 0;
     case WM_DESTROY:
+        ramlog_stop();   /* v1.0.6 (BRAN_RAMLOG lanes): join the 3s RAM
+                          * census FIRST -- its lines never observe the
+                          * teardown below, and they drain into the
+                          * stat_flush that follows */
         StopPlayback(1);
         stat_flush();   /* drain buffered stats on the UI thread */
+        bp_rpc_shutdown();   /* the Discord presence thread joins here
+                              * (bounded 3s; its own best-effort clear
+                              * already ran inside) */
         SMTc_Cleanup();
         d2d_teardown();   /* release the D2D/DWrite presentation stack */
         if(g_load_thread) { join_thread_hard(&g_load_thread, "load thread (DESTROY)"); }
@@ -43187,6 +46909,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if(g_hfont_artist) DeleteObject(g_hfont_artist);
         if(g_hfont_time) DeleteObject(g_hfont_time);
         if(g_hfont_rec) DeleteObject(g_hfont_rec);
+        if(g_hfont_tbname) DeleteObject(g_hfont_tbname);
         if(g_app.hbm_art) DeleteObject(g_app.hbm_art);
         if(g_app.hbm_icon) DeleteObject(g_app.hbm_icon);
         if(g_app.hbm_icon_sm) DeleteObject(g_app.hbm_icon_sm);
@@ -43208,6 +46931,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 /* ---- WinMain ---- */
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
+#ifdef BRAN_TELEM
+    bp_thread_named("ui");   /* the main thread: the paint lane, the
+                              * anim tick -- usually the burst census's
+                              * prime suspect on a real box */
+#endif
     s_boot_t0 = s_boot_now();
     {   /* the baseline switch */
         const char *bs = getenv("BRAN_BOOTSYNC");
@@ -43215,6 +46943,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
         if (g_boot_sync) g_boot_d2d_hold = 0;
     }
     g_hinst = hInst;
+    /* (v1.0.6) the settings load BEFORE anything visual exists: the
+     * theme + font scale must be resolved before the first font is
+     * created (WM_CREATE) and before the window class background is
+     * brushed.  A missing/corrupt file falls back to the defaults
+     * silently. */
+    bp_settings_boot();
+    bp_rpc_boot();     /* the Discord presence client (r35: gated by the
+                        * Experimental "Discord Rich Presence (RPC)"
+                        * setting -- default OFF, the client stays
+                        * dormant until it is ON; never blocks boot) */
     /* the x86-64-v3 ship gate. The AV1
      * decoder TUs are now compiled -march=x86-64-v3 (F2 from the
      * speed deep dive: +3.5% on the rig, hash-identical -- only the
@@ -43234,6 +46972,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
     }
     (void)hPrev;
     g_ui_tid = GetCurrentThreadId();   /* paint-lane boost */
+    /* (r25) the r23 UI-hang watchdog is retired -- see the block at
+     * its old site; the freeze class is fixed at the foundry root */
     /* the WinMain EcoQoS process-level guard is DELETED (it
  * despite two ABI "fixes"). g_perf_guard_ok stays
      * declared so the [DECODE] header keeps its exact format,
@@ -43308,7 +47048,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
     wc.hInstance = hInst;
     wc.lpszClassName = "BranPlayer";
     wc.style = CS_DBLCLKS;  /* double-click on video = fullscreen */
-    wc.hbrBackground = CreateSolidBrush(RGB(10, 10, 12));  /* Match our base canvas */
+    wc.hbrBackground = CreateSolidBrush(bp_th(RGB(10, 10, 12)));  /* Match our base canvas */
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hIcon = NULL; /* Icon created from RGBA in WM_CREATE */
     RegisterClassA(&wc);
@@ -43462,6 +47202,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
     UpdateWindow(hwnd);
     s_boot_stamp(5);
 
+    /* v1.0.6: the 3-second RAM census thread (DEV lanes only --
+     * BRAN_RAMLOG-gated; the public build gets the no-op stub and its
+     * source tree does not carry the block at all). Started BEFORE
+     * the startup open so the first ticks also record the open itself;
+     * [RAM]/[RAMBLK] land in bran_stats.log next to the exe. */
+    ramlog_start();
+
     /* SMTC BEFORE the startup-open. WM_CREATE only
      * POSTS the init (WM_APP+101) and WinMain below calls OpenMediaFile
      * SYNCHRONOUSLY, before the message loop ever dispatches that post
@@ -43495,6 +47242,32 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+#ifdef BRAN_RIG
+    /* (r37) RIG-ONLY exit assist: the pump ends only AFTER the full
+     * WM_DESTROY teardown (every join, every stat line, the stats
+     * flush), so nothing real is skipped.  What remains is process
+     * exit -- and on the bench's wine, a session that actually USED
+     * wininet (a cold cover upload) leaves the loader's wininet
+     * worker threads lingering, and wine's exit path WAITS for them:
+     * the process hangs past the bench's timeout with all work done
+     * (real Windows ExitProcess terminates threads hard -- the
+     * public lane keeps the clean return).  TerminateProcess here
+     * ends the rig process the way the field's ExitProcess would. */
+    TerminateProcess(GetCurrentProcess(), (UINT)(uintptr_t)msg.wParam);
+#endif
+    /* (r42) the abandoned art worker: a quit that landed while a cover
+     * upload was still inside wininet leaves that thread winding down
+     * on its own (its own buffer, its own handles -- the ownership
+     * transfer made the teardown safe to leave it alone, but it can
+     * sit inside wininet for its remaining timeout).  ExitProcess on
+     * a process with a thread inside wininet hard-terminates it mid-
+     * call and then walks DLL detach under wininet -- a known crash
+     * shape in a system DLL at exit.  Everything real has already
+     * completed by here (the goodbye, the joins, the stats flush), so
+     * the rare abandoned case ends the process the exact way the rig
+     * lane does: immediately, with no detach walk. */
+    if (g_art_abandoned)
+        TerminateProcess(GetCurrentProcess(), (UINT)(uintptr_t)msg.wParam);
     return (int)msg.wParam;
 }
 

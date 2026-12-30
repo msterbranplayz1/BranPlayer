@@ -358,11 +358,34 @@ static inline __attribute__((always_inline)) void lf_strength_i(
 
 static uint8_t *lf_plane(av1dec_t *d, int plane, int x, int y, int *stride) {
     if (plane == 0) {
+        /* THE R17 NATIVE-LUMA DEBLOCK WINDOW: while lf_ydb_p is set
+         * (inside av1_loop_filter_frame's deblock block under the
+         * lf_clf_ydb arm) the luma plane IS the v10 refresh triple's
+         * rebuilt native luma -- lf_plane hands the window plane out
+         * so every dispatch path (single/pair/quad, list and classic
+         * walkers alike) filters the native plane. */
+        if (d->lf_ydb_p) {
+            *stride = d->lf_ydb_stride;
+            return d->lf_ydb_p + (size_t)y * d->lf_ydb_stride + x;
+        }
         *stride = d->y_stride;
         return d->cur[0] + (size_t)y * d->y_stride + x;
     }
     *stride = d->c_stride;
     return d->cur[plane] + (size_t)y * d->c_stride + x;
+}
+
+/* THE R17 WINDOW'S COORDINATE TWIN (see lf_plane above): during the
+ * native-luma deblock window the luma plane runs at NATIVE geometry
+ * -- the per-plane fold shift must not scale plane 0's coordinates
+ * (the mi-grid walk is native; the identity's deblock is the exact
+ * reference). Every deblock-path pfit site reads through this
+ * helper; the CDEF/LR sites keep av1_pfit (those stages stay
+ * skipped under the arm). */
+static inline int lf_psh(const av1dec_t *d, int plane) {
+    int p = av1_pfit(d, plane);
+    if (p && plane == 0 && d->lf_ydb_p) return 0;
+    return p;
 }
 
 /* Sample filtering (7.14.6) */
@@ -1931,8 +1954,10 @@ static int lf_edge_info_sweep(av1dec_t *d, int plane, int pass, int row,
 
 /* Dispatch: apply the filter to one edge whose decision (lf_edge_info)
  * already ran. This is the tail half of the old loop_filter_edge. */
+volatile long g_lfd_cnt[3];
 static void lf_edge_dispatch_inner(av1dec_t *d, int plane, int pass,
                                     int row, int col, const lf_params_t *pi) {
+    __sync_fetch_and_add(&g_lfd_cnt[plane], 1);
     int filterSize = pi->fs, limit = pi->lim, blimit = pi->blim,
         thresh = pi->thr;
     int dx = pass == 0 ? 1 : 0;
@@ -1941,8 +1966,12 @@ static void lf_edge_dispatch_inner(av1dec_t *d, int plane, int pass,
     int y = row * AV1_MI_SIZE;
     int subX = plane ? d->seq.subsampling_x : 0;
     int subY = plane ? d->seq.subsampling_y : 0;
-    int xP = x >> subX;
-    int yP = y >> subY;
+    /* DFD v6: the per-plane fold shift -- the luma plane folds to
+     * fit geometry (the folded deblock: same edges, same decisions,
+     * the taps run on the fit grid); the chroma plane is native. */
+    int psh = lf_psh(d, plane);
+    int xP = x >> (subX + psh);
+    int yP = y >> (subY + psh);
 #if defined(__x86_64__) || defined(__i386__)
     if (lf_sse2_ok(d)) {
         /* one vector call filters all 4 lines (bit-exact; see the
@@ -2004,8 +2033,12 @@ static void lf_edge_dispatch_pair(av1dec_t *d, int plane, int pass,
     int subX = plane ? d->seq.subsampling_x : 0;
     int subY = plane ? d->seq.subsampling_y : 0;
     int stride;
-    uint8_t *p = lf_plane(d, plane, (colA * AV1_MI_SIZE) >> subX,
-                          (rowA * AV1_MI_SIZE) >> subY, &stride);
+    /* DFD v6: per-plane fold shift on the pixel mapping (luma folds,
+     * chroma native). */
+    int pshp = lf_psh(d, plane);
+    uint8_t *p = lf_plane(d, plane,
+                          (colA * AV1_MI_SIZE) >> (subX + pshp),
+                          (rowA * AV1_MI_SIZE) >> (subY + pshp), &stride);
 #ifdef BRAN_LF_CENSUS
     cl_kpair++;
 #endif
@@ -2037,8 +2070,11 @@ static void lf_edge_dispatch_quad(av1dec_t *d, int plane, int pass,
     int subX = plane ? d->seq.subsampling_x : 0;
     int subY = plane ? d->seq.subsampling_y : 0;
     int stride;
-    uint8_t *p = lf_plane(d, plane, (colA * AV1_MI_SIZE) >> subX,
-                          (rowA * AV1_MI_SIZE) >> subY, &stride);
+    /* DFD v6: per-plane fold shift on the pixel mapping. */
+    int pshq = lf_psh(d, plane);
+    uint8_t *p = lf_plane(d, plane,
+                          (colA * AV1_MI_SIZE) >> (subX + pshq),
+                          (rowA * AV1_MI_SIZE) >> (subY + pshq), &stride);
 #ifdef BRAN_LF_CENSUS
     cl_kquad++;
 #endif
@@ -2240,8 +2276,19 @@ static void cdef_direction(av1dec_t *d, int r, int c, int *dir_out,
                            int *var_out) {
     uint8_t *y = d->cur[0];
     int stride = d->y_stride;
+    /* DFD v6 (folded luma CDEF): the census window anchors at the
+     * block's FIT origin and stays 8x8 in fit pixels (= a 16x16
+     * native area -- the documented wider-window approximation,
+     * which preserves the direction statistics; the window is
+     * clamped inside the fit plane so edge blocks never read
+     * past-the-frame rows). */
     int x0 = c << AV1_MI_SIZE_LOG2;
     int y0 = r << AV1_MI_SIZE_LOG2;
+    if (d->fit_sh && d->dfd_v6 && !d->dfd_v3) {
+        x0 >>= 1; y0 >>= 1;
+        if (x0 > d->w - 8) x0 = d->w - 8;
+        if (y0 > d->h - 8) y0 = d->h - 8;
+    }
     int bitd8 = d->seq.bit_depth - 8;
     int partial[8][15];
     int cost[8];
@@ -2396,8 +2443,15 @@ static void cdef_direction_avx2(av1dec_t *d, int r, int c, int *dir_out,
                                 int *var_out) {
     uint8_t *y = d->cur[0];
     int stride = d->y_stride;
+    /* DFD v6: the fit-plane census anchor + the in-plane window
+     * clamp (as the scalar twin). */
     int x0 = c << AV1_MI_SIZE_LOG2;
     int y0 = r << AV1_MI_SIZE_LOG2;
+    if (d->fit_sh && d->dfd_v6 && !d->dfd_v3) {
+        x0 >>= 1; y0 >>= 1;
+        if (x0 > d->w - 8) x0 = d->w - 8;
+        if (y0 > d->h - 8) y0 = d->h - 8;
+    }
     int bitd8 = d->seq.bit_depth - 8;
     /* the partial sums live in 8 REGISTER-RESIDENT xmm
      * accumulators -- the old body round-tripped every row through
@@ -2728,8 +2782,15 @@ static void cdef_direction_avx512(av1dec_t *d, int r, int c, int *dir_out,
                                   int *var_out) {
     uint8_t *y = d->cur[0];
     int stride = d->y_stride;
+    /* DFD v6: the fit-plane census anchor + the in-plane window
+     * clamp (as the scalar twin). */
     int x0 = c << AV1_MI_SIZE_LOG2;
     int y0 = r << AV1_MI_SIZE_LOG2;
+    if (d->fit_sh && d->dfd_v6 && !d->dfd_v3) {
+        x0 >>= 1; y0 >>= 1;
+        if (x0 > d->w - 8) x0 = d->w - 8;
+        if (y0 > d->h - 8) y0 = d->h - 8;
+    }
     int bitd8 = d->seq.bit_depth - 8;
     /* 15 used + slack so the full-width zmm stores stay in-bounds */
     __attribute__((aligned(64))) int16_t partial[8][32];
@@ -4154,8 +4215,11 @@ cdef_filter_interior(av1dec_t *d, int plane, int r, int c, int priStr,
     int subX = plane > 0 ? s->subsampling_x : 0;
     int subY = plane > 0 ? s->subsampling_y : 0;
     int coeffShift = d->seq.bit_depth - 8;
-    int x0 = (c * AV1_MI_SIZE) >> subX;
-    int y0 = (r * AV1_MI_SIZE) >> subY;
+    /* DFD v6: the per-plane fold shift (the v6 luma block is a 4x4
+     * fit block -- the W==4/H==4 specialization below it). */
+    int pshI = av1_pfit(d, plane);
+    int x0 = (c * AV1_MI_SIZE) >> (subX + pshI);
+    int y0 = (r * AV1_MI_SIZE) >> (subY + pshI);
     int stride = plane ? d->c_stride : d->y_stride;
     const uint8_t *src = d->cur[plane];
     uint8_t *dst = d->cdef_p[plane];
@@ -4414,15 +4478,19 @@ static void cdef_filter_block(av1dec_t *d, int plane, int r, int c,
     int subX = plane > 0 ? s->subsampling_x : 0;
     int subY = plane > 0 ? s->subsampling_y : 0;
     int coeffShift = d->seq.bit_depth - 8;
-    int x0 = (c * AV1_MI_SIZE) >> subX;
-    int y0 = (r * AV1_MI_SIZE) >> subY;
-    int w = 8 >> subX;
-    int h = 8 >> subY;
+    /* DFD v6: per-plane fold shift -- the luma block runs 4x4 on the
+     * fit plane (same kernels as the chroma-sized path), the chroma
+     * planes run native 4x4/4x4 at coded dims (unchanged). */
+    int pshB = av1_pfit(d, plane);
+    int x0 = (c * AV1_MI_SIZE) >> (subX + pshB);
+    int y0 = (r * AV1_MI_SIZE) >> (subY + pshB);
+    int w = 8 >> (subX + pshB);
+    int h = 8 >> (subY + pshB);
     int stride = plane ? d->c_stride : d->y_stride;
     uint8_t *src = d->cur[plane];
     uint8_t *dst = d->cdef_p[plane];
-    int maxX = ((d->mi.mi_cols * AV1_MI_SIZE) >> subX) - 1;
-    int maxY = ((d->mi.mi_rows * AV1_MI_SIZE) >> subY) - 1;
+    int maxX = ((d->mi.mi_cols * AV1_MI_SIZE) >> (subX + pshB)) - 1;
+    int maxY = ((d->mi.mi_rows * AV1_MI_SIZE) >> (subY + pshB)) - 1;
 
     /* Both strengths zero: every cdef_constrain() returns 0, so
      * sum == 0 and dst == clip(x, min, max) == x (x is uint8 and is
@@ -4571,10 +4639,19 @@ static void cdef_copy_run(av1dec_t *d, int r, int c0, int nBlocks) {
     int startX = c0 * AV1_MI_SIZE;
     int endX = startX + AV1_MI_SIZE * 2 * (nBlocks - 1) +
                AV1_MI_SIZE * 2;   /* = startX + 8*nBlocks */
-    for (int y = startY; y < endY; y++)
-        sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                  d->cur[0] + (size_t)y * ystride + startX,
-                  endX - startX);
+    /* DFD v6: the LUMA copy runs on the fit plane (the block run
+     * halves with it); the CHROMA copies stay native (the native
+     * coords above). */
+    int pshR = av1_pfit(d, 0);
+    int startYf = startY >> pshR;
+    int endYf = startYf + ((AV1_MI_SIZE * 2) >> pshR);
+    int startXf = startX >> pshR;
+    int endXf = startXf
+        + (((AV1_MI_SIZE * 2) >> pshR) * nBlocks);
+    for (int y = startYf; y < endYf; y++)
+        sx_copy(d->cdef_p[0] + (size_t)y * ystride + startXf,
+                  d->cur[0] + (size_t)y * ystride + startXf,
+                  endXf - startXf);
     if (d->planes > 1) {
         int sy = s->subsampling_y, sx = s->subsampling_x;
         int cy0 = startY >> sy, cx0 = startX >> sx;
@@ -4599,6 +4676,14 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
     int endY = startY + AV1_MI_SIZE * 2;
     int startX = c * AV1_MI_SIZE;
     int endX = startX + AV1_MI_SIZE * 2;
+    /* DFD v6: the LUMA copies/dims use the fit geometry (the block
+     * is 4x4 on the fit plane); the CHROMA derivations below keep
+     * the NATIVE coords (the chroma plane is native under v6). */
+    int pshK = av1_pfit(d, 0);
+    int startYf = startY >> pshK;
+    int endYf = startYf + ((AV1_MI_SIZE * 2) >> pshK);
+    int startXf = startX >> pshK;
+    int endXf = startXf + ((AV1_MI_SIZE * 2) >> pshK);
     int ystride = d->y_stride, cstride = d->c_stride;
     /* Row-wise copy (bit-identical to the per-pixel loop; memcpy
      * vectorizes). g_cdef must cover the full frame: LR and the final
@@ -4621,11 +4706,12 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
          * 32B ymm twin was measured here and REVERTED -- min-wall
          * A/B said +0.9-1.1% on the 4K window; the per-row call and
          * ladder cost more than the halved store count at these row
-         * widths. The 16B inline ladder stays.) */
-        for (int y = startY; y < endY; y++)
-            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                      d->cur[0] + (size_t)y * ystride + startX,
-                      endX - startX);
+         * widths. The 16B inline ladder stays.) (DFD v6: the fit
+         * geometry vars.) */
+        for (int y = startYf; y < endYf; y++)
+            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startXf,
+                      d->cur[0] + (size_t)y * ystride + startXf,
+                      endXf - startXf);
         if (d->planes > 1) {
             int sy = s->subsampling_y, sx = s->subsampling_x;
             int cy0 = startY >> sy, cx0 = startX >> sx;
@@ -4646,10 +4732,10 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
                g->skips[(size_t)(r + 1) * g->mi_stride + c] &&
                g->skips[(size_t)(r + 1) * g->mi_stride + c + 1];
     if (skip) {
-        for (int y = startY; y < endY; y++)
-            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startX,
-                      d->cur[0] + (size_t)y * ystride + startX,
-                      endX - startX);
+        for (int y = startYf; y < endYf; y++)
+            sx_copy(d->cdef_p[0] + (size_t)y * ystride + startXf,
+                      d->cur[0] + (size_t)y * ystride + startXf,
+                      endXf - startXf);
         if (d->planes > 1) {
             int sy = s->subsampling_y, sx = s->subsampling_x;
             int cy0 = startY >> sy, cx0 = startX >> sx;
@@ -4670,8 +4756,10 @@ static void cdef_block(av1dec_t *d, int r, int c, int idx) {
     /* The direction search feeds priStr (dir + var scaling) for luma,
      * and -- via cdef_uv_dir[yDir] -- the CHROMA direction, which is
      * used whenever uv priStr != 0 even if the luma strength is 0.
-     * Skip only when neither plane needs it. */
-    if (yPriRaw || uvPriRaw) {
+     * Skip only when neither plane needs it. DFD v7: with the luma
+     * filter OFF the search's only consumer is the chroma direction
+     * -- skip it when the chroma primary strength is zero too. */
+    if ((yPriRaw && !av1_lf_luma_off(d)) || uvPriRaw) {
 #if defined(__x86_64__) || defined(_M_X64)
         if (cdef_have_avx512())
             cdef_direction_avx512(d, r, c, &yDir, &var);
@@ -4696,6 +4784,13 @@ static void cdef_block_dv(av1dec_t *d, int r, int c, int idx, int yDir,
     int endY = startY + AV1_MI_SIZE * 2;
     int startX = c * AV1_MI_SIZE;
     int endX = startX + AV1_MI_SIZE * 2;
+    /* DFD v6: the luma identity copy uses the fit geometry; the
+     * chroma parts below keep the native coords. */
+    int pshD = av1_pfit(d, 0);
+    int startYf = startY >> pshD;
+    int endYf = startYf + ((AV1_MI_SIZE * 2) >> pshD);
+    int startXf = startX >> pshD;
+    int endXf = startXf + ((AV1_MI_SIZE * 2) >> pshD);
     int ystride = d->y_stride, cstride = d->c_stride;
     int coeffShift = d->seq.bit_depth - 8;
     int yPriRaw = d->fr.cdef_y_pri[idx];
@@ -4711,11 +4806,22 @@ static void cdef_block_dv(av1dec_t *d, int r, int c, int idx, int yDir,
     int damping = d->fr.cdef_damping + coeffShift;
     if (priStr == 0 && secStr == 0) {
         /* luma filter is the identity: keep the verbatim copy (S380:
-         * sx_copy's exact-width ladder, not a libc call per row) */
-        for (int y = startY; y < endY; y++)
-            sx_copy_x(d->cdef_p[0] + (size_t)y * ystride + startX,
-                    d->cur[0] + (size_t)y * ystride + startX,
-                    endX - startX);
+         * sx_copy's exact-width ladder, not a libc call per row;
+         * DFD v6: the fit geometry vars) */
+        for (int y = startYf; y < endYf; y++)
+            sx_copy_x(d->cdef_p[0] + (size_t)y * ystride + startXf,
+                    d->cur[0] + (size_t)y * ystride + startXf,
+                    endXf - startXf);
+    } else if (av1_lf_luma_off(d)) {
+        /* DFD v7 (the eleventh round): the luma CDEF is OFF on the
+         * chroma-only filter lane -- the identity copy stands in for
+         * the filter (the luma plane keeps the folded approximation
+         * tier; the direction search above still ran when the CHROMA
+         * needed it, feeding cdef_uv_dir). */
+        for (int y = startYf; y < endYf; y++)
+            sx_copy_x(d->cdef_p[0] + (size_t)y * ystride + startXf,
+                    d->cur[0] + (size_t)y * ystride + startXf,
+                    endXf - startXf);
     } else {
         cdef_filter_block(d, 0, r, c, priStr, secStr, damping, dir);
     }
@@ -4782,26 +4888,45 @@ static const int lr_sgr_params[16][4] = {
     { 0, 0, 1, 11 }, { 0, 0, 1, 14 }, { 2, 30, 0, 0 }, { 2, 75, 0, 0 }
 };
 
-/* LrFrame scratch (full plane, same layout as d->cur) */
-static uint8_t *g_lrbuf[3];
-static size_t g_lrbuf_cap_y, g_lrbuf_cap_c;
+/* LrFrame scratch (full plane, same layout as d->cur).
+ * R28: PER-DECODER now (d->lrbuf[3] + d->lrbuf_cap_y/c, av1_internal.h)
+ * -- the old d->lrbuf[3] global was realloc'd and stripe-written by
+ * every LR user with no cross-decoder coordination: the thumbnail
+ * hunt's sync lr_filter_frame raced the live foundry's banded-board
+ * LR staging (a realloc freed the buffers under the pool's feet --
+ * the heap-corruption crash class; and the two users' stripes
+ * cross-contaminated -- corrupt landings persisting to the next
+ * keyframe). Every site below carries the owning av1dec_t*. */
 
-/* Per-rect scratch (grown on demand, decoder lifetime).
+/* Per-rect scratch (grown on demand, THREAD lifetime).
  * _Thread_local: LR stripes run concurrently on the LF pool since
  * the stripe-band decomposition -- every rect's scratch is private
  * to the calling thread, so the persistent pool workers each grow
  * their own copies once and reuse them (same pattern as the cdef
  * taps memo + lr_pad below).
  *
- * LEAK FIX: TLS pointers do NOT release their heap when a thread
- * exits, so the foundry's lane threads (joined + respawned on every
- * player seek) leaked the full LR scratch set each time -- ~12MB per
- * destroy on LR streams, ws_max 1GB on-box. Every grown pointer is
- * now registered in a global registry (replace-on-move); teardown
- * (av1_lf_scratch_free_all, called from av1dec_destroy after all LR
- * users are joined) frees the registry and bumps an epoch; each
- * thread detects the epoch change on its next LR entry, drops its
- * dangling TLS pointers/caps and re-grows cleanly. */
+ * R28 OWNERSHIP REWRITE (the free-all class, ROOT fix): the r26..r27
+ * form kept every grown pointer in a GLOBAL registry that ANY
+ * decoder's destroy freed (av1_lf_scratch_free_all) after "draining"
+ * foreign threads -- first by an unbounded wait, then (r27/r28) by a
+ * bounded one that "freed anyway". That design is unsound at the
+ * root: a destroy cannot atomically quiesce threads it does not own.
+ * Under load the drain either spun for seconds per destroy (every
+ * seek-grind / thumbnail destroy stalls: the seek-spam hang class)
+ * or freed under a live rect -- the use-after-free whose box-sum
+ * rubble smashed the heap (the open-time and seek crash classes; a
+ * calm-run drain-timeout witness proved the bound fires even with
+ * no storm at all). Ownership is now PER THREAD: every grown pointer
+ * is chained on its growing thread's list and freed by that thread's
+ * EXIT destructor (FlsAlloc on Windows -- the callback fires for raw
+ * CreateThread lanes too; pthread_key_create on POSIX). The lanes
+ * are joined + respawned on every player seek, so the respawn leak
+ * the global registry was built to close (~12MB per seek) is still
+ * closed -- at lane exit, by the right owner -- and decoder destroys
+ * no longer touch LR scratch AT ALL, so the thumbnail hunt's
+ * destroys can never race the live session's rects. There is nothing
+ * to drain: no global registry, no locks, no epoch, no in-flight
+ * count, no free-all. */
 static _Thread_local int16_t *lr_inter;   /* Wiener intermediate */
 static _Thread_local size_t lr_inter_cap;
 static _Thread_local int32_t *lr_A, *lr_B;  /* box filter A/B */
@@ -4812,98 +4937,90 @@ static _Thread_local size_t lr_flt_cap[2];
 static _Thread_local uint8_t *lr_pad;    /* padded row (wiener avx2) */
 static _Thread_local int lr_pad_cap;
 
-/* registry + epoch (see above) */
-#define LR_REG_MAX 512
-static void *g_lr_reg[LR_REG_MAX];
-static volatile int g_lr_reg_n;
-static volatile long g_lr_epoch;
-static volatile int g_lr_reg_lock;
-static _Thread_local long lr_my_epoch = -1;
+/* ---- the per-thread ownership chain (see the block comment above) --
+ * one node per grown pointer; the chain HEAD lives in the thread-exit
+ * slot itself (FlsSetValue / pthread_setspecific), so the exit
+ * callback never has to touch this thread's TLS. The chain is private
+ * to its thread: append/replace are lock-free by construction. */
+typedef struct lr_own_node {
+    void *p;
+    struct lr_own_node *next;
+} lr_own_node_t;
 
-static void lr_reg_track(void *oldp, void *newp) {
-    while (__sync_lock_test_and_set(&g_lr_reg_lock, 1)) { /* spin */ }
-    for (int i = 0; i < g_lr_reg_n; i++) {
-        if (g_lr_reg[i] == oldp) {   /* realloc moved it */
-            g_lr_reg[i] = newp;
-            __sync_lock_release(&g_lr_reg_lock);
-            return;
+#ifdef _WIN32
+static volatile LONG g_lr_own_state;   /* 0=uninit 1=initializing 2=ready */
+static DWORD g_lr_own_fls = FLS_OUT_OF_INDEXES;
+static VOID CALLBACK lr_own_exit(PVOID v) {
+    lr_own_node_t *n = (lr_own_node_t *)v;
+    while (n) { lr_own_node_t *nx = n->next; free(n->p); free(n); n = nx; }
+}
+static lr_own_node_t *lr_own_head(void) {
+    if (g_lr_own_state != 2) {
+        if (InterlockedCompareExchange(&g_lr_own_state, 1, 0) == 0) {
+            /* one FLS index for the whole process; the callback runs
+             * at THIS thread's exit (works for raw CreateThread lanes:
+             * FLS teardown is kernel32-level, not CRT-level). On the
+             * (never-seen) FlsAlloc failure the chain head stays NULL
+             * and scratch simply re-grows per realloc: a leak, never
+             * a correctness fault. */
+            g_lr_own_fls = FlsAlloc(lr_own_exit);
+            InterlockedExchange(&g_lr_own_state, 2);
+        } else {
+            while (g_lr_own_state != 2) Sleep(0);
         }
     }
-    if (g_lr_reg_n < LR_REG_MAX) g_lr_reg[g_lr_reg_n++] = newp;
-    __sync_lock_release(&g_lr_reg_lock);
+    return (lr_own_node_t *)FlsGetValue(g_lr_own_fls);
 }
-
-/* invalidate this thread's TLS scratch after a global free-all */
-static void lr_epoch_check(void) {
-    long e = __atomic_load_n(&g_lr_epoch, __ATOMIC_ACQUIRE);
-    if (lr_my_epoch == e) return;
-    lr_inter = NULL; lr_inter_cap = 0;
-    lr_A = NULL; lr_B = NULL; lr_A_cap = lr_B_cap = 0;
-    lr_P = NULL; lr_Q = NULL; lr_P_cap = lr_Q_cap = 0;
-    lr_flt[0] = NULL; lr_flt[1] = NULL;
-    lr_flt_cap[0] = lr_flt_cap[1] = 0;
-    lr_pad = NULL; lr_pad_cap = 0;
-    lr_my_epoch = e;
+static void lr_own_set_head(lr_own_node_t *n) {
+    FlsSetValue(g_lr_own_fls, n);
 }
-extern void av1_lf_scratch_free_all(void);
-/* ---- the in-flight LR guard ----------------------------------------
- * av1dec_destroy frees the GLOBAL registry -- including a decoder
- * that is NOT the scratch's owner dying while OTHER threads are
- * mid-filter (the seek-grind thread's per-pass destroy vs the live
- * foundry's LF thread was exactly that shape: the free landed
- * INSIDE a rect call holding the scratch pointers -- use-after-free,
- * the heap-corruption crash class). Every rect call now registers
- * in-flight (cleanup attribute releases at ANY return); the
- * free-all drains the count first (bounded: each rect is sub-ms),
- * then frees + bumps the epoch -- surviving threads re-grow at
- * their next rect entry, the designed teardown semantics, just
- * never under a live user. */
-static volatile int g_lr_inflight;
-static void lr_enter(void) {
-    __sync_fetch_and_add(&g_lr_inflight, 1);
-    lr_epoch_check();
+#else
+static pthread_key_t g_lr_own_key;
+static pthread_once_t g_lr_own_once = PTHREAD_ONCE_INIT;
+static void lr_own_exit(void *v) {
+    lr_own_node_t *n = (lr_own_node_t *)v;
+    while (n) { lr_own_node_t *nx = n->next; free(n->p); free(n); n = nx; }
 }
-static void lr_exit(int *unused) {
-    (void)unused;
-    __sync_fetch_and_sub(&g_lr_inflight, 1);
+static void lr_own_key_init(void) { pthread_key_create(&g_lr_own_key, lr_own_exit); }
+static lr_own_node_t *lr_own_head(void) {
+    pthread_once(&g_lr_own_once, lr_own_key_init);
+    return (lr_own_node_t *)pthread_getspecific(g_lr_own_key);
 }
-/* enter (increment + epoch check) via the initializer, release at ANY
- * scope exit via the cleanup attribute -- balanced by construction */
-#define LR_GUARD() \
-    int lr_guard_v_ __attribute__((cleanup(lr_exit))) = (lr_enter(), 1)
-
-void av1_lf_scratch_free_all(void) {
-    /* drain the in-flight users first (bounded: each rect is sub-ms).
-     * The drain is itself bounded: a leaked in-flight count (a thread
-     * that died inside a rect, a cleanup that never ran) must NEVER
-     * wedge a destroy -- after the bound the free proceeds anyway
-     * (the epoch invalidation is what protects survivors, and the
-     * registry's freed entries are dead TLS pointers by definition).
-     * The diagnostic names the leak if it ever fires. */
-    long spins = 0;
-    while (__sync_add_and_fetch(&g_lr_inflight, 0) != 0) {
-        if (++spins > 400000000L) {   /* ~tens of seconds: a leak */
-            fprintf(stderr, "AV1WRN: LR in-flight count stuck at %d "
-                    "(leaked guard?); freeing anyway\n",
-                    __sync_add_and_fetch(&g_lr_inflight, 0));
-            break;
-        }
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
+static void lr_own_set_head(lr_own_node_t *n) {
+    pthread_setspecific(g_lr_own_key, n);
+}
 #endif
+
+/* census only (telemetry; carries no synchronization semantics) */
+static volatile long g_lr_own_nodes;
+
+/* register a (re)grown pointer against THIS thread. oldp==NULL: first
+ * grow of the slot (append a node). oldp!=NULL: realloc moved it --
+ * swap the node's pointer in place. The chain is private to this
+ * thread, so there is nothing to lock and nobody to race. */
+static void lr_own_track(void *oldp, void *newp) {
+    lr_own_node_t *ch = lr_own_head();
+    if (oldp) {
+        for (lr_own_node_t *n = ch; n; n = n->next) {
+            if (n->p == oldp) { n->p = newp; return; }
+        }
+        /* oldp not on this thread's chain (a foreign pointer): fall
+         * through and still register newp so the exit sweep frees
+         * what this thread grew */
     }
-    while (__sync_lock_test_and_set(&g_lr_reg_lock, 1)) { /* spin */ }
-    for (int i = 0; i < g_lr_reg_n; i++) free(g_lr_reg[i]);
-    g_lr_reg_n = 0;
-    __sync_lock_release(&g_lr_reg_lock);
-    __atomic_add_fetch(&g_lr_epoch, 1, __ATOMIC_RELEASE);
+    lr_own_node_t *n = (lr_own_node_t *)malloc(sizeof *n);
+    if (!n) return;   /* node starvation: a leak, never a crash */
+    n->p = newp;
+    n->next = ch;
+    lr_own_set_head(n);
+    __sync_fetch_and_add(&g_lr_own_nodes, 1);
 }
 
 static int lr_grow_i16(int16_t **p, size_t *cap, size_t need) {
     if (need <= *cap) return 0;
     int16_t *np = (int16_t *)realloc(*p, need * sizeof(int16_t));
     if (!np) return -1;
-    lr_reg_track(*p, np);
+    lr_own_track(*p, np);
     *p = np; *cap = need;
     return 0;
 }
@@ -4911,7 +5028,7 @@ static int lr_grow_i32(int32_t **p, size_t *cap, size_t need) {
     if (need <= *cap) return 0;
     int32_t *np = (int32_t *)realloc(*p, need * sizeof(int32_t));
     if (!np) return -1;
-    lr_reg_track(*p, np);
+    lr_own_track(*p, np);
     *p = np; *cap = need;
     return 0;
 }
@@ -4949,7 +5066,6 @@ static inline int lr_source(const lr_src_t *S, int x, int y) {
 static void lr_wiener_rect(const lr_src_t *S, int x, int y, int w, int h,
                            const int8_t wtaps[2][3], uint8_t *dst,
                            int dstride) {
-    LR_GUARD();
     int vfilter[7], hfilter[7];
     for (int pass = 0; pass < 2; pass++) {
         int *f = pass ? hfilter : vfilter;
@@ -5022,7 +5138,6 @@ __attribute__((target("avx2")))
 static void lr_wiener_rect_avx2(const lr_src_t *S, int x, int y, int w, int h,
                                 const int8_t wtaps[2][3], uint8_t *dst,
                                 int dstride) {
-    LR_GUARD();
     int vfilter[7], hfilter[7];
     for (int pass = 0; pass < 2; pass++) {
         int *f = pass ? hfilter : vfilter;
@@ -5051,7 +5166,7 @@ static void lr_wiener_rect_avx2(const lr_src_t *S, int x, int y, int w, int h,
         int want = w + 64;
         uint8_t *np = (uint8_t *)realloc(lr_pad, (size_t)want);
         if (!np) return;
-        lr_reg_track(lr_pad, np);
+        lr_own_track(lr_pad, np);
         lr_pad = np;
         lr_pad_cap = want;
     }
@@ -5682,7 +5797,6 @@ static void lr_sgr_proj_avx2(const lr_src_t *S, int x, int y, int w, int h,
 static void lr_sgr_rect(const lr_src_t *S, int x, int y, int w, int h,
                         int set, const int16_t xqd[2], uint8_t *dst,
                         int dstride) {
-    LR_GUARD();
     const int r0 = lr_sgr_params[set][0], e0 = lr_sgr_params[set][1];
     const int r1 = lr_sgr_params[set][2], e1 = lr_sgr_params[set][3];
     if (lr_grow_i32(&lr_flt[0], &lr_flt_cap[0], (size_t)w * h) ||
@@ -5728,23 +5842,32 @@ static void lr_stripe(av1dec_t *d, int plane, const uint8_t *cdefP,
     av1_frame_t *fr = &d->fr;
     const int subX = plane ? d->seq.subsampling_x : 0;
     const int subY = plane ? d->seq.subsampling_y : 0;
-    const int unitSize = fr->lr_size[plane];
-    const int planeW = (fr->upscaled_width + subX) >> subX;
-    const int planeH = (fr->frame_height + subY) >> subY;
+    /* DFD v6: the per-plane fold shift -- the luma LR runs at fit
+     * geometry (units + stripes halve with the plane); the chroma
+     * LR is native (pfit == 0). */
+    const int lsh = av1_pfit(d, plane);
+    const int unitSize = fr->lr_size[plane] >> lsh;
+    const int planeW =
+        (fr->upscaled_width + subX) >> (subX + lsh);
+    const int planeH =
+        (fr->frame_height + subY) >> (subY + lsh);
     const int unitRows = d->lr_unit_rows[plane];
     const int unitCols = d->lr_unit_cols[plane];
     const int stride = plane ? d->c_stride : d->y_stride;
 
-    const int ssY = (-8 + 64 * k) >> subY;      /* StripeStartY */
+    const int ssY = (-8 + 64 * k) >> (subY + lsh);   /* StripeStartY */
     if (ssY >= planeH) return;
-    const int seY = ssY + (64 >> subY) - 1;     /* StripeEndY */
+    const int seY = ssY + (64 >> (subY + lsh)) - 1; /* StripeEndY */
     const int y0 = ssY > 0 ? ssY : 0;
     const int y1 = seY < planeH - 1 ? seY : planeH - 1;
     if (y0 > y1) return;
-    /* unitRow is constant across the stripe (see derivation above) */
-    const int unitRow = (unitRows - 1 < ((64 * k) >> subY) / unitSize)
-                            ? unitRows - 1
-                            : ((64 * k) >> subY) / unitSize;
+        /* unitRow is constant across the stripe (see derivation
+         * above) -- the stripe/unit arithmetic carries the same
+         * per-plane shift (DFD v6). */
+        const int unitRow = (unitRows - 1 <
+                                ((64 * k) >> (subY + lsh)) / unitSize)
+                                ? unitRows - 1
+                                : ((64 * k) >> (subY + lsh)) / unitSize;
     const av1_lr_unit_t *urow =
         &d->lr_units[plane][unitRow * unitCols];
 
@@ -7317,7 +7440,7 @@ static void lf_luma_pass0_list_impl(av1dec_t *d, int row0, int row1) {
      * math; dx/dy/sub are walk-invariant). Batched arms call the
      * kernels directly; values and order identical to the wrappers. */
     uint8_t *base = d->cur[0];
-    const int stride = d->y_stride;
+    int stride = d->y_stride;
     lf_params_t pa;
 #if defined(__x86_64__) || defined(__i386__)
     static _Thread_local int no_pair = -1;
@@ -7326,8 +7449,26 @@ static void lf_luma_pass0_list_impl(av1dec_t *d, int row0, int row1) {
     if (no_lrunl < 0) no_lrunl = getenv("BRAN_NO_LFRUNL") ? 1 : 0;
     static _Thread_local int no_gap = -1;     /* / twin */
     if (no_gap < 0) no_gap = getenv("BRAN_NO_LFGAP") ? 1 : 0;
-    if (!no_pair && lf_sse2_ok(d)) {
-        const int quad_ok = lf_avx2_ok(d) && !no_pair;
+    /* DFD v6 (folded luma deblock): the batched pair/quad/group
+     * kernels assume the walk's 4-native-pixel edge spacing; on
+     * the fit grid consecutive edges sit 2 pixels apart, so the
+     * luma walk runs SINGLE-edge dispatch only (remapped through
+     * lf_edge_dispatch's per-plane fold shift). The chroma walks
+     * are native and keep their batching. THE R17 NATIVE WINDOW
+     * (lf_psh) folds the gate the other way: while lf_ydb_p is set
+     * the walk is native -- the batched kernels address the window
+     * plane directly (base below), values identical to the
+     * identity's native deblock. */
+    if (d->lf_ydb_p) {
+        base = d->lf_ydb_p;
+        stride = d->lf_ydb_stride;
+    }
+    const int fold_l = lf_psh(d, 0);
+    const int no_group_l = no_group | fold_l;
+    const int no_pair_l = no_pair | fold_l;
+    const int no_gap_l = no_gap | fold_l;
+    if (!no_pair_l && lf_sse2_ok(d)) {
+        const int quad_ok = lf_avx2_ok(d) && !no_pair_l;
         for (int col = 0; col < d->mi.mi_cols; col++) {
             uint32_t iend = B[col + 1];
             uint32_t lo = lfp_bisect_r(E, B[col], iend, row0);
@@ -7381,7 +7522,7 @@ static void lf_luma_pass0_list_impl(av1dec_t *d, int row0, int row1) {
                                     break;
                                 m -= 4;
                             }
-                            if (m >= 8 && !no_group) {
+                            if (m >= 8 && !no_group_l) {
                                 AV1_PROF_ENTER(AV1_PROF_LFKERN);
                                 filter_samples_group_avx2(
                                     base + (size_t)E[i].r * AV1_MI_SIZE *
@@ -7403,7 +7544,7 @@ static void lf_luma_pass0_list_impl(av1dec_t *d, int row0, int row1) {
                                 i += 4;
                                 continue;
                             }
-                            if (!no_gap) {
+                            if (!no_gap_l) {
                                 int gm = (n < 32 ? (int)n : 32) & ~3;
                                 AV1_PROF_ENTER(AV1_PROF_LFKERN);
                                 filter_samples_gapped_avx2(
@@ -7437,7 +7578,7 @@ static void lf_luma_pass0_list_impl(av1dec_t *d, int row0, int row1) {
                  * arm's shared-load win does not apply here but the
                  * ~680-cyc per-quad dispatch overhead amortizes).
                  * Tail entries (mod 4) re-enter the checks below. */
-                if (quad_ok && !no_group && i + 7 < iend &&
+                if (quad_ok && !no_group_l && i + 7 < iend &&
                     E[i].fs == E[i + 1].fs &&
                     E[i + 1].fs == E[i + 2].fs &&
                     E[i + 2].fs == E[i + 3].fs &&
@@ -7524,15 +7665,31 @@ static void lf_luma_pass1_list_impl(av1dec_t *d, int col0, int col1,
         no_group = getenv("BRAN_NO_LFGROUP") ? 1 : 0;
     if (row1 > d->mi.mi_rows) row1 = d->mi.mi_rows;
     uint8_t *base = d->cur[0];   /* D2 (see pass 0) */
-    const int stride = d->y_stride;
+    int stride = d->y_stride;
     lf_params_t pa;
 #if defined(__x86_64__) || defined(__i386__)
     static _Thread_local int no_pair = -1;
     if (no_pair < 0) no_pair = getenv("BRAN_NO_LFPAIR") ? 1 : 0;
     static _Thread_local int no_lrunl = -1;   /* / twin */
     if (no_lrunl < 0) no_lrunl = getenv("BRAN_NO_LFRUNL") ? 1 : 0;
-    if (!no_pair && lf_sse2_ok(d)) {
-        const int quad_ok = lf_avx2_ok(d) && !no_pair;
+    /* DFD v6 (folded luma deblock): the batched pair/quad/group
+     * kernels assume the walk's 4-native-pixel edge spacing; on
+     * the fit grid consecutive edges sit 2 pixels apart, so the
+     * luma walk runs SINGLE-edge dispatch only (remapped through
+     * lf_edge_dispatch's per-plane fold shift). The chroma walks
+     * are native and keep their batching. THE R17 NATIVE WINDOW:
+     * see the pass-0 twin. */
+    if (d->lf_ydb_p) {
+        base = d->lf_ydb_p;
+        stride = d->lf_ydb_stride;
+    }
+    const int fold_l = lf_psh(d, 0);
+    const int no_group_l = no_group | fold_l;
+    const int no_pair_l = no_pair | fold_l;
+    const int no_gap_l = fold_l;   /* the gap-run kernel is pass-0 only;
+                                    * the folded-luma gate is just fold_l */
+    if (!no_pair_l && lf_sse2_ok(d)) {
+        const int quad_ok = lf_avx2_ok(d) && !no_pair_l;
         for (int row = row0; row < row1; row++) {
             uint32_t iend = B[row + 1];
             uint32_t lo = lfp_bisect_c(E, B[row], iend, col0);
@@ -7570,7 +7727,7 @@ static void lf_luma_pass1_list_impl(av1dec_t *d, int col0, int col1,
                     for (uint32_t i = lo; i < hi;) {
                         unsigned n = L[i];
 #endif
-                        if (n >= 8 && quad_ok && !no_group) {
+                        if (n >= 8 && quad_ok && !no_group_l) {
                             n &= ~3u;
                             AV1_PROF_ENTER(AV1_PROF_LFKERN);
                             filter_samples_group_avx2(
@@ -7614,7 +7771,7 @@ static void lf_luma_pass1_list_impl(av1dec_t *d, int col0, int col1,
                  * (one load feeds both 4-edge chunks: run entries are
                  * adjacent 4-byte column groups of the same 14 rows).
                  * Tail entries (mod 4) re-enter the checks below. */
-                if (quad_ok && !no_group && i + 7 < iend &&
+                if (quad_ok && !no_group_l && i + 7 < iend &&
                     E[i].fs == E[i + 1].fs &&
                     E[i + 1].fs == E[i + 2].fs &&
                     E[i + 2].fs == E[i + 3].fs &&
@@ -8122,7 +8279,12 @@ static void lf_luma_pass0(av1dec_t *d, int row0, int row1) {
 #if defined(__x86_64__) || defined(__i386__)
     static _Thread_local int no_pair = -1;   /* TLS: no init race */
     if (no_pair < 0) no_pair = getenv("BRAN_NO_LFPAIR") ? 1 : 0;
-    if (!no_pair && lf_sse2_ok(d)) {
+if (!no_pair && !lf_psh(d, 0) && lf_sse2_ok(d)) {
+        /* DFD v6: the folded luma never batches -- the pair/quad
+         * kernels step B at +4 PLANE pixels, which is the native
+         * luma/chroma edge spacing, not the fit grid's 2 (the
+         * single-edge dispatch below maps per-edge and is
+         * geometry-correct under av1_pfit). */
         /* pass0 quad/pair batching, the vertical-edge twin of
          * pass1's. The dy==0 kernels batch VERTICALLY-STACKED edges
          * (edge A rows y..y+3 in lanes 0-3, B in 4-7, etc. -- see the
@@ -8251,7 +8413,12 @@ static void lf_luma_pass1(av1dec_t *d, int col0, int col1,
 #if defined(__x86_64__) || defined(__i386__)
     static _Thread_local int no_pair = -1;   /* TLS: no init race */
     if (no_pair < 0) no_pair = getenv("BRAN_NO_LFPAIR") ? 1 : 0;
-    if (!no_pair && lf_sse2_ok(d)) {
+if (!no_pair && !lf_psh(d, 0) && lf_sse2_ok(d)) {
+        /* DFD v6: the folded luma never batches -- the pair/quad
+         * kernels step B at +4 PLANE pixels, which is the native
+         * luma/chroma edge spacing, not the fit grid's 2 (the
+         * single-edge dispatch below maps per-edge and is
+         * geometry-correct under av1_pfit). */
         const int quad_ok = lf_avx2_ok(d) && !no_pair;
         for (int row = row0; row < row1; row++) {
             const uint8_t *txrow =
@@ -8845,6 +9012,12 @@ static int lf_run_jobs_board(av1dec_t *d,
     __atomic_store_n(&bs->done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&bs->active, 1, __ATOMIC_RELEASE);   /* publish */
     av1ff_wake();               /* sleeping lanes -> find_work step 0 */
+    /* r25 -- the claimer's ABSOLUTE wait cap (the rt_help pattern):
+     * the progress watchdog alone cannot bound this wait when a
+     * PARTIAL wedge keeps other nodes stamping the global clock;
+     * LF jobs are ms-scale, so ten seconds of wall time is a wedge
+     * by definition. */
+    long long lf_t0 = av1_progress_now_ms();
     for (;;) {
         { extern volatile int g_av1_site; g_av1_site = 41; }
         av1_lf_board_help_all();   /* our own board included */
@@ -8854,7 +9027,8 @@ static int lf_run_jobs_board(av1dec_t *d,
          * wait is only unbounded if a job's fn wedged (the garbage-
          * state class). The watchdog bails; the frame is already dead
          * via the decoder's err flag in that scenario. */
-        if (av1_progress_dead()) break;
+        if (av1_progress_dead() ||
+            av1_progress_now_ms() - lf_t0 > 10000) break;
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #endif
@@ -8947,7 +9121,7 @@ static int lr_worker_count(void) {
 /* Stripe-parallel LR (LF pool).
  *
  * Independence proof (all per PLANE; planes are handled separately):
- *  - Filtering: every unit rect writes only its own rows of g_lrbuf[p]
+ *  - Filtering: every unit rect writes only its own rows of d->lrbuf[p]
  *    and reads only cdefP (UpscaledCdefFrame) / currP
  *    (UpscaledCurrFrame) via lr_source, which clamps out-of-stripe
  *    rows to currP and NEVER reads another unit's output -- so
@@ -8960,7 +9134,7 @@ static int lr_worker_count(void) {
  *    bytes with half the bandwidth when units are active.
  *  - Unrestored planes copy cdefP -> d->cur[p] as their own phase-1
  *    jobs (disjoint plane buffers; skipped when cdefP == d->cur[p]).
- *  - Copy-back (g_lrbuf[p] -> d->cur[p]) is a SEPARATE phase after
+ *  - Copy-back (d->lrbuf[p] -> d->cur[p]) is a SEPARATE phase after
  *    the join: stripe k's filtering reads currP rows up to 2 outside
  *    the stripe (stripe-boundary rows owned by the NEIGHBOUR
  *    stripes), so writing filtered rows into d->cur[p] before every
@@ -9007,7 +9181,7 @@ static void lr_phase2_job(av1dec_t *d, void *ctx, int idx) {
     const int planeW = (fr->upscaled_width + subX) >> subX;
     for (int i = j->lo; i < j->hi; i++)
         memcpy(d->cur[p] + (size_t)i * stride,
-               g_lrbuf[p] + (size_t)i * stride, (size_t)planeW);
+               d->lrbuf[p] + (size_t)i * stride, (size_t)planeW);
 }
 
 /* Frame-level loop restoration (spec 7.17). cdefP = UpscaledCdefFrame,
@@ -9018,19 +9192,19 @@ static void lr_filter_frame(av1dec_t *d, const uint8_t *cdefP[3],
     av1_frame_t *fr = &d->fr;
     const size_t yb = (size_t)d->y_stride * d->buf_h;
     const size_t cb = (size_t)d->c_stride * (d->buf_h / 2);
-    if (!g_lrbuf[0] || yb > g_lrbuf_cap_y) {
-        uint8_t *np = (uint8_t *)realloc(g_lrbuf[0], yb);
+    if (!d->lrbuf[0] || yb > d->lrbuf_cap_y) {
+        uint8_t *np = (uint8_t *)realloc(d->lrbuf[0], yb);
         if (!np) return;
-        g_lrbuf[0] = np;
-        g_lrbuf_cap_y = yb;
+        d->lrbuf[0] = np;
+        d->lrbuf_cap_y = yb;
     }
-    if (d->planes > 1 && (!g_lrbuf[1] || cb > g_lrbuf_cap_c)) {
-        uint8_t *n1 = (uint8_t *)realloc(g_lrbuf[1], cb);
-        uint8_t *n2 = (uint8_t *)realloc(g_lrbuf[2], cb);
+    if (d->planes > 1 && (!d->lrbuf[1] || cb > d->lrbuf_cap_c)) {
+        uint8_t *n1 = (uint8_t *)realloc(d->lrbuf[1], cb);
+        uint8_t *n2 = (uint8_t *)realloc(d->lrbuf[2], cb);
         if (!n1 || !n2) { free(n1); free(n2); return; }
-        g_lrbuf[1] = n1;
-        g_lrbuf[2] = n2;
-        g_lrbuf_cap_c = cb;
+        d->lrbuf[1] = n1;
+        d->lrbuf[2] = n2;
+        d->lrbuf_cap_c = cb;
     }
     int no_lr = getenv("BRAN_NO_LR") ? 1 : 0;
 
@@ -9056,15 +9230,18 @@ static void lr_filter_frame(av1dec_t *d, const uint8_t *cdefP[3],
                 }
                 const int subY = p ? d->seq.subsampling_y : 0;
                 const int planeH =
-                    (fr->frame_height + subY) >> subY;
+                    (fr->frame_height + subY)
+                        >> (subY + av1_pfit(d, p));
                 for (int k = 0;; k++) {
-                    if ((-8 + 64 * k) >> subY >= planeH) break;
+                    if ((-8 + 64 * k) >> (subY + av1_pfit(d, p))
+                        >= planeH)
+                        break;
                     if (nj >= LR_MAX_JOBS) { ok = 0; break; }
                     jobs[nj].plane = p;
                     jobs[nj].k = k;
                     jobs[nj].cdef = cdefP[p];
                     jobs[nj].curr = currP[p];
-                    jobs[nj].dst = g_lrbuf[p];
+                    jobs[nj].dst = d->lrbuf[p];
                     nj++;
                 }
             }
@@ -9106,31 +9283,40 @@ static void lr_filter_frame(av1dec_t *d, const uint8_t *cdefP[3],
     /* ---- sequential fallback (also the BRAN_NO_LRPAR twin when the
      * pool is disabled): original per-plane driver + copy-back ---- */
     for (int p = 0; p < d->planes; p++) {
-        if (no_lr || fr->lr_type[p] == 0 || !d->lr_units[p]) {
+        if (no_lr || (p == 0 && av1_lf_luma_off(d)) ||
+            fr->lr_type[p] == 0 || !d->lr_units[p]) {
             /* plane not restored: LrFrame[plane] = CdefFrame[plane];
              * copy the CDEF result into the current frame buffer */
             if (cdefP[p] != d->cur[p]) {
                 const int stride = p ? d->c_stride : d->y_stride;
                 const int subX = p ? d->seq.subsampling_x : 0;
                 const int subY = p ? d->seq.subsampling_y : 0;
-                const int planeW = (fr->upscaled_width + subX) >> subX;
-                const int planeH = (fr->frame_height + subY) >> subY;
+                const int planeW =
+                    (fr->upscaled_width + subX)
+                        >> (subX + av1_pfit(d, p));
+                const int planeH =
+                    (fr->frame_height + subY)
+                        >> (subY + av1_pfit(d, p));
                 for (int i = 0; i < planeH; i++)
                     memcpy(d->cur[p] + (size_t)i * stride,
                            cdefP[p] + (size_t)i * stride, (size_t)planeW);
             }
             continue;
         }
-        lr_filter_plane(d, p, cdefP[p], currP[p], g_lrbuf[p]);
+        lr_filter_plane(d, p, cdefP[p], currP[p], d->lrbuf[p]);
         /* move the restored plane back into the current frame buffer */
         uint8_t *dst = d->cur[p];
         const int stride = p ? d->c_stride : d->y_stride;
         const int subX = p ? d->seq.subsampling_x : 0;
         const int subY = p ? d->seq.subsampling_y : 0;
-        const int planeW = (fr->upscaled_width + subX) >> subX;
-        const int planeH = (fr->frame_height + subY) >> subY;
+        const int planeW =
+            (fr->upscaled_width + subX)
+                >> (subX + av1_pfit(d, p));
+        const int planeH =
+            (fr->frame_height + subY)
+                >> (subY + av1_pfit(d, p));
         for (int i = 0; i < planeH; i++)
-            memcpy(dst + (size_t)i * stride, g_lrbuf[p] + (size_t)i * stride,
+            memcpy(dst + (size_t)i * stride, d->lrbuf[p] + (size_t)i * stride,
                    (size_t)planeW);
     }
 }
@@ -9178,9 +9364,12 @@ static void lf_pass1_job(av1dec_t *d, void *ctx, int idx) {
  * so the output is unchanged. */
 static void lf_deblock_parallel(av1dec_t *d, int nw, int pass) {
     av1_frame_t *fr = &d->fr;
-    /* active planes: same gates as the sequential loop */
+    /* active planes: same gates as the sequential loop (incl. the
+     * v7 chroma-only rule: the luma plane is excluded when
+     * av1_lf_luma_off) */
     int act[3], nact = 0;
-    if (fr->loop_filter_level[0] || fr->loop_filter_level[1])
+    if ((fr->loop_filter_level[0] || fr->loop_filter_level[1])
+        && (!av1_lf_luma_off(d) || d->lf_ydb_p))
         act[nact++] = 0;
     for (int p = 1; p < d->planes && p < 3; p++)
         if (fr->loop_filter_level[1 + p]) act[nact++] = p;
@@ -9307,6 +9496,15 @@ static int cdef_dir_x2_enabled(void) {
     return cached;
 }
 
+/* DFD v6: the paired direction kernels assume two 8-pixel-spaced
+ * native blocks; under the folded luma the blocks sit 4 fit pixels
+ * apart, so the x2 twins are WRONG there -- the v6 luma always takes
+ * the single-block kernels (correct, slightly slower). */
+static int cdef_dir_x2_ok(av1dec_t *d) {
+    return cdef_dir_x2_enabled()
+        && !(d->fit_sh && d->dfd_v6 && !d->dfd_v3);
+}
+
 #ifdef CDEFPAIR_CENSUS
 /* sizing only (av1bench_census): how many pairs could also
  * share one chroma filter pass -- both chroma-filtered, same cdef_idx
@@ -9389,7 +9587,7 @@ static void cdef_row(av1dec_t *d, int r) {
          * the neighbour's own cdef_idx / skips / strengths, so the
          * pairing decision is a pure function of the row and every
          * block still gets the direction its own 8x8 samples decide. */
-        if (cdef_dir_x2_enabled() && c + step4 < d->mi.mi_cols &&
+        if (cdef_dir_x2_ok(d) && c + step4 < d->mi.mi_cols &&
             cdef_dir_needed(d, idx)) {
             int c2 = c + step4;
             int idx2 = idx;
@@ -9984,6 +10182,10 @@ void av1_lfpipe_group_begin(av1dec_t *d, int rtAllowed,
                             const int *colStart, const int *colEnd,
                             int nt, int cdef_pipe) {
     lfpipe_t *P = &d->lfpipe;
+    /* DFD: the loop-filter pipeline is display-justified skipped (see
+     * av1_apply_loop_filters) -- never arm the band machinery on the
+     * half-res lane. */
+    if (d->fit_sh) return;
     /* chroma diagnostic twins: owner-thread init BEFORE any worker
      * can enter the band functions (lazy init raced under TSan) */
     if (lfpipe_no_cp0 < 0) {
@@ -10493,9 +10695,13 @@ void av1_loop_filter_frame(av1dec_t *d) {
          * formula, but NO reference decoder filters in that case --
          * encoders never rely on it. Luma filtering only happens when
          * a luma base level is nonzero; chroma keeps the 7.14.1
-         * per-plane gate. */
+         * per-plane gate. DFD v7: the luma deblock is OFF on the
+         * chroma-only filter lane (av1_lf_luma_off) -- the luma plane
+         * keeps the accepted folded approximation tier while the
+         * chroma reference chain carries its filter deltas. */
         int lumaOn =
-            fr->loop_filter_level[0] || fr->loop_filter_level[1];
+            (fr->loop_filter_level[0] || fr->loop_filter_level[1])
+            && !av1_lf_luma_off(d);
 #ifdef BRAN_LF_CENSUS
         { unsigned long long t0 = bran_tsc();
         lf_build_edge_lists(d);
@@ -10547,6 +10753,11 @@ lfpipe_cdef: ;
                      d->lr_unit_cols[1] > 0) ||
                     (d->lr_unit_rows[2] && d->lr_units[2] &&
                      d->lr_unit_cols[2] > 0));
+    /* THE R16 CHROMA-DEBLOCK ARM: the CDEF and LR stay skipped under
+     * the arm (the deblock-only closure -- the full CLF twin's CDEF
+     * measured +10.6ms for U 0.24 -> 0.17 and the same residual
+     * patch: not worth it; the LR measured zero on the corpus). */
+    if (d->lf_clf_db) lrActive = 0;
     static int lr_superres_warned;
     if (fr->uses_lr && fr->use_superres && !lr_superres_warned) {
         lr_superres_warned = 1;
@@ -10560,7 +10771,7 @@ lfpipe_cdef: ;
     bt_cd0 = av1_bt_now_us();
 #endif
     int cdef_ran = 0;
-    if (!no_cdef && s->enable_cdef && !fr->coded_lossless &&
+    if (!no_cdef && !d->lf_clf_db && s->enable_cdef && !fr->coded_lossless &&
         !fr->allow_intrabc) {
         /* Frame-level no-op gate: if every selectable strength pair is
          * (0,0), the filter is the identity for the entire frame and
@@ -10698,4 +10909,1177 @@ lfpipe_cdef: ;
     av1_bt_add(BT_LR, av1_bt_now_us() - bt_lr0, d->bt_sample);
 #endif
     AV1_PROF_LEAVE();
+}
+
+/* =================================================================== */
+/* REGION-GATED RECON (the v1.0.6 pipeline round)                       */
+/* =================================================================== */
+/* The v4 lane decodes at native geometry with the normative loop      */
+/* filters running (the field's certified "no color bleeding"          */
+/* picture). The v6 round measured its cost shape: the per-frame       */
+/* critical path is RECON(N) then LF(N) then READY(N), and only then   */
+/* RECON(N+1) -- the serial floor ("5.45-6.14 cores busy while the     */
+/* ring sat empty; the wall time does not follow the work"). The       */
+/* designed fix (NEXT_SESSION_PLAN): region-gate the cross-frame       */
+/* dependency -- frame N+1's recon bands for region R start once       */
+/* frame N's filter stage has made region R final, so RECON(N+1)       */
+/* overlaps all of LF(N) and the frame period collapses from           */
+/* RECON+LF to ~max(RECON, LF) WITHOUT touching a single output bit.   */
+/*                                                                     */
+/* The writer side publishes a monotone FILTERED FRONTIER (luma rows   */
+/* [0, filt_rows) final; the chroma co-site rows are final too -- the  */
+/* per-band step completes both planes before publishing) from inside  */
+/* the filter stage; the reader side (av1_tile.c's band claims)        */
+/* fences each band on the frontier past the band's reference read     */
+/* extent. The gate (ff_gates_open) opens as soon as the writers are   */
+/* at FFN_LF with their FINAL TRIPLE published, and the bind takes     */
+/* the writer's triple directly (its rows are not final yet -- the     */
+/* fence covers the content).                                          */
+/*                                                                     */
+/* Every kernel call below is the whole-frame stage's own call with a  */
+/* row-range restriction -- the output is the sequential result by     */
+/* construction; only the ORDER of independent pieces differs, per     */
+/* the lfpipe's own battery-proven band rules:                         */
+/*   pass1(b) after pass0(b-1), pass0(b), pass1(b-1);                  */
+/*   cdef(b)   after pass1 through b+1 (the 8px row + 2px halo);       */
+/*   lr(k)     after cdef through the stripe's read margin.            */
+
+/* The frame's LF stage plan, EXACTLY the gates av1_loop_filter_frame */
+/* applies (env kills, lossless/intrabc, the levels, CDEF strengths,  */
+/* LR activation). Shared by the foundry's LF arm (the final-triple   */
+/* and frontier decision) and the banded driver so the two can never  */
+/* drift.                                                              */
+void av1_lf_stage_plan(av1dec_t *d, int *dbOn, int *cdefRun, int *lrRun) {
+    av1_frame_t *fr = &d->fr;
+    av1_seq_t *s = &d->seq;
+    *dbOn = 0;
+    *cdefRun = 0;
+    *lrRun = 0;
+    {
+        static int head_kill = -1, no_filters = -1, no_deblock = -1,
+                   no_cdef = -1;
+        if (head_kill < 0) {
+            head_kill = getenv("AV1_NO_LF") ? 1 : 0;
+            no_filters = getenv("BRAN_NO_FILTERS") ? 1 : 0;
+            no_deblock = getenv("BRAN_NO_DEBLOCK") ? 1 : 0;
+            no_cdef = getenv("BRAN_NO_CDEF") ? 1 : 0;
+        }
+        if (head_kill || no_filters) return;
+        /* deblock: edges exist only where a level is nonzero */
+        if (!no_deblock && !fr->coded_lossless && !fr->allow_intrabc) {
+            int lv = fr->loop_filter_level[0] || fr->loop_filter_level[1];
+            for (int p = 1; p < d->planes && p < 3; p++)
+                if (fr->loop_filter_level[1 + p]) lv = 1;
+            if (lv) *dbOn = 1;
+        }
+        /* CDEF: any selectable strength pair nonzero */
+        if (!no_cdef && s->enable_cdef && !fr->coded_lossless &&
+            !fr->allow_intrabc) {
+            int nIdx = 1 << fr->cdef_bits;
+            int anyStr = 0;
+            for (int i = 0; i < nIdx && !anyStr; i++)
+                if (fr->cdef_y_pri[i] || fr->cdef_y_sec[i] ||
+                    fr->cdef_uv_pri[i] || fr->cdef_uv_sec[i])
+                    anyStr = 1;
+            if (anyStr) *cdefRun = 1;
+        }
+        /* LR: the whole-frame lrActive gate (7.17) */
+        if (fr->uses_lr && !fr->use_superres &&
+            ((d->lr_units[0] && d->lr_unit_cols[0] > 0) ||
+             (d->lr_unit_rows[1] && d->lr_units[1] &&
+              d->lr_unit_cols[1] > 0) ||
+             (d->lr_unit_rows[2] && d->lr_units[2] &&
+              d->lr_unit_cols[2] > 0)))
+            *lrRun = 1;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* The banded LF board: PARALLEL execution of the skewed schedule.     */
+/*                                                                     */
+/* WHY: the region-gate round shipped the skewed schedule as a purely  */
+/* SEQUENTIAL loop on the single LF thread. On the field box class     */
+/* (wide foundry, 6+ cores) that made the loop-filter stage -- the     */
+/* biggest per-frame stage at 4K -- SINGLE-THREADED while every recon  */
+/* band of the next frames fenced on its frontier: the frontier        */
+/* advanced at one thread's pace, the readers stacked up behind it     */
+/* (the field log's 1-5s gate meters, 13fps sustained, and the RAM     */
+/* spiral from convoy-inflated node liveness). The dependency graph    */
+/* itself is parallel -- only the execution was not.                   */
+/*                                                                     */
+/* THE DAG (exactly the sequential driver's own step rules, lifted     */
+/* from step offsets to per-band dependencies -- every pair of ops     */
+/* that can touch the same pixels keeps its sequential order):         */
+/*   P0(b)  [pass0 band b]  : no deps.  Vertical-edge filtering is     */
+/*                             per-row separable, so vertically        */
+/*                             adjacent bands never interact (the      */
+/*                             classic path's own certified parallel   */
+/*                             pass0-band proof).                      */
+/*   P1(b)  [pass1 band b]  : P0 bands 0..b+1 done (sequential step    */
+/*                             b+1 ran pass0(b+1) earlier in the same  */
+/*                             step), AND P1 band b-1 done: adjacent   */
+/*                             pass1 bands share the 4-row halo at     */
+/*                             the boundary (the lower band's first    */
+/*                             horizontal edge filters rows the upper  */
+/*                             band's last edge also wrote), so bands  */
+/*                             CHAIN. Within a band the walk is        */
+/*                             per-column separable: the band splits   */
+/*                             into column strips (the classic path's  */
+/*                             certified strip decomposition, row-     */
+/*                             restricted) and the strips run in       */
+/*                             parallel.                               */
+/*   CD(b)  [cdef band b]   : P1 bands 0..b+1 done (sequential step    */
+/*                             b+2; the 2px halo reads band b+1's top  */
+/*                             rows). CDEF units are 64x64 and bands   */
+/*                             are 64px-aligned, so units never        */
+/*                             straddle bands and adjacent band jobs   */
+/*                             are write-disjoint (the classic path    */
+/*                             runs its cdef band jobs in parallel     */
+/*                             with the same per-band calls).          */
+/*   LR(k)  [lr stripe k]   : CD bands 0..k+1 done (sequential step    */
+/*                             k+3's conservative margin). Stripes are */
+/*                             write-disjoint (reads only the cdef     */
+/*                             source plane).                          */
+/* The frontier publication stays EXACTLY the sequential driver's      */
+/* rule set, keyed to the same completion events (see bb_publish):     */
+/*   lr active:    pub = 64k + 56 after LR stripe k (copy-back done);  */
+/*   cdef only:    pub = 64*(b+1) after CD band b;                     */
+/*   deblock only: pub = 64*b after P1 band b;                         */
+/*   end of stage: pub = h.  Monotone, atomic, wake-throttled.         */
+/*                                                                     */
+/* EXECUTION: one global board, single-dispatcher (the LF thread, or   */
+/* the claiming lane when the thread is off -- ff_lf_duty's lf_claim   */
+/* CAS already serializes filter-node ownership). The DRIVER appends   */
+/* ready jobs to a fixed ring and always drains them itself, so the    */
+/* stage can never stall for helpers (worst case = the sequential      */
+/* skew, today's shipped shape); the foundry lanes help through        */
+/* av1_bb_help_all() from ff_find_work step 0 -- the same help-first   */
+/* contract as the classic LF board. Job order within a stage is       */
+/* ascending band (the sequential order); between write-disjoint jobs  */
+/* the interleaving is free (the classic path's parallelism proof      */
+/* class -- same per-band calls, same values).                         */
+/*                                                                     */
+/* A/B twin: BRAN_BBSEQ=1 pins the sequential skewed loop (the shipped */
+/* v1.0.6 region-gate shape) for the invariant battery.                */
+/* ------------------------------------------------------------------ */
+#define BB_MAXB 80        /* 16-MI bands; 4K = 34, 8K = 68 */
+#define BB_MAXLR 140      /* 64px LR stripes; 8K = 128 + 3 */
+#define BB_RING 1024      /* P0 + P1 strips + CD + LR job slots */
+
+typedef struct bb_job_s {
+    void (*fn)(void *ctx, struct bb_job_s *j);
+    int band;                 /* band / stripe index */
+    int plane;                /* pass1 strip plane */
+    int c0, c1;               /* pass1 strip column range (mi cols) */
+    volatile int32_t *counter;/* per-band completion counter to bump */
+} bb_job_t;
+
+typedef struct {
+    av1dec_t *d;
+    ff_node_t *n;
+    /* the plan (setup once per node; read-only for the jobs) */
+    int dbOn, cdefRun, lrRun, lumaOn;
+    int nb, ns, mi_rows, mi_cols, h;
+    int nplanes;              /* 1 or 3 (mono) */
+    int p1_strips[BB_MAXB];   /* strip jobs per pass1 band */
+    const uint8_t *cdefP[3];
+    const uint8_t *currP[3];
+    int no_lr;
+    int lr_plane[3];         /* R26: per-plane restored predicate,
+                              * latched at setup so the driver's
+                              * deferred copy-back knows which planes
+                              * staged their stripes in g_lrbuf */
+    int chroma_lv[3];         /* loop_filter_level[1+p] snapshot */
+    /* the ready ring */
+    bb_job_t ring[BB_RING];
+    volatile int njobs;       /* total jobs appended (fixed at setup+) */
+    volatile int published;   /* jobs [0, published) are claimable */
+    volatile long claim;      /* CAS ticket cursor */
+    volatile int completed;   /* jobs fully run */
+    /* per-band completion counters (release-stored by the runners) */
+    volatile int32_t p0_done[BB_MAXB];
+    volatile int32_t p1_done[BB_MAXB];
+    volatile int32_t cd_done[BB_MAXB];
+    volatile int32_t lr_done[BB_MAXLR];
+    /* helper accounting (quiescence before the next node reuses) */
+    volatile int helpers;
+    volatile int active;
+} bb_board_t;
+
+static bb_board_t g_bb;
+
+/* R27 -- THE BOARD ABORT: set by av1ff_wedge_mark (the join-leak
+ * path -- the wedge latch), cleared by ff_spawn (a fresh session;
+ * the latch guarantees no spawn happens while a leaked board thread
+ * lives). A leaked LF thread / lane still inside the board must
+ * STOP touching decoder state the reset is about to abandon: the
+ * claimer skips every pending job's BODY (counters still complete,
+ * so no waiter can hang) and the driver loop breaks at the flag,
+ * publishes the full frontier, and retires -- the leaked thread
+ * self-drains and exits at its stop check instead of writing into
+ * cur[] planes the session reset released (the field seek crash:
+ * bb_lr_fn's fallback memcpy to NULL+31*stride). */
+static volatile int g_bb_abort = 0;
+/* R29 census witness (telemetry only): board bodies currently
+ * executing (claimed, past the abort check, inside j->fn). The leak
+ * injector prints it at the teardown join -- the field crash needs a
+ * body in flight across the release. */
+static volatile int g_bb_inflight = 0;
+int av1_bb_inflight(void) {
+    return __atomic_load_n(&g_bb_inflight, __ATOMIC_ACQUIRE);
+}
+void av1_bb_abort_set(int on) {
+    __atomic_store_n(&g_bb_abort, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+/* the sequential twin pin (A/B: the shipped region-gate shape) */
+static int bb_seq_pinned(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("BRAN_BBSEQ");
+        cached = (e && *e && strcmp(e, "0")) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* THE R26 PLAN==SUBMIT INVARIANT: the strip width of a pass1 band's
+ * column split for one plane. The PLAN (p1_strips[], the p1_done
+ * counter target) and the SUBMISSION (the appended jobs) must agree
+ * BY CONSTRUCTION: the old plan counted raw `nstrip` per plane while
+ * the submit clamped ns2 by (mi_cols+7)/8 -- on a wide foundry any
+ * frame narrower than ~64*nstrip px (a 320px-wide clip on the 7-lane
+ * field box) planned strips that could never be submitted, p1_done
+ * could never reach its target, the p1c cursor froze, and the driver
+ * loop spun forever (the narrow-frame variant of the r26 freeze
+ * class -- "lower resolution videos freeze too"). One shared formula
+ * closes the whole class. */
+static int bb_p1_strip_sw(int miW, int nstrip, int step) {
+    int ns2 = nstrip;
+    if (ns2 > (miW + 7) / 8) ns2 = (miW + 7) / 8;
+    if (ns2 < 1) ns2 = 1;
+    int sw = (miW + ns2 - 1) / ns2;
+    while (sw % step) sw++;
+    return sw;
+}
+
+/* ---- the job bodies: the sequential driver's own calls, verbatim,
+ * restricted to one band / one pass1 strip ---- */
+static void bb_p0_fn(void *ctx, bb_job_t *j) {
+    bb_board_t *B = (bb_board_t *)ctx;
+    av1dec_t *d = B->d;
+    av1_frame_t *fr = &d->fr;
+    int r0 = j->band * 16, r1 = r0 + 16;
+    if (r1 > B->mi_rows) r1 = B->mi_rows;
+    if (B->lumaOn) lf_luma_pass0(d, r0, r1);
+    for (int p = 1; p < B->nplanes && p < 3; p++)
+        if (fr->loop_filter_level[1 + p])
+            lf_chroma_pass0(d, p, r0, r1);
+}
+
+static void bb_p1_fn(void *ctx, bb_job_t *j) {
+    bb_board_t *B = (bb_board_t *)ctx;
+    av1dec_t *d = B->d;
+    int p0 = j->band * 16, p1 = p0 + 16;
+    if (p1 > B->mi_rows) p1 = B->mi_rows;
+    if (j->plane == 0) {
+        if (B->lumaOn)
+            lf_luma_pass1(d, j->c0, j->c1, p0, p1);
+    } else {
+        if (d->fr.loop_filter_level[1 + j->plane])
+            lf_chroma_pass1(d, j->plane, j->c0, j->c1, p0, p1);
+    }
+}
+
+static void bb_cd_fn(void *ctx, bb_job_t *j) {
+    bb_board_t *B = (bb_board_t *)ctx;
+    av1dec_t *d = B->d;
+    int c0 = j->band * 16, c1 = c0 + 16;
+    if (c1 > B->mi_rows) c1 = B->mi_rows;
+    for (int r = c0; r < c1; r += 2) cdef_row(d, r);
+}
+
+static void bb_lr_fn(void *ctx, bb_job_t *j) {
+    bb_board_t *B = (bb_board_t *)ctx;
+    av1dec_t *d = B->d;
+    av1_frame_t *fr = &d->fr;
+    int k = j->band;
+    /* R26: FILTER ONLY -- the stripe's rows land in the g_lrbuf
+     * staging plane; the DRIVER copies them back into d->cur one
+     * stripe behind (see bb_run_parallel's lcb cursor). The direct
+     * copy-back this job used to do raced the NEIGHBOR stripes'
+     * out-of-stripe reads (lr_source reads +-2 rows around the
+     * stripe from UpscaledCurrFrame = d->cur -- spec 7.17.6), so a
+     * boundary row could be read pre- or post-restoration depending
+     * on scheduling: the run-to-run +-1 nondeterminism the t7
+     * battery caught. Deferred by one stripe, every neighbor read
+     * provably sees the pre-LR deblocked rows, and the stripe's OWN
+     * in-stripe rows are never touched by another stripe's
+     * copy-back (stripes tile [0,h) exactly), so the values are the
+     * whole-frame phase structure's exact ones. */
+    for (int p = 0; p < B->nplanes && p < 3; p++) {
+        const int subY = p ? d->seq.subsampling_y : 0;
+        const int subX = p ? d->seq.subsampling_x : 0;
+        const int stride = p ? d->c_stride : d->y_stride;
+        const int planeH = (fr->frame_height + subY) >> subY;
+        const int pw = (fr->upscaled_width + subX) >> subX;
+        if (planeH < 1 || pw < 1) continue;
+        /* R29 PLANE-PARK fault injection (test knob, never in
+         * field): parks the runner at the TOP of each plane's work
+         * -- before the restored/fallback branch evaluates. The
+         * r28 field crash shape is a body preempted mid-plane-loop
+         * across an entire teardown (the wedge + the join leak +
+         * the binding release all landed inside ONE body: the
+         * resumed loop re-loaded d->cur[p], found it NULLed by
+         * av1ff_node_release_bindings, and memcpy'd to NULL +
+         * i*stride -- WRITE to 0x0, the field log). BRAN_FFBODYDELAY
+         * =ms holds each plane's evaluation open so the
+         * teardown-aimed leak injector (BRAN_FFLEAKINJECT=lf) can
+         * land the release inside the park; the wake then evaluates
+         * the fallback condition POST-release (captured cdefP vs
+         * NULLed cur) and takes the memcpy -- the deterministic
+         * bench twin of the field crash. Off by default. */
+        {
+            static int pp_delay_ms = -1;
+            if (pp_delay_ms < 0) {
+                const char *e = getenv("BRAN_FFBODYDELAY");
+                pp_delay_ms = (e && *e) ? atoi(e) : 0;
+            }
+            if (pp_delay_ms > 0) {
+#ifdef _WIN32
+                Sleep(pp_delay_ms);
+#else
+                struct timespec req = { pp_delay_ms / 1000,
+                                        (pp_delay_ms % 1000) * 1000000 };
+                nanosleep(&req, NULL);
+#endif
+            }
+        }
+        /* R29 BB_TRACE witness (test knob): what the body actually
+         * sees per plane -- the field crash needs plane>=1 with
+         * lr_type==0 and cur[] NULLed by a teardown release. */
+        {
+            static int bb_trace = -1;
+            if (bb_trace < 0)
+                bb_trace = getenv("BB_TRACE") ? 1 : 0;
+            if (bb_trace)
+                fprintf(stderr, "BBLR k=%d p=%d lrtype=%d "
+                        "cdefP_ne_cur=%d curNULL=%d\n",
+                        k, p, fr->lr_type[p] ? 1 : 0,
+                        B->cdefP[p] != d->cur[p] ? 1 : 0,
+                        d->cur[p] == NULL ? 1 : 0);
+        }
+        int ssY = (-8 + 64 * k) >> subY;
+        int seY = ssY + (64 >> subY) - 1;
+        int y0 = ssY > 0 ? ssY : 0;
+        int y1 = seY < planeH - 1 ? seY : planeH - 1;
+        if (ssY >= planeH || y0 > y1) continue;
+        int restored = !B->no_lr && fr->lr_type[p] &&
+                       d->lr_units[p] && d->lrbuf[p];
+        if (restored) {
+            lr_stripe(d, p, B->cdefP[p], B->currP[p], d->lrbuf[p],
+                      k, 1);
+        } else if (B->cdefP[p] != d->cur[p]) {
+            /* LrFrame[plane] = CdefFrame[plane] for this stripe's
+             * rows (the whole-frame's per-plane copy, scoped to the
+             * stripe; no LR filter of any other stripe reads a
+             * not-restored plane, so the in-job copy is race-free) */
+            for (int i = y0; i <= y1; i++)
+                memcpy(d->cur[p] + (size_t)i * stride,
+                       B->cdefP[p] + (size_t)i * stride,
+                       (size_t)pw);
+        }
+    }
+}
+
+/* ---- claiming: the driver and every helper share the ticket space.
+ * CAS-claim (no overshoot: a ticket >= published is never consumed),
+ * run one job, bump its band counter + the completed tally. */
+static int bb_claim_one(void) {
+    for (;;) {
+        long c = __atomic_load_n(&g_bb.claim, __ATOMIC_RELAXED);
+        int pub = __atomic_load_n(&g_bb.published, __ATOMIC_ACQUIRE);
+        if (c >= pub) return 0;
+        if (__sync_bool_compare_and_swap(&g_bb.claim, c, c + 1)) {
+            bb_job_t *j = &g_bb.ring[c];
+            if (!__atomic_load_n(&g_bb_abort, __ATOMIC_ACQUIRE)) {
+                __sync_fetch_and_add(&g_bb_inflight, 1);
+                j->fn((void *)&g_bb, j);
+                __sync_fetch_and_sub(&g_bb_inflight, 1);
+            }
+            /* aborted: the body is skipped but the counters still
+             * complete -- no driver or helper can wait on it */
+            __sync_fetch_and_add(j->counter, 1);
+            __sync_fetch_and_add(&g_bb.completed, 1);
+            av1_progress_stamp();
+            return 1;
+        }
+    }
+}
+
+/* the lane help hook (ff_find_work step 0, next to the classic LF
+ * board). Same in/out helper accounting as av1_lf_board_help_all: a
+ * helper counts itself in, re-checks active (a board that retired
+ * between the two loads is skipped -- its fields belong to a driver
+ * that already quiesced the slot), counts itself out. */
+int av1_bb_help_all(void) {
+    int did = 0;
+    /* R29 test knob: BRAN_NO_BBHELP=1 keeps helper LANES off the
+     * banded board -- the r29 crash reproduction needs the LF
+     * thread as the SOLE body runner (a helper lane finishing its
+     * body lets the driver retire the board mid-body of another
+     * runner, mutating B->nplanes under it). Never set in field. */
+    {
+        static int no_help = -1;
+        if (no_help < 0) {
+            const char *e = getenv("BRAN_NO_BBHELP");
+            no_help = (e && *e && strcmp(e, "0")) ? 1 : 0;
+        }
+        if (no_help) return 0;
+    }
+    if (!__atomic_load_n(&g_bb.active, __ATOMIC_ACQUIRE)) return 0;
+    __sync_fetch_and_add(&g_bb.helpers, 1);
+    if (__atomic_load_n(&g_bb.active, __ATOMIC_ACQUIRE)) {
+        while (bb_claim_one()) did++;
+    }
+    __sync_fetch_and_sub(&g_bb.helpers, 1);
+    return did;
+}
+
+/* the frontier publication: the sequential driver's own rules, keyed
+ * to contiguous completion cursors (a row range is FINAL only when
+ * EVERY band/stripe below it completed -- the parallel completions
+ * can finish out of order; the cursors restore the sequential
+ * publication points exactly). pub values are identical to the skew's
+ * own (s-offset) formulas at the same completion events. */
+static void bb_publish(bb_board_t *B, int p1c, int cdc, int lrc,
+                       int *cur_pub, int *last_wake) {
+    int h = B->h;
+    int pub;
+    if (B->lrRun) {
+        pub = (lrc >= B->ns) ? h : (lrc > 0 ? 64 * (lrc - 1) + 56 : 0);
+    } else if (B->cdefRun) {
+        pub = (cdc >= B->nb) ? h : 64 * cdc;
+    } else {
+        pub = (p1c >= B->nb) ? h : (p1c > 0 ? 64 * (p1c - 1) : 0);
+    }
+    if (pub < 0) pub = 0;
+    if (pub > h) pub = h;
+    if (pub > *cur_pub) {
+        *cur_pub = pub;
+        __atomic_store_n(&B->n->filt_rows, pub, __ATOMIC_RELEASE);
+        if (pub - *last_wake >= RGATE_WAKE_STRIDE || pub >= h) {
+            *last_wake = pub;
+            av1ff_wake();
+        }
+    }
+}
+
+/* append one job to the ring (driver only). */
+static int bb_append(void (*fn)(void *, bb_job_t *), int band, int plane,
+                     int c0, int c1, volatile int32_t *counter) {
+    if (g_bb.njobs >= BB_RING) return 0;
+    bb_job_t *j = &g_bb.ring[g_bb.njobs];
+    j->fn = fn;
+    j->band = band;
+    j->plane = plane;
+    j->c0 = c0;
+    j->c1 = c1;
+    j->counter = counter;
+    __atomic_store_n(&g_bb.published, g_bb.njobs + 1,
+                     __ATOMIC_RELEASE);
+    g_bb.njobs++;
+    return 1;
+}
+
+/* The parallel driver. Returns 1 when the stage ran; 0 when the
+ * caller must fall back to the sequential skew (ring overflow -- the
+ * geometry classes are sized so this never fires in practice). */
+static int bb_run_parallel(av1dec_t *d, ff_node_t *n,
+                           int dbOn, int cdefRun, int lrRun,
+                           const uint8_t *cdefP[3],
+                           const uint8_t *currP[3],
+                           int no_lr) {
+    av1_frame_t *fr = &d->fr;
+    const int h = d->h > 0 ? d->h : fr->frame_height;
+    const int mi_rows = d->mi.mi_rows;
+    const int bh = 16;
+    int nb = (mi_rows + bh - 1) / bh;
+    int ns = (h + 8 + 63) / 64;
+    int nstrip = av1_tp_pool_workers();
+    if (nstrip < 1) nstrip = 1;
+    if (nstrip > 8) nstrip = 8;
+    if (ns < 1) ns = 1;
+    if (nb < 1) nb = 1;
+    if (nb > BB_MAXB || ns > BB_MAXLR) return 0;   /* caller falls back */
+
+    /* wait out any straggler helper from the previous node's board
+     * before touching the fields (the previous driver already
+     * quiesced; this closes the reuse window defensively) */
+    while (__atomic_load_n(&g_bb.helpers, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+
+    g_bb.d = d;
+    g_bb.n = n;
+    g_bb.dbOn = dbOn;
+    g_bb.cdefRun = cdefRun;
+    g_bb.lrRun = lrRun;
+    g_bb.lumaOn = fr->loop_filter_level[0] || fr->loop_filter_level[1];
+    g_bb.nb = nb;
+    g_bb.ns = ns;
+    g_bb.mi_rows = mi_rows;
+    g_bb.mi_cols = d->mi.mi_cols;
+    g_bb.h = h;
+    g_bb.nplanes = d->seq.monochrome ? 1 : 3;
+    g_bb.no_lr = no_lr;
+    for (int p = 0; p < 3; p++) {
+        g_bb.cdefP[p] = cdefP[p];
+        g_bb.currP[p] = currP[p];
+        g_bb.chroma_lv[p] = fr->loop_filter_level[1 + p];
+        g_bb.lr_plane[p] = lrRun && !no_lr && fr->lr_type[p]
+                           && d->lr_units[p] && d->lrbuf[p];
+    }
+    memset((void *)g_bb.p0_done, 0, sizeof g_bb.p0_done);
+    memset((void *)g_bb.p1_done, 0, sizeof g_bb.p1_done);
+    memset((void *)g_bb.cd_done, 0, sizeof g_bb.cd_done);
+    memset((void *)g_bb.lr_done, 0, sizeof g_bb.lr_done);
+    g_bb.njobs = 0;
+    g_bb.published = 0;
+    g_bb.claim = 0;
+    g_bb.completed = 0;
+    g_bb.helpers = 0;
+    __atomic_store_n(&g_bb.active, 0, __ATOMIC_RELEASE);
+
+    /* pass1 band strips: the classic path's strip math (per plane,
+     * ~nstrip column strips rounded to the plane's walk grid), row-
+     * restricted to the band. Strip count per band is fixed here so
+     * the p1_done counter has a known target -- THE R26 RULE: the
+     * count comes from the SAME shared strip-width formula the
+     * submission below uses (see bb_p1_strip_sw), never from raw
+     * nstrip, so plan and submit cannot disagree on any geometry. */
+    int njobs_planned = 0;
+    for (int b = 0; b < nb; b++) {
+        int strips = 0;
+        if (dbOn) {
+            for (int a = 0; a < g_bb.nplanes; a++) {
+                int plane = (a == 0) ? 0 : a;
+                int act = (plane == 0) ? g_bb.lumaOn
+                                       : g_bb.chroma_lv[plane];
+                if (!act) continue;
+                int step = plane ? (1 << d->seq.subsampling_x)
+                                 : 1;
+                int sw = bb_p1_strip_sw(g_bb.mi_cols, nstrip, step);
+                strips += (g_bb.mi_cols + sw - 1) / sw;
+            }
+        }
+        g_bb.p1_strips[b] = strips;
+        njobs_planned += strips;
+    }
+    if (dbOn) njobs_planned += nb;            /* P0 bands */
+    if (cdefRun) njobs_planned += nb;         /* CD bands */
+    if (lrRun) njobs_planned += ns;           /* LR stripes */
+    if (njobs_planned > BB_RING) return 0;    /* caller falls back */
+
+    /* P0 bands have no dependencies: append them all upfront (the
+     * sequential skew also ran pass0(band s) at step s, first). */
+    if (dbOn)
+        for (int b = 0; b < nb; b++)
+            bb_append(bb_p0_fn, b, 0, 0, 0, &g_bb.p0_done[b]);
+
+    /* publish the board (helpers may now claim) */
+    __atomic_store_n(&g_bb.active, 1, __ATOMIC_RELEASE);
+    av1ff_wake();
+
+    /* the driver loop: advance cursors, unlock dependents, publish
+     * the frontier, drain jobs. The driver can always run the
+     * ready-most job itself (P0 is fully appended and every other
+     * stage unlocks from completions the driver can cause), so the
+     * loop is deadlock-free without any helper. */
+    int p0c = 0, p1c = 0, cdc = 0, lrc = 0;   /* contig cursors */
+    int lcb = 0;   /* R26: LR copy-back cursor (stripes [0,lcb) landed) */
+    int p1_sub = 0, cd_sub = 0, lr_sub = 0;   /* submission cursors */
+    int cur_pub = 0, last_wake = 0;
+    int overflow = 0;   /* ring-full sentinel (unreachable by the
+                         * precheck; drains instead of falling back) */
+    int total = njobs_planned;
+    int done = __atomic_load_n(&g_bb.completed, __ATOMIC_ACQUIRE);
+    int aborted_board = 0;
+    while (done < total) {
+        if (__atomic_load_n(&g_bb_abort, __ATOMIC_ACQUIRE)) {
+            aborted_board = 1;
+            break;
+        }
+        int progressed = 0;
+        /* advance the contiguity cursors */
+        while (p0c < nb &&
+               __atomic_load_n(&g_bb.p0_done[p0c], __ATOMIC_ACQUIRE) >= 1)
+            { p0c++; progressed = 1; }
+        while (p1c < nb &&
+               __atomic_load_n(&g_bb.p1_done[p1c], __ATOMIC_ACQUIRE)
+                   >= g_bb.p1_strips[p1c])
+            { p1c++; progressed = 1; }
+        while (cdc < nb &&
+               __atomic_load_n(&g_bb.cd_done[cdc], __ATOMIC_ACQUIRE) >= 1)
+            { cdc++; progressed = 1; }
+        while (lrc < ns &&
+               __atomic_load_n(&g_bb.lr_done[lrc], __ATOMIC_ACQUIRE) >= 1)
+            { lrc++; progressed = 1; }
+        /* unlock dependents (ascending band, the sequential order).
+         *
+         * THE R26 STAGE-PRECEDENCE FIX (the field's 1080p-native
+         * freeze, root cause): every stage's unlock gate must key on
+         * the stage that ACTUALLY PRECEDES it in the pixel chain,
+         * not on the nominal schedule neighbor. The old gates
+         * assumed the full db->cdef->lr chain: CD required P1
+         * unconditionally (wrong when deblock is OFF -- CDEF then
+         * reads the recon plane, which is final before the stage
+         * starts), and LR required CDC unconditionally (FATAL when
+         * CDEF is OFF: zero CD jobs exist, cdc can never advance,
+         * and the driver loop spins forever waiting to submit LR
+         * stripes that can never unlock -- the deterministic wide-
+         * foundry deadlock the field hit at open on dbOn+cdefOff+
+         * lrOn keyframes: the UI-thread probe parked in collect,
+         * the 10s deadline wedged the foundry, the destroy burned
+         * its whole 12s join budget leaking the LF thread, and the
+         * file either never opened or played first-frame-only).
+         * Correct precedence: LR reads the CDEF plane when CDEF
+         * ran, else the deblocked plane when deblock ran, else
+         * recon; CD reads the deblocked plane when deblock ran,
+         * else recon. Recon-finality is the stage's own entry
+         * contract (bands_pending==0), so those shapes carry no
+         * gate at all. */
+        if (overflow) break;
+        if (dbOn)
+            while (p1_sub < nb &&
+                   p0c >= ((p1_sub + 2 > nb) ? nb : p1_sub + 2)) {
+                int b = p1_sub;
+                for (int a = 0; a < g_bb.nplanes; a++) {
+                    int plane = (a == 0) ? 0 : a;
+                    int act = (plane == 0) ? g_bb.lumaOn
+                                           : g_bb.chroma_lv[plane];
+                    if (!act) continue;
+                    int step = plane ? (1 << d->seq.subsampling_x)
+                                     : 1;
+                    int miW = g_bb.mi_cols;
+                    int sw = bb_p1_strip_sw(miW, nstrip, step);
+                    for (int lo = 0; lo < miW; lo += sw) {
+                        int hi = lo + sw;
+                        if (hi > miW) hi = miW;
+                        if (!bb_append(bb_p1_fn, b, plane, lo, hi,
+                                       &g_bb.p1_done[b])) {
+                            /* UNREACHABLE: the precheck proved
+                             * njobs_planned <= BB_RING and this loop
+                             * appends exactly the planned strips. If
+                             * it ever fires anyway, stop submitting
+                             * and drain what is live -- the fallback
+                             * re-run below must NEVER double-filter
+                             * already-written rows, so the board
+                             * completes (possibly partial) instead. */
+                            overflow = 1;
+                            break;
+                        }
+                    }
+                }
+                p1_sub++;
+                progressed = 1;
+            }
+        if (cdefRun)
+            while (cd_sub < nb &&
+                   (!dbOn ||
+                    p1c >= ((cd_sub + 2 > nb) ? nb : cd_sub + 2))) {
+                if (!bb_append(bb_cd_fn, cd_sub, 0, 0, 0,
+                               &g_bb.cd_done[cd_sub])) {
+                    overflow = 1;   /* unreachable; see the P1 note */
+                    break;
+                }
+                cd_sub++;
+                progressed = 1;
+            }
+        if (lrRun)
+            while (lr_sub < ns &&
+                   (cdefRun
+                        ? cdc >= ((lr_sub + 2 > nb) ? nb : lr_sub + 2)
+                        : (!dbOn ||
+                           p1c >= ((lr_sub + 2 > nb) ? nb
+                                                     : lr_sub + 2)))) {
+                if (!bb_append(bb_lr_fn, lr_sub, 0, 0, 0,
+                               &g_bb.lr_done[lr_sub])) {
+                    overflow = 1;   /* unreachable; see the P1 note */
+                    break;
+                }
+                lr_sub++;
+                progressed = 1;
+            }
+        /* R26 -- THE DEFERRED LR COPY-BACK. The LR jobs stage their
+         * stripes in g_lrbuf; the rows land in d->cur only after BOTH
+         * neighboring stripes' filters completed (their out-of-stripe
+         * reads -- lr_source's spec-7.17.6 +-2-row clamp -- must see
+         * the PRE-restoration deblocked rows, exactly like the
+         * whole-frame path's filter-then-copy phase structure).
+         * Stripe lcb's copy-back is safe once lrc >= lcb+2 (both
+         * neighbors done); the LAST stripe needs no successor. The
+         * frontier publishes the copy-back cursor, so the rgate
+         * readers still never see a row above its publication. */
+        while (lrRun && lcb < ns &&
+               (lcb + 1 >= ns ? lrc >= ns : lrc >= lcb + 2)) {
+            int k2 = lcb;
+            for (int p = 0; p < g_bb.nplanes && p < 3; p++) {
+                if (!g_bb.lr_plane[p]) continue;
+                const int subY = p ? d->seq.subsampling_y : 0;
+                const int subX = p ? d->seq.subsampling_x : 0;
+                const int stride = p ? d->c_stride : d->y_stride;
+                const int planeH =
+                    (fr->frame_height + subY) >> subY;
+                const int pw = (fr->upscaled_width + subX) >> subX;
+                if (planeH < 1 || pw < 1) continue;
+                int ssY = (-8 + 64 * k2) >> subY;
+                int seY = ssY + (64 >> subY) - 1;
+                int y0 = ssY > 0 ? ssY : 0;
+                int y1 = seY < planeH - 1 ? seY : planeH - 1;
+                if (ssY >= planeH || y0 > y1) continue;
+                for (int i = y0; i <= y1; i++)
+                    memcpy(d->cur[p] + (size_t)i * stride,
+                           d->lrbuf[p] + (size_t)i * stride,
+                           (size_t)pw);
+            }
+            lcb++;
+            progressed = 1;
+        }
+        /* the frontier (same publication points as the skew; the LR
+         * leg keys on the COPY-BACK cursor -- rows are final in
+         * d->cur only once they landed) */
+        bb_publish(&g_bb, p1c, cdc, lrRun ? lcb : lrc,
+                   &cur_pub, &last_wake);
+        /* drain one job (the driver is also a worker) */
+        if (bb_claim_one()) progressed = 1;
+        done = __atomic_load_n(&g_bb.completed, __ATOMIC_ACQUIRE);
+        if (done < total && !progressed) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+            /* helpers may be running jobs; yield the core to them */
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+        }
+    }
+    /* final publication (the end-of-stage value; the swap below is
+     * the caller's, exactly as the sequential driver left it) */
+    if (overflow)
+        fprintf(stderr, "BB-OVERFLOW nb=%d ns=%d planned=%d "
+                "(unreachable path -- stage drained partial)\n",
+                nb, ns, njobs_planned);
+    /* R26: drain any copy-backs the loop exit left staged (the last
+     * two stripes; every filter is complete once done==total).
+     * R27: an ABORTED board skips the drain -- the wedge path may
+     * have already released the planes it would write (the frozen
+     * detach guarantees the leak case never gets here with live
+     * state; this is the belt-and-suspenders for the wedge-only
+     * abort without a leak). */
+    while (lrRun && !aborted_board && lcb < ns) {
+        int k2 = lcb;
+        for (int p = 0; p < g_bb.nplanes && p < 3; p++) {
+            if (!g_bb.lr_plane[p]) continue;
+            const int subY = p ? d->seq.subsampling_y : 0;
+            const int subX = p ? d->seq.subsampling_x : 0;
+            const int stride = p ? d->c_stride : d->y_stride;
+            const int planeH = (fr->frame_height + subY) >> subY;
+            const int pw = (fr->upscaled_width + subX) >> subX;
+            if (planeH < 1 || pw < 1) continue;
+            int ssY = (-8 + 64 * k2) >> subY;
+            int seY = ssY + (64 >> subY) - 1;
+            int y0 = ssY > 0 ? ssY : 0;
+            int y1 = seY < planeH - 1 ? seY : planeH - 1;
+            if (ssY >= planeH || y0 > y1) continue;
+            for (int i = y0; i <= y1; i++)
+                memcpy(d->cur[p] + (size_t)i * stride,
+                       d->lrbuf[p] + (size_t)i * stride,
+                       (size_t)pw);
+        }
+        lcb++;
+    }
+    if (aborted_board) {
+        /* publish the FULL frontier so any rgate reader parked on
+         * this node's publication unblocks into its own recovery;
+         * the frame's pixels are dead (the session is wedged) */
+        __atomic_store_n(&n->filt_rows, n->filt_h, __ATOMIC_RELEASE);
+        av1ff_wake();
+    } else {
+        bb_publish(&g_bb, p1c, cdc, lrRun ? lcb : lrc,
+                   &cur_pub, &last_wake);
+    }
+    __atomic_store_n(&g_bb.active, 0, __ATOMIC_RELEASE);
+    /* quiesce: no straggler helper may be inside the claim loop when
+     * the NEXT node's setup rewrites the fields */
+    while (__atomic_load_n(&g_bb.helpers, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+    return 1;
+}
+
+/* THE R17 NATIVE-LUMA DEBLOCK ARM (the v10 slot-luma tail closure;
+ * see the lf_clf_ydb field block in av1_internal.h). Called from
+ * av1dec.c's dfdv10_refresh_triple RIGHT AFTER the quad-phase
+ * rebuild writes the native luma plane -- the SINGLE universal
+ * point every lane funnels through (the sync wrapup, the foundry's
+ * pixel commit, and the rgate path alike), so the deblocked plane
+ * is what enters the reference slots everywhere. LUMA ONLY: the
+ * chroma deblock already ran in-chain (the r16 lf_clf_db arm); the
+ * CDEF and LR stay skipped. The window (lf_ydb_p/lf_ydb_stride)
+ * redirects lf_plane + lf_psh + the LFPACK walkers' base/stride,
+ * so the passes below run the SAME native kernels over the SAME
+ * native mi-grid decisions the identity's deblock runs -- the
+ * output is bit-exact the identity's post-deblock luma. Sequential
+ * passes only (no band workers): the call sits inside the decode
+ * chain's serialization points and the ~5ms at 4K buys the
+ * reference-chain exactness the CfL coupling needs. */
+void av1_lf_ydb_deblock(av1dec_t *d, uint8_t *plane, int stride) {
+    av1_frame_t *fr = &d->fr;
+    if (!d || !plane || stride <= 0) return;
+    if (fr->coded_lossless || fr->allow_intrabc) return;
+    if (!(fr->loop_filter_level[0] || fr->loop_filter_level[1]))
+        return;
+    /* the frame's edge lists: pure mi-grid functions (the filter
+     * stage may already have built them; rebuilding is idempotent
+     * and costs ~1ms at 4K -- correctness over micro-cost) */
+    lf_build_luts(d);
+    lf_build_edge_lists(d);
+    d->lf_ydb_p = plane;
+    d->lf_ydb_stride = stride;
+    lf_luma_pass0(d, 0, d->mi.mi_rows);
+    lf_luma_pass1(d, 0, d->mi.mi_cols, 0, d->mi.mi_rows);
+    d->lf_ydb_p = NULL;
+    d->lf_ydb_stride = 0;
+}
+
+/* The banded filter driver. Schedule (step s):
+ *   pass0(band s); pass1(band s-1); cdef(band s-2); lr stripe s-3;
+ *   publish.
+ * Publication rules (rows [0, pub) FINAL post-LF, monotone):
+ *   lr active:    pub = the bottom of the last completed LR stripe
+ *                 (its copy-back into cur happened this step);
+ *   cdef only:    pub = the bottom of the last cdef'd band;
+ *   deblock only: pub = the bottom of the band below the last
+ *                 pass1'd band (band b's bottom rows are last written
+ *                 by band b+1's top edge -- the lfpipe's own rule). */
+void av1_lf_run_banded(av1dec_t *d, ff_node_t *n) {
+    av1_frame_t *fr = &d->fr;
+    int dbOn, cdefRun, lrRun;
+    if (!d || !n) return;
+    if (!n->rgate || !n->inst || d->lfpipe.armed || !d->buf3_on) {
+        /* not our shape (eligibility excludes it; defensive): the
+         * classic whole-frame stage, frontier completes at once */
+        av1_loop_filter_frame(d);
+        if (n->rgate) {
+            __atomic_store_n(&n->filt_rows, n->filt_h,
+                             __ATOMIC_RELEASE);
+            av1ff_wake();
+        }
+        return;
+    }
+    av1_lf_stage_plan(d, &dbOn, &cdefRun, &lrRun);
+    if (!dbOn && !cdefRun && !lrRun) {
+        /* nothing filters: recon is already final and the arm
+         * published the full height; nothing to do at all */
+        return;
+    }
+#ifdef BRAN_TELEM
+    int64_t bt_db0 = av1_bt_now_us();
+#endif
+    /* ---- deblock prep (the whole-frame's own sequence) ---- */
+    const int lumaOn =
+        fr->loop_filter_level[0] || fr->loop_filter_level[1];
+    if (dbOn) {
+        lf_build_luts(d);
+        lf_build_edge_lists(d);   /* both passes staged at once */
+    }
+    /* ---- CDEF scratch (the whole-frame's buf3 branch) ---- */
+    const uint8_t *cdefP[3], *currP[3];
+    if (cdefRun) {
+        if (!d->cdef_b || d->cdef_b->y_stride != d->y_stride ||
+            d->cdef_b->buf_h < d->buf_h) {
+            if (d->cdef_b) av1_buf3_release(d, d->cdef_b);
+            d->cdef_b = av1_buf3_acquire_exact(d, d->y_stride, d->buf_h);
+        }
+        if (d->cdef_b) {
+            d->cdef_p[0] = d->cdef_b->p[0];
+            d->cdef_p[1] = d->cdef_b->p[1];
+            d->cdef_p[2] = d->cdef_b->p[2];
+        }
+        cdefP[0] = d->cdef_p[0] ? d->cdef_p[0] : d->cur[0];
+        cdefP[1] = d->planes > 1 && d->cdef_p[1] ? d->cdef_p[1]
+                                                 : d->cur[1];
+        cdefP[2] = d->planes > 2 && d->cdef_p[2] ? d->cdef_p[2]
+                                                 : d->cur[2];
+    } else {
+        cdefP[0] = d->cur[0];
+        cdefP[1] = d->cur[1];
+        cdefP[2] = d->cur[2];
+    }
+    currP[0] = d->cur[0];
+    currP[1] = d->cur[1];
+    currP[2] = d->cur[2];
+    /* ---- LR scratch (the whole-frame's g_lrbuf ensure: the stripe
+     * staging plane; the DRIVER's deferred copy-back moves the
+     * restored rows into d->cur one stripe behind the filters --
+     * see bb_lr_fn) ---- */
+    static int no_lr = -1;
+    if (no_lr < 0) no_lr = getenv("BRAN_NO_LR") ? 1 : 0;
+    if (lrRun) {
+        const size_t yb = (size_t)d->y_stride * d->buf_h;
+        const size_t cb = (size_t)d->c_stride * (d->buf_h / 2);
+        if (!d->lrbuf[0] || yb > d->lrbuf_cap_y) {
+            uint8_t *np = (uint8_t *)realloc(d->lrbuf[0], yb);
+            if (np) { d->lrbuf[0] = np; d->lrbuf_cap_y = yb; }
+        }
+        if (d->planes > 1 && (!d->lrbuf[1] || cb > d->lrbuf_cap_c)) {
+            uint8_t *n1 = (uint8_t *)realloc(d->lrbuf[1], cb);
+            uint8_t *n2 = (uint8_t *)realloc(d->lrbuf[2], cb);
+            if (n1 && n2) {
+                d->lrbuf[1] = n1; d->lrbuf[2] = n2; d->lrbuf_cap_c = cb;
+            } else { free(n1); free(n2); }
+        }
+    }
+    /* ---- the schedule ----
+     * DEFAULT: the PARALLEL banded board (bb_run_parallel -- the
+     * skewed DAG executed as dependency-tracked band jobs on the
+     * LF thread + the foundry lanes; the frontier publication and
+     * every kernel call identical to the sequential skew). The
+     * sequential loop below is the A/B twin + fallback: BRAN_BBSEQ=1
+     * pins it, and the board's geometry precheck falls back to it
+     * BEFORE any job ever ran (nb/ns beyond the board's sizing --
+     * never on any real geometry). */
+    int ran_parallel = 0;
+    if (!bb_seq_pinned()) {
+        ran_parallel = bb_run_parallel(d, n, dbOn, cdefRun, lrRun,
+                                       cdefP, currP, no_lr);
+    }
+    const int h = d->h > 0 ? d->h : fr->frame_height;
+    const int mi_rows = d->mi.mi_rows;
+    const int bh = 16;                       /* MI rows per LF band */
+    int nb = (mi_rows + bh - 1) / bh;
+    int ns = (h + 8 + 63) / 64;              /* LR stripes (k grid) */
+    if (ns < 1) ns = 1;
+    int nsteps = (nb > ns ? nb : ns) + 3;
+    int cur_pub = 0, last_wake = 0;
+    if (ran_parallel) {
+        /* the board already published the frontier through the same
+         * completion events; the end-of-stage swap + the final
+         * filt_rows=filt_h store below close the stage exactly as
+         * the sequential path does */
+    } else
+    for (int s = 0; s < nsteps; s++) {
+        int r0 = s * bh, r1 = r0 + bh;
+        if (r1 > mi_rows) r1 = mi_rows;
+        if (dbOn) {
+            /* pass0(band s): vertical edges of the band's rows */
+            if (s < nb) {
+                if (lumaOn) lf_luma_pass0(d, r0, r1);
+                for (int p = 1; p < d->planes && p < 3; p++)
+                    if (fr->loop_filter_level[1 + p])
+                        lf_chroma_pass0(d, p, r0, r1);
+            }
+            /* pass1(band s-1): horizontal edges, full width */
+            if (s >= 1 && s - 1 < nb) {
+                int q = s - 1;
+                int p0 = q * bh;
+                int p1 = p0 + bh;
+                if (p1 > mi_rows) p1 = mi_rows;
+                if (lumaOn)
+                    lf_luma_pass1(d, 0, d->mi.mi_cols, p0, p1);
+                for (int p = 1; p < d->planes && p < 3; p++)
+                    if (fr->loop_filter_level[1 + p])
+                        lf_chroma_pass1(d, p, 0, d->mi.mi_cols,
+                                        p0, p1);
+            }
+        }
+        /* cdef(band s-2): 64px rows; the 2px halo reads are the
+         * SOURCE (deblocked) plane's rows, never cdef output */
+        if (cdefRun && s >= 2 && s - 2 < nb) {
+            int q = s - 2;
+            int c0 = q * bh;
+            int c1 = c0 + bh;
+            if (c1 > mi_rows) c1 = mi_rows;
+            for (int r = c0; r < c1; r += 2) cdef_row(d, r);
+        }
+        /* lr stripe s-3 (+ per-plane unrestored copies). R26: the
+         * filter STAGES into g_lrbuf and the copy-back runs one
+         * stripe behind (the block below) -- the old same-step
+         * copy-back let stripe k+1's out-of-stripe reads (lr_source's
+         * spec-7.17.6 +-2-row clamp, S->curr = d->cur) observe
+         * stripe k's ALREADY-RESTORED rows instead of the pre-LR
+         * deblocked ones: deterministic here (strictly sequential)
+         * but value-wrong at every 64k+56 boundary row -- the exact
+         * residual the reference battery measured against ffmpeg.
+         * Deferring the copy-back until both neighbors' filters ran
+         * reproduces the whole-frame phase structure's values. */
+        if (lrRun && s >= 3 && s - 3 < ns) {
+            int k = s - 3;
+            for (int p = 0; p < d->planes && p < 3; p++) {
+                const int subY = p ? d->seq.subsampling_y : 0;
+                const int subX = p ? d->seq.subsampling_x : 0;
+                const int stride = p ? d->c_stride : d->y_stride;
+                const int planeH =
+                    (fr->frame_height + subY) >> subY;
+                const int pw = (fr->upscaled_width + subX) >> subX;
+                if (planeH < 1 || pw < 1) continue;
+                int ssY = (-8 + 64 * k) >> subY;
+                int seY = ssY + (64 >> subY) - 1;
+                int y0 = ssY > 0 ? ssY : 0;
+                int y1 = seY < planeH - 1 ? seY : planeH - 1;
+                if (ssY >= planeH || y0 > y1) continue;
+                int restored = !no_lr && fr->lr_type[p] &&
+                               d->lr_units[p] && d->lrbuf[p];
+                if (restored) {
+                    lr_stripe(d, p, cdefP[p], currP[p], d->lrbuf[p],
+                              k, 1);
+                } else if (cdefP[p] != d->cur[p]) {
+                    /* LrFrame[plane] = CdefFrame[plane] for this
+                     * stripe's rows (the whole-frame's per-plane
+                     * copy, scoped to the stripe) */
+                    for (int i = y0; i <= y1; i++)
+                        memcpy(d->cur[p] + (size_t)i * stride,
+                               cdefP[p] + (size_t)i * stride,
+                               (size_t)pw);
+                }
+            }
+        }
+        /* R26: the deferred copy-back -- stripe (s-4)'s rows are safe
+         * to land now: its neighbors (s-5) and (s-3) both filtered
+         * (the (s-3) filter ran in the block above), so nobody will
+         * read those rows from d->cur again. One stripe behind the
+         * filters, exactly like the parallel driver's lcb cursor. */
+        if (lrRun && s >= 4 && s - 4 < ns) {
+            int k = s - 4;
+            for (int p = 0; p < d->planes && p < 3; p++) {
+                if (no_lr || !fr->lr_type[p] || !d->lr_units[p]
+                    || !d->lrbuf[p])
+                    continue;
+                const int subY = p ? d->seq.subsampling_y : 0;
+                const int subX = p ? d->seq.subsampling_x : 0;
+                const int stride = p ? d->c_stride : d->y_stride;
+                const int planeH =
+                    (fr->frame_height + subY) >> subY;
+                const int pw = (fr->upscaled_width + subX) >> subX;
+                if (planeH < 1 || pw < 1) continue;
+                int ssY = (-8 + 64 * k) >> subY;
+                int seY = ssY + (64 >> subY) - 1;
+                int y0 = ssY > 0 ? ssY : 0;
+                int y1 = seY < planeH - 1 ? seY : planeH - 1;
+                if (ssY >= planeH || y0 > y1) continue;
+                for (int i = y0; i <= y1; i++)
+                    memcpy(d->cur[p] + (size_t)i * stride,
+                           d->lrbuf[p] + (size_t)i * stride,
+                           (size_t)pw);
+            }
+        }
+        /* the publication: rows [0, pub) are FINAL post-LF now */
+        {
+            int pub;
+            if (lrRun) {
+                /* R26: the copy-back (not the filter) cursor -- rows
+                 * are final in d->cur only once they landed (stripe
+                 * s-4 copied back above; -1 = nothing landed yet) */
+                pub = (s - 4 >= 0) ? (s - 4) * 64 + 56 : 0;
+                if (s - 3 >= ns) pub = h;
+            } else if (cdefRun) {
+                /* band s-2 is the last cdef'd band and its bottom
+                 * 8px were just written by pass1(s-1)'s top edge
+                 * earlier in THIS step -- both are final: claim
+                 * through band s-2's bottom. */
+                pub = (s - 1) * 64;
+                if (s - 1 >= nb) pub = h;
+            } else {
+                pub = (s - 1) * 64;           /* band s-1's bottom */
+                if (s - 1 >= nb) pub = h;
+            }
+            if (pub < 0) pub = 0;
+            if (pub > h) pub = h;
+            if (pub > cur_pub) {
+                cur_pub = pub;
+                __atomic_store_n(&n->filt_rows, pub,
+                                 __ATOMIC_RELEASE);
+                /* wake at stride granularity: the frontier store is
+                 * monotone so a waking lane always sees the newest
+                 * value; the stride bounds the fence latency while
+                 * cutting the wake storm (the final store below
+                 * always wakes). */
+                if (pub - last_wake >= RGATE_WAKE_STRIDE ||
+                    pub >= h) {
+                    last_wake = pub;
+                    av1ff_wake();
+                }
+            }
+        }
+    }
+#ifdef BRAN_TELEM
+    /* the banded stage is ONE pipeline: the bucket carries the whole
+     * stage wall (the skewed schedule interleaves the stages, so
+     * per-stage split would double-count the overlap). */
+    av1_bt_add(BT_DEBLOCK, av1_bt_now_us() - bt_db0, d->bt_sample);
+#endif
+    /* R26: the tail copy-backs -- the last two staged stripes (the
+     * loop's final LR filter is stripe ns-1; its own rows and
+     * stripe ns-2's land here, after every filter has read) */
+    if (lrRun) {
+        for (int k = ns - 2; k < ns; k++) {
+            if (k < 0) continue;
+            for (int p = 0; p < d->planes && p < 3; p++) {
+                if (no_lr || !fr->lr_type[p] || !d->lr_units[p]
+                    || !d->lrbuf[p])
+                    continue;
+                const int subY = p ? d->seq.subsampling_y : 0;
+                const int subX = p ? d->seq.subsampling_x : 0;
+                const int stride = p ? d->c_stride : d->y_stride;
+                const int planeH =
+                    (fr->frame_height + subY) >> subY;
+                const int pw = (fr->upscaled_width + subX) >> subX;
+                if (planeH < 1 || pw < 1) continue;
+                int ssY = (-8 + 64 * k) >> subY;
+                int seY = ssY + (64 >> subY) - 1;
+                int y0 = ssY > 0 ? ssY : 0;
+                int y1 = seY < planeH - 1 ? seY : planeH - 1;
+                if (ssY >= planeH || y0 > y1) continue;
+                for (int i = y0; i <= y1; i++)
+                    memcpy(d->cur[p] + (size_t)i * stride,
+                           d->lrbuf[p] + (size_t)i * stride,
+                           (size_t)pw);
+            }
+        }
+    }
+    /* the end-of-stage swap for the cdef-no-LR case (the whole-frame
+     * path's exact bookkeeping: pointer exchange + buf3 roles) */
+    if (cdefRun && !lrRun && d->cdef_p[0]) {
+        uint8_t *tmp = d->cur[0];
+        d->cur[0] = d->cdef_p[0];
+        d->cdef_p[0] = tmp;
+        if (d->planes > 1) {
+            tmp = d->cur[1]; d->cur[1] = d->cdef_p[1]; d->cdef_p[1] = tmp;
+            tmp = d->cur[2]; d->cur[2] = d->cdef_p[2]; d->cdef_p[2] = tmp;
+        }
+        if (d->buf3_on && d->cdef_b) {
+            av1_buf3_t *tb = d->cur_b;
+            d->cur_b = d->cdef_b;
+            d->cdef_b = tb;
+            av1_buf3_bind_cur(d);
+        }
+    }
+    __atomic_store_n(&n->filt_rows, n->filt_h, __ATOMIC_RELEASE);
+    av1ff_wake();
 }

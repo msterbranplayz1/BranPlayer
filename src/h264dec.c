@@ -120,7 +120,12 @@ static double ft_now_ms(void) {
 #define BR264_MAX_SPS   32
 #define BR264_MAX_PPS   256
 #define BR264_MAX_REF    16
-#define BR264_MAX_MBS    (128 * 128)      /* 2048x2048 cap */
+#define BR264_MAX_MBS    (256 * 160)      /* 4096x2560 cap (v1.0.6: the
+ * 4K round -- 128*128/2048x2048 refused 3840x2160 avc1 files at SPS
+ * parse and the open silently fell back to audio mode; the field
+ * repro: High profile L5.1 CABAC 3840x2160). The planes, the MB grid
+ * and the reorder slots all size from the SPS; the cap only bounds a
+ * corrupt-SPS worst case. */
 #define BR264_ROBUF      16              /* display-order reorder slots */
 
 /* -------------------------------------------------------------------------- */
@@ -1353,6 +1358,10 @@ static void ro_out_extent(h264dec_t *d, int *ow, int *oh) {
 /* -------------------------------------------------------------------------- */
 /*  SPS parse (7.3.2.1.1).  Returns 0 ok, -1 reject.                           */
 /* -------------------------------------------------------------------------- */
+static const char *g_br264_refusal = "";
+const char *h264_last_refusal(void) { return g_br264_refusal; }
+#define BR264_REFUSE(why) do { g_br264_refusal = (why); return -1; } while (0)
+
 static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
     br264_bs_t b;
     bs_init(&b, nal + 1, size - 1);   /* past NAL header */
@@ -1374,11 +1383,11 @@ static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
         profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
         profile == 135) {
         s.chroma_format_idc = (int)bs_ue(&b);
-        if (s.chroma_format_idc != 1) return -1;   /* 4:2:0 only */
-        if (s.chroma_format_idc == 3 && bs_u1(&b)) return -1;  /* sep planes */
-        if (bs_ue(&b)) return -1;                  /* bit_depth_luma > 8 */
-        if (bs_ue(&b)) return -1;                  /* bit_depth_chroma > 8 */
-        if (bs_u1(&b)) return -1;                  /* qp transform bypass */
+        if (s.chroma_format_idc != 1) BR264_REFUSE("chroma is not 4:2:0");   /* 4:2:0 only */
+        if (s.chroma_format_idc == 3 && bs_u1(&b)) BR264_REFUSE("separate colour planes");
+        if (bs_ue(&b)) BR264_REFUSE("bit depth is not 8");                  /* bit_depth_luma > 8 */
+        if (bs_ue(&b)) BR264_REFUSE("bit depth is not 8");                  /* bit_depth_chroma > 8 */
+        if (bs_u1(&b)) BR264_REFUSE("qp transform bypass");
         if (bs_u1(&b)) {                           /* scaling matrices */
             int cnt = (s.chroma_format_idc != 3) ? 8 : 12;
             for (int i = 0; i < cnt; i++) {
@@ -1416,10 +1425,10 @@ static int br264_parse_sps(h264dec_t *d, const uint8_t *nal, int size) {
     int w_mbs = (int)bs_ue(&b) + 1;
     int h_map = (int)bs_ue(&b) + 1;
     if (w_mbs < 1 || h_map < 1 || w_mbs * h_map > BR264_MAX_MBS)
-        return -1;
+        BR264_REFUSE("resolution exceeds the decoder cap");
 
     s.frame_mbs_only = bs_u1(&b);
-    if (!s.frame_mbs_only) return -1;      /* interlaced unsupported */
+    if (!s.frame_mbs_only) BR264_REFUSE("interlaced video");      /* interlaced unsupported */
     /* (mb_adaptive_frame_field_flag only when !frame_mbs_only) */
     s.direct_8x8_inference = bs_u1(&b);
     BRTR2("SPS profile=%d direct_8x8_inference=%d frame_mbs_only=%d\n",
@@ -12765,8 +12774,10 @@ h264dec_t *h264dec_create(const uint8_t *avcc_data, int avcc_size,
         d->ft_mx_ok = 1;
         d->ft_gen = 1;
     }
-    if (avcc_data && avcc_size >= 7)
+    if (avcc_data && avcc_size >= 7) {
+        g_br264_refusal = "";   /* fresh create: no stale reason */
         br264_parse_avcc(d, avcc_data, avcc_size);
+    }
     return d;
 }
 

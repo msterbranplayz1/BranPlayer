@@ -36,8 +36,22 @@ void av1_bt_reset(void) {
     __sync_synchronize();
 }
 int av1dec_ff_active(void) { return av1ff_enabled(); }
+/* r24 -- the wedge latch's player-facing pair.  ff_wedged(): the
+ * process-global latch (fresh decoders are sequential from the mark
+ * on); ff_owner(): THIS decoder is foundry-bound (the recovery's
+ * precondition -- such a decoder must be destroyed + recreated,
+ * never reused). */
+int av1dec_ff_wedged(void) { return av1ff_wedged(); }
+void av1dec_ff_wedge_mark(const char *who) { av1ff_wedge_mark(who); }
+const char *av1dec_ff_wedge_census(void)
+{ return av1ff_wedge_census_text(); }
+int av1dec_ff_owner(const av1dec_t *d) { return d && d->ff_owner; }
 #else
 int av1dec_ff_active(void) { return 0; }
+int av1dec_ff_wedged(void) { return 0; }
+void av1dec_ff_wedge_mark(const char *who) { (void)who; }
+const char *av1dec_ff_wedge_census(void) { return ""; }
+int av1dec_ff_owner(const av1dec_t *d) { (void)d; return 0; }
 #endif
 #ifdef _WIN32
 /* yield without pulling windows.h into every TU */
@@ -184,6 +198,99 @@ static uint64_t read_leb128(const uint8_t *data, int size, int *consumed) {
 /* ------------------------------------------------------------------ */
 #define EC_PROB_SHIFT 6
 #define EC_MIN_PROB   4
+
+#ifdef AV1_PRED_DUMP
+/* ------------------------------------------------------------------ */
+/* round-12 quiet TU collector (the fprintf forensics perturbed the   */
+/* scheduling under investigation; this collects per-TU pred/residual */
+/* hashes in memory and dumps them once at process exit). Env:        */
+/* AV1_QUIET_TULOG=1, AV1_QUIET_TULOG_OUT=<path>.                     */
+/* ------------------------------------------------------------------ */
+static struct { int x, y, w, h; unsigned long long rh, ph; } g_qt[80000];
+static volatile int g_qt_n;
+static struct { int x, y, w, h; unsigned long long oh; } g_qto[80000];
+static volatile int g_qto_n;
+void av1_qt_out_log(int x, int y, int w, int h, unsigned long long oh) {
+    int i = __sync_fetch_and_add(&g_qto_n, 1);
+    if (i < (int)(sizeof g_qto / sizeof g_qto[0])) {
+        g_qto[i].x = x; g_qto[i].y = y; g_qto[i].w = w; g_qto[i].h = h;
+        g_qto[i].oh = oh;
+    }
+}
+static struct { int x, y, w, h, mode, corner, gates, plane;
+                  short lv[8], av[8]; } g_qtp[80000];
+static volatile int g_qtp_n;
+void av1_qt_pred_log3(int x, int y, int w, int h, int plane, int mode,
+                      int corner, int gates, const short *lv,
+                      const short *av) {
+    int i = __sync_fetch_and_add(&g_qtp_n, 1);
+    if (i < (int)(sizeof g_qtp / sizeof g_qtp[0])) {
+        g_qtp[i].x = x; g_qtp[i].y = y; g_qtp[i].w = w; g_qtp[i].h = h;
+        g_qtp[i].mode = mode; g_qtp[i].corner = corner;
+        g_qtp[i].gates = gates; g_qtp[i].plane = plane;
+        for (int k = 0; k < 8; k++) {
+            g_qtp[i].lv[k] = lv[k]; g_qtp[i].av[k] = av[k];
+        }
+    }
+}
+void av1_qt_log(int x, int y, int w, int h,
+                unsigned long long rh, unsigned long long ph) {
+    int i = __sync_fetch_and_add(&g_qt_n, 1);
+    if (i < (int)(sizeof g_qt / sizeof g_qt[0])) {
+        g_qt[i].x = x; g_qt[i].y = y; g_qt[i].w = w; g_qt[i].h = h;
+        g_qt[i].rh = rh; g_qt[i].ph = ph;
+    }
+}
+__attribute__((destructor)) static void av1_qt_dump(void) {
+    if (!getenv("AV1_QUIET_TULOG")) return;
+    const char *out = getenv("AV1_QUIET_TULOG_OUT");
+    FILE *f = fopen(out ? out : "/tmp/qt_log.txt", "w");
+    if (!f) return;
+    int n = g_qt_n;
+    if (n > (int)(sizeof g_qt / sizeof g_qt[0]))
+        n = (int)(sizeof g_qt / sizeof g_qt[0]);
+    for (int i = 0; i < n; i++)
+        fprintf(f, "QT %d %d %d %d %016llx %016llx\n",
+                g_qt[i].x, g_qt[i].y, g_qt[i].w, g_qt[i].h,
+                g_qt[i].rh, g_qt[i].ph);
+    fclose(f);
+    {
+        char p2[512];
+        snprintf(p2, sizeof p2, "%s.pred", out ? out : "/tmp/qt_log.txt");
+        FILE *g = fopen(p2, "w");
+        if (g) {
+            int m = g_qtp_n;
+            if (m > (int)(sizeof g_qtp / sizeof g_qtp[0]))
+                m = (int)(sizeof g_qtp / sizeof g_qtp[0]);
+            for (int i = 0; i < m; i++) {
+                fprintf(g, "QP %d %d %d %d %d %d %d %d",
+                        g_qtp[i].x, g_qtp[i].y, g_qtp[i].w, g_qtp[i].h,
+                        g_qtp[i].plane, g_qtp[i].mode, g_qtp[i].corner,
+                        g_qtp[i].gates);
+                for (int k = 0; k < 8; k++) fprintf(g, " %d", g_qtp[i].lv[k]);
+                for (int k = 0; k < 8; k++) fprintf(g, " %d", g_qtp[i].av[k]);
+                fprintf(g, "\n");
+            }
+            {
+                char p3[512];
+                snprintf(p3, sizeof p3, "%s.out", out ? out : "/tmp/qt_log.txt");
+                FILE *h2 = fopen(p3, "w");
+                if (h2) {
+                    int m2 = g_qto_n;
+                    if (m2 > (int)(sizeof g_qto / sizeof g_qto[0]))
+                        m2 = (int)(sizeof g_qto / sizeof g_qto[0]);
+                    for (int i = 0; i < m2; i++)
+                        fprintf(h2, "QO %d %d %d %d %016llx\n",
+                                g_qto[i].x, g_qto[i].y, g_qto[i].w,
+                                g_qto[i].h, g_qto[i].oh);
+                    fclose(h2);
+                }
+            }
+            fclose(g);
+        }
+    }
+}
+#endif
 
 #ifdef AV1_BLKDBG
 int av1_msac_force_next = -1;   /* debug: next symbol forced to this value */
@@ -861,7 +968,98 @@ static int parse_sequence_header(av1dec_t *d, const uint8_t *data, int size) {
                "(player is 4:2:0 8-bit) -- refusing\n",
                s->bit_depth, s->subsampling_x, s->subsampling_y);
     }
+    /* DFD latch: the display-fit request becomes the pixel geometry
+     * when the stream is EXACTLY 2x the requested target in BOTH
+     * dimensions and the profile is DFD-safe. Superres would break
+     * the half-res assumption (the post-filter upscale). Screen-
+     * content tools are handled PER FRAME (the frame-header gate:
+     * such frames disarm for themselves; film never signals them).
+     * The latch runs on EVERY sequence-header parse (the av1C seed
+     * and the in-band header), so a seek-reset's re-seed re-arms it
+     * and a geometry change that no longer fits quietly disarms. */
+    if (d->fit_req
+        && s->max_frame_width == 2 * d->fit_w
+        && s->max_frame_height == 2 * d->fit_h
+        && !s->enable_superres
+        && !d->seq_unsupported) {
+        if (d->dfd_v4) {
+            if (!d->fit_out)
+                AV1LOG("  seq: DFD v4 armed %dx%d -> %dx%d "
+                       "(BRAN_DFDV4 pin: native-exact decode + the "
+                       "display fold; THE BIT-EXACT IDENTITY LANE -- "
+                       "the emitted frame is bit-exact fold(native "
+                       "decode), loop filters ON; the default since "
+                       "the fourteenth round is the folded v7 lane)\n",
+                       s->max_frame_width, s->max_frame_height,
+                       d->fit_w, d->fit_h);
+            d->fit_sh = 0;
+            d->fit_out = 1;
+        } else {
+            if (!d->fit_sh)
+                AV1LOG("  seq: DFD %s armed %dx%d -> %dx%d "
+                       "(decode at the monitor's own rate -- luma "
+                       "on the %dx%d fit grid, chroma at its coded "
+                       "%dx%d; ROUND 15: %s; ROUND 14: the chroma "
+                       "chain is EXACT (the CfL co-site walk reads "
+                       "the true native box sums through the fold-"
+                       "residue plane; the extent clamps repaired) "
+                       "-- the keyframe sits at the loop-filter "
+                       "delta of the native fold (U/V MAD 0.06, was "
+                       "3.5/2.3), zero TU-level divergences; the "
+                       "luma LF is skipped (BRAN_V7CLF=1 restores "
+                       "the chroma filters); BRAN_DFDV4=1 pins the "
+                       "bit-exact identity lane)\n",
+                       d->dfd_v10 ? "v10" : "v7",
+                       s->max_frame_width, s->max_frame_height,
+                       d->fit_w, d->fit_h,
+                       d->fit_w, d->fit_h,
+                       (s->max_frame_width + 1) / 2,
+                       (s->max_frame_height + 1) / 2,
+                       d->dfd_v10
+                       ? "the EXACT-INTER tier -- the luma refs "
+                         "are the FULL NATIVE reconstruction and "
+                         "the luma MC runs the native kernels, so "
+                         "the inter recon is the exact fold of the "
+                         "native recon and the folded-MC tier is "
+                         "gone (BRAN_DFDV10=1 pin / the adaptive "
+                         "arm)"
+                       : "the folded inter tier (documented, "
+                         "achromatic)");
+            d->fit_sh = 1;
+            d->fit_out = 0;
+        }
+    } else {
+        d->fit_sh = 0;
+        d->fit_out = 0;
+    }
     return 0;
+}
+
+/* DFD latch refresh: the latch is a PURE FUNCTION of the request +
+ * the parsed sequence header. The intrabc per-frame gate below only
+ * CLEARS fit_sh for that one frame -- the documented "the next frame
+ * re-arms" needs this refresh at the top of every frame-header
+ * parse (the old code never re-armed: one intrabc frame pinned the
+ * whole session native until the next in-band sequence header or a
+ * seek's set_fit re-arm, silently dropping the DFD lane forever).
+ * Also called by av1dec_set_fit for its immediate-latch form.
+ * DFD v4: the same eligibility arms fit_out instead (fit_sh stays 0
+ * -- the pixel domain stays native; only the emit folds). */
+static void av1dfd_latch_refresh(av1dec_t *d) {
+    if (!d->fit_req) { d->fit_sh = 0; d->fit_out = 0; return; }
+    av1_seq_t *s = &d->seq;
+    int canon = (d->have_seq
+                 && s->max_frame_width == 2 * d->fit_w
+                 && s->max_frame_height == 2 * d->fit_h
+                 && !s->enable_superres
+                 && !d->seq_unsupported) ? 1 : 0;
+    if (d->dfd_v4) {
+        d->fit_sh = 0;
+        d->fit_out = canon;
+    } else {
+        d->fit_sh = canon;
+        d->fit_out = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1300,9 +1498,14 @@ static int lr_units_frame_init(av1dec_t *d) {
         }
         int subX = p ? d->seq.subsampling_x : 0;
         int subY = p ? d->seq.subsampling_y : 0;
-        int unitSize = f->lr_size[p];
-        int planeW = (f->upscaled_width + subX) >> subX;
-        int planeH = (f->frame_height + subY) >> subY;
+        /* DFD v6: the per-plane fold shift -- the luma unit grid
+         * tiles the FIT plane (units halve with it); the chroma grid
+         * is native (av1_pfit == 0 for chroma under v6). */
+        int unitSize = f->lr_size[p] >> av1_pfit(d, p);
+        int planeW =
+            (f->upscaled_width + subX) >> (subX + av1_pfit(d, p));
+        int planeH =
+            (f->frame_height + subY) >> (subY + av1_pfit(d, p));
         int rows = (planeH + (unitSize >> 1)) / unitSize;
         int cols = (planeW + (unitSize >> 1)) / unitSize;
         if (rows < 1) rows = 1;
@@ -1746,6 +1949,11 @@ static int parse_frame_header(av1dec_t *d, const uint8_t *data, int size,
     if (!d->have_seq) return -1;
     bs_t bs; bs_init(&bs, data, size);
 
+    /* DFD: re-arm the latch for THIS frame (the intrabc gate below
+     * clears it per frame; the refresh keeps the disarm scoped to
+     * exactly the frames that need it). */
+    av1dfd_latch_refresh(d);
+
     f->FrameIsIntra = 0;
     f->allow_intrabc = 0;
 
@@ -1780,6 +1988,25 @@ static int parse_frame_header(av1dec_t *d, const uint8_t *data, int size,
         f->frame_type = bs_get(&bs, 2);
         f->FrameIsIntra = (f->frame_type == AV1_INTRA_ONLY_FRAME ||
                            f->frame_type == AV1_KEY_FRAME);
+        /* DFD v10 (the fifteenth round): THE ADAPTIVE ARM'S FLIP
+         * POINT. The player's headroom test calls
+         * av1dec_arm_v10_key() once it has measured the folded
+         * lane's sustained decode wall; the flip happens HERE --
+         * at the FIRST KEY FRAME HEADER after the arm -- because a
+         * keyframe refreshes ALL 8 slots, so the geometry
+         * transition (fit-luma triples -> native-luma triples) is
+         * clean: the keyframe's own decode is intra (identical
+         * under v10), its refresh builds the native triples, and
+         * every following inter frame reads them at the native
+         * geometry. Flipping anywhere else would hand the native
+         * MC a fit-shaped reference (the geometry-smear class). */
+        if (d->v10_arm_pending && f->frame_type == AV1_KEY_FRAME) {
+            d->v10_arm_pending = 0;
+            if (!d->dfd_v10) {
+                av1dec_set_v10(d, 1);
+                d->v10_adaptive = 1;   /* the banner names it */
+            }
+        }
         f->show_frame = bs_get1(&bs);
         if (f->show_frame && s->decoder_model_info_present &&
             !s->equal_picture_interval) {
@@ -1879,6 +2106,28 @@ static int parse_frame_header(av1dec_t *d, const uint8_t *data, int size,
         if (f->allow_screen_content_tools &&
             f->upscaled_width == f->frame_width) {
             f->allow_intrabc = bs_get1(&bs);
+        }
+        /* DFD PER-FRAME GATE: an intrabc frame reads the CURRENT
+         * frame as its reference (refIdx -1, full-res coordinates) --
+         * outside the half-res pixel lane. Encoders commonly leave
+         * allow_screen_content_tools PERMITTED on refresh frames
+         * without ever USING intrabc, so the gate keys on actual
+         * intrabc use only. This frame allocates native and decodes
+         * against the (half-res) references through the engine's own
+         * scaled-reference MC (spec 7.11.3.3, valid for any mixed
+         * ref geometry); the next frame re-arms (the foundry re-
+         * mirrors the coordinator's latch at every chain step).
+         * Film content never signals intrabc; this is the safety net.
+         */
+        if (d->fit_sh && f->allow_intrabc) {
+            d->fit_sh = 0;
+            AV1LOG("  DFD: frame %d uses intrabc -- pixel lane falls "
+                   "back to native for this frame\n",
+                   d->frame_counter);
+            /* DFD v4 note: fit_out stays armed (the pixel domain is
+             * native already; intrabc decodes natively and the emit
+             * fold is geometry-blind). This gate only exists for the
+             * half-res lanes (fit_sh). */
         }
     } else {
         if (!s->enable_order_hint) {
@@ -2278,26 +2527,57 @@ static size_t buf3_bytes_of(int bufW, int bufH) {
     return (size_t)bufW * (size_t)bufH
          + 2 * (size_t)(bufW / 2) * (size_t)(bufH / 2) + 3 * 64;
 }
+/* DFD v6 (cfull): chroma planes at the LUMA dims -- the v6 lane's
+ * slot/cur triples carry CODED chroma (== fit luma size under the
+ * exact-2:1 arm). Same +64 tail-pad contract. */
+static size_t buf3_bytes_cf(int bufW, int bufH) {
+    return 3 * (size_t)bufW * (size_t)bufH + 3 * 64;
+}
+/* the triple's own accounting size (set at alloc; the release/pool
+ * paths used to recompute from (y_stride, buf_h), which is wrong
+ * for a cfull triple -- it would under-count by a whole chroma
+ * plane). */
+static size_t buf3_bytes(const av1_buf3_t *b) {
+    return b->c_h >= b->buf_h ? buf3_bytes_cf(b->y_stride, b->buf_h)
+                              : buf3_bytes_of(b->y_stride, b->buf_h);
+}
+static av1_buf3_t *av1_buf3_alloc_nz(int bufW, int bufH);
+static av1_buf3_t *av1_buf3_alloc_sh(int bufW, int bufH, int cfull);
 static av1_buf3_t *av1_buf3_alloc(int bufW, int bufH) {
+    return av1_buf3_alloc_sh(bufW, bufH, 0);
+}
+/* DFD v6: the chroma-full (cfull) shape -- chroma planes at the
+ * luma dims. Kept out of the pool-mixing danger by the capacity
+ * test in av1_buf3_acquire (a cfull decoder never receives a
+ * half-chroma triple). */
+static av1_buf3_t *av1_buf3_alloc_cf(int bufW, int bufH) {
+    return av1_buf3_alloc_sh(bufW, bufH, 1);
+}
+static av1_buf3_t *av1_buf3_alloc_sh(int bufW, int bufH, int cfull) {
     __sync_fetch_and_add(&g_buf3_allocs, 1);   /* census */
     av1_buf3_t *b = (av1_buf3_t *)calloc(1, sizeof *b);
     if (!b) return NULL;
+    size_t cb = cfull ? (size_t)bufW * bufH + 64
+                      : (size_t)(bufW / 2) * (bufH / 2) + 64;
     /* +64 tail pad: the AVX2/SSE2 MC horizontal kernel may overread
      * up to ~16 bytes past the last column of the last row (same
      * contract as the legacy cur/ref allocations). */
     b->p[0] = (uint8_t *)calloc(1, (size_t)bufW * bufH + 64);
-    b->p[1] = (uint8_t *)calloc(1, (size_t)(bufW / 2) * (bufH / 2) + 64);
-    b->p[2] = (uint8_t *)calloc(1, (size_t)(bufW / 2) * (bufH / 2) + 64);
+    b->p[1] = (uint8_t *)calloc(1, cb);
+    b->p[2] = (uint8_t *)calloc(1, cb);
     if (!b->p[0] || !b->p[1] || !b->p[2]) {
         free(b->p[0]); free(b->p[1]); free(b->p[2]); free(b);
         return NULL;
     }
     __sync_fetch_and_add(&g_buf3_live_n, 1);
-    __sync_fetch_and_add(&g_buf3_live_bytes,
-                         (long)buf3_bytes_of(bufW, bufH));
+    __sync_fetch_and_add(
+        &g_buf3_live_bytes,
+        (long)(cfull ? buf3_bytes_cf(bufW, bufH)
+                     : buf3_bytes_of(bufW, bufH)));
     b->y_stride = bufW;
-    b->c_stride = bufW / 2;
+    b->c_stride = cfull ? bufW : bufW / 2;
     b->buf_h = bufH;
+    b->c_h = cfull ? bufH : bufH / 2;
     __atomic_store_n(&b->rc, 1, __ATOMIC_RELAXED);
 #ifdef BRAN_BUF3_AUDIT
     b->aud_state = 1;
@@ -2308,14 +2588,53 @@ static av1_buf3_t *av1_buf3_alloc(int bufW, int bufH) {
     return b;
 }
 
+/* DFD v3: the NON-ZEROING alloc for the DIRECT-SLOT triple. The
+ * direct slot's planes are fully written by the strip writers (every
+ * in-frame sample of every row; the SB-aligned pad rows/cols are
+ * never read -- the MC clamps to the ref dims), so the 12.4MB-per-
+ * triple page-zeroing that the calloc contract needs for never-
+ * valid slots was pure churn on the per-sub alloc path (~5-8% of
+ * the 4K decode). Pool-aware like the plain alloc. */
+static av1_buf3_t *av1_buf3_alloc_nz(int bufW, int bufH) {
+    __sync_fetch_and_add(&g_buf3_allocs, 1);   /* census */
+    av1_buf3_t *b = (av1_buf3_t *)calloc(1, sizeof *b);
+    if (!b) return NULL;
+    b->p[0] = (uint8_t *)malloc((size_t)bufW * bufH + 64);
+    b->p[1] = (uint8_t *)malloc((size_t)(bufW / 2) * (bufH / 2) + 64);
+    b->p[2] = (uint8_t *)malloc((size_t)(bufW / 2) * (bufH / 2) + 64);
+    if (!b->p[0] || !b->p[1] || !b->p[2]) {
+        free(b->p[0]); free(b->p[1]); free(b->p[2]); free(b);
+        return NULL;
+    }
+    __sync_fetch_and_add(&g_buf3_live_n, 1);
+    __sync_fetch_and_add(&g_buf3_live_bytes,
+                         (long)buf3_bytes_of(bufW, bufH));
+    b->y_stride = bufW;
+    b->c_stride = bufW / 2;
+    b->buf_h = bufH;
+    b->c_h = bufH / 2;
+    __atomic_store_n(&b->rc, 1, __ATOMIC_RELAXED);
+    return b;
+}
+
 av1_buf3_t *av1_buf3_acquire(av1dec_t *d, int bufW, int bufH) {
     av1dec_t *P = av1_buf3_pool_of(d);
+    /* DFD v6: a cfull decoder (chroma at the luma dims) must never
+     * receive a half-chroma triple -- its native-chroma writes would
+     * run past the chroma plane. The capacity test uses the triple's
+     * own c_stride/c_h (the stored shape), so the two shapes may
+     * share one pool safely: half decoders can reuse cfull triples
+     * (strictly more capacity), never the reverse. */
+    int cf = (d->fit_sh && d->dfd_v6 && !d->dfd_v3) ? 1 : 0;
+    int want_cs = cf ? bufW : bufW / 2;
+    int want_ch = cf ? bufH : bufH / 2;
     /* LIFO scan: the most recently released triple is the hottest in
      * cache and the most likely to fit the current geometry. */
     av1_buf3_pool_lock_take();
     for (int i = P->bufpool_n - 1; i >= 0; i--) {
         av1_buf3_t *b = P->bufpool[i];
-        if (b->y_stride >= bufW && b->buf_h >= bufH) {
+        if (b->y_stride >= bufW && b->buf_h >= bufH
+            && b->c_stride >= want_cs && b->c_h >= want_ch) {
 #ifdef BRAN_BUF3_AUDIT
             if (b->aud_state != 2) {
                 av1_buf3_pool_lock_give();
@@ -2330,7 +2649,7 @@ av1_buf3_t *av1_buf3_acquire(av1dec_t *d, int bufW, int bufH) {
                 __builtin_trap();
             }
 #endif
-            P->bufpool_idle_bytes -= buf3_bytes_of(b->y_stride, b->buf_h);
+            P->bufpool_idle_bytes -= buf3_bytes(b);
             P->bufpool[i] = P->bufpool[--P->bufpool_n];
             av1_buf3_pool_lock_give();
             __sync_fetch_and_add(&g_buf3_pool_hits, 1);  
@@ -2343,20 +2662,29 @@ av1_buf3_t *av1_buf3_acquire(av1dec_t *d, int bufW, int bufH) {
         }
     }
     av1_buf3_pool_lock_give();
-    return av1_buf3_alloc(bufW, bufH);
+    return cf ? av1_buf3_alloc_cf(bufW, bufH)
+              : av1_buf3_alloc(bufW, bufH);
 }
 
 /* Exact-stride acquire for the CDEF scratch: cdef_copy_run/cdef_block
  * lay g_cdef out at d->y_stride, so a triple with a LARGER stride
  * would put the bytes at different offsets and the raw-pointer swap
  * (cur <-> g_cdef) would hand d->cur a wrong-stride image. Stride must
- * match exactly; buf_h may exceed (capacity only). */
+ * match exactly; buf_h may exceed (capacity only).
+ * DFD v6: the scratch must ALSO carry the decoder's chroma shape
+ * (cfull under v6 -- the chroma CDEF runs on the native-sized
+ * chroma plane, whose stride is d->y_stride itself), so the scan
+ * requires the chroma capacity, not just the luma stride. */
 av1_buf3_t *av1_buf3_acquire_exact(av1dec_t *d, int bufW, int bufH) {
     av1dec_t *P = av1_buf3_pool_of(d);
+    int cf = (d->fit_sh && d->dfd_v6 && !d->dfd_v3) ? 1 : 0;
+    int want_cs = cf ? bufW : bufW / 2;
+    int want_ch = cf ? bufH : bufH / 2;
     av1_buf3_pool_lock_take();
     for (int i = P->bufpool_n - 1; i >= 0; i--) {
         av1_buf3_t *b = P->bufpool[i];
-        if (b->y_stride == bufW && b->buf_h >= bufH) {
+        if (b->y_stride == bufW && b->buf_h >= bufH
+            && b->c_stride >= want_cs && b->c_h >= want_ch) {
 #ifdef BRAN_BUF3_AUDIT
             if (b->aud_state != 2 || b->rc != 0) {
                 av1_buf3_pool_lock_give();
@@ -2376,7 +2704,38 @@ av1_buf3_t *av1_buf3_acquire_exact(av1dec_t *d, int bufW, int bufH) {
         }
     }
     av1_buf3_pool_lock_give();
-    return av1_buf3_alloc(bufW, bufH);
+    return cf ? av1_buf3_alloc_cf(bufW, bufH)
+              : av1_buf3_alloc(bufW, bufH);
+}
+
+/* THE PACK-DOWN'S ALLOC HALF (the sixteenth round): the NON-ZEROING
+ * pooled acquire for the v3/v10 native refresh triples. The slot
+ * stores write EVERY row of every plane (the rebuild's memcpy loops
+ * cover the full P x Q extent; the maps-absent fallback memsets 128
+ * over the same extent), so the 12.4MB page-zeroing of the plain
+ * calloc path was pure churn on every frame's rebuild -- and with
+ * the pack-down releasing the triple at each node's READY (instead
+ * of caching it on the instance), the rebuild now runs on EVERY
+ * frame: take from the pool first (a released refresh triple or any
+ * fitting entry), else malloc without zeroing. */
+static av1_buf3_t *av1_buf3_acquire_nz(av1dec_t *d, int bufW, int bufH) {
+    av1dec_t *P = av1_buf3_pool_of(d);
+    int want_cs = bufW / 2, want_ch = bufH / 2;
+    av1_buf3_pool_lock_take();
+    for (int i = P->bufpool_n - 1; i >= 0; i--) {
+        av1_buf3_t *b = P->bufpool[i];
+        if (b->y_stride >= bufW && b->buf_h >= bufH
+            && b->c_stride >= want_cs && b->c_h >= want_ch) {
+            P->bufpool_idle_bytes -= buf3_bytes(b);
+            P->bufpool[i] = P->bufpool[--P->bufpool_n];
+            av1_buf3_pool_lock_give();
+            __sync_fetch_and_add(&g_buf3_pool_hits, 1);
+            __atomic_store_n(&b->rc, 1, __ATOMIC_RELAXED);
+            return b;
+        }
+    }
+    av1_buf3_pool_lock_give();
+    return av1_buf3_alloc_nz(bufW, bufH);
 }
 
 #ifdef BRAN_BUF3_AUDIT
@@ -2430,18 +2789,22 @@ void av1_buf3_release(av1dec_t *d, av1_buf3_t *b) {
             __builtin_trap();
         }
 #endif
-    /* byte-capped LIFO (idle bytes <= ~12MB or 3 entries,
+    /* byte-capped LIFO (idle bytes <= ~40MB or 8 entries,
      * whichever first): the old count-only cap (24) could retain
      * 24 x 12.4MB = 288MB of idle triples at 4K after flush-seeks,
      * and the release-vs-acquire drift slowly grew the idle set over
      * minutes (the "RAM goes up and never comes down" creep). Live
-     * triples bypass this cap; only the idle list is bounded. */
+     * triples bypass this cap; only the idle list is bounded. THE
+     * PACK-DOWN ROUND: 64 -> 40MB -- the v10 refresh triples now
+     * recycle through this pool EVERY frame (the READY-transition
+     * release), and the r16 probe measured the working rotation at
+     * 2-3 native triples; 40MB holds that with margin. */
     if (P->bufpool_n < AV1_BUFPOOL_MAX
         && (P->bufpool_n < 8
-            || P->bufpool_idle_bytes + buf3_bytes_of(b->y_stride, b->buf_h)
-                   <= (size_t)64 << 20)) {
+            || P->bufpool_idle_bytes + buf3_bytes(b)
+                   <= (size_t)40 << 20)) {
         P->bufpool[P->bufpool_n++] = b;
-        P->bufpool_idle_bytes += buf3_bytes_of(b->y_stride, b->buf_h);
+        P->bufpool_idle_bytes += buf3_bytes(b);
         pooled = 1;
     }
     av1_buf3_pool_lock_give();
@@ -2457,8 +2820,7 @@ void av1_buf3_release(av1dec_t *d, av1_buf3_t *b) {
         __sync_fetch_and_add(&g_buf3_live_n, -1);
         __sync_fetch_and_add(
             &g_buf3_live_bytes,
-            -(long)buf3_bytes_of(b->y_stride,
-                                 b->buf_h));
+            -(long)buf3_bytes(b));
         free(b->p[0]); free(b->p[1]); free(b->p[2]); free(b);
     }
 }
@@ -2520,14 +2882,42 @@ static int av1_buf3_detach_cur(av1dec_t *d, int bufW, int bufH) {
 
 static int av1_alloc_mi_grid(av1dec_t *d, int miCols, int miRows,
                              int miStride);
+static void av1dfd_shadows_ensure(av1dec_t *d, int miCols, int miRows);
+/* the pack-down's map pool (the sixteenth round; the implementation
+ * block sits after the grid pool below) */
+static int ff_ecmap_pool_take(av1dec_t *d, int mi_w, int mi_h,
+                              int subx, int suby, int want_qres);
+static void ff_ecmap_pool_give(av1dec_t *d, int allow_pool);
+static volatile long g_ecmaps_live_n, g_ecmaps_live_bytes;
+static volatile long g_ecmap_pool_hits, g_ecmap_allocs;
 static int av1_alloc_frame(av1dec_t *d, int w, int h) {
     if (w <= 0 || h <= 0) return -1;
     int sb = 128;
-    int bufW = (w + sb - 1) & ~(sb - 1);
-    int bufH = (h + sb - 1) & ~(sb - 1);
+    /* DFD: the PIXEL domain runs at half resolution (planes, buf
+     * geometry, d->w/d->h -- everything downstream indexes off these)
+     * while the mi grid stays at the FULL coded size (the symbol
+     * domain is untouched: mi_cols/mi_rows/above-left contexts/
+     * mfmv all keep full-res units). */
+    int pw = d->fit_sh ? (w >> 1) : w;
+    int ph = d->fit_sh ? (h >> 1) : h;
+    int bufW = (pw + sb - 1) & ~(sb - 1);
+    int bufH = (ph + sb - 1) & ~(sb - 1);
     int miCols = 2 * ((w + 7) >> 3);
     int miRows = 2 * ((h + 7) >> 3);
     int miStride = (miCols + 64) & ~7;
+
+    /* DFD v9: the residue plane's PER-FRAME zeroing (the sync
+     * lane's once-per-frame site -- av1_alloc_frame runs on every
+     * frame header and early-returns below when the geometry is
+     * unchanged, so the reset must precede the early return; the
+     * foundry's twin site is av1ff_alloc_meta). 0 == "no residue"
+     * is the inter cells' neutral: the folded-MC tier carries no
+     * quad sums, and a stale intra-frame residue at an inter cell
+     * would corrupt the CfL input worse than nothing. ~2MB at
+     * 1080p fit, ~0.1ms. */
+    if (d->ec_qres)
+        memset(d->ec_qres, 0,
+               (size_t)d->ec_qres_stride * (size_t)d->ec_qres_h);
 
     if (d->buf3_on) {
         if (av1_buf3_detach_cur(d, bufW, bufH) != 0) return -1;
@@ -2535,7 +2925,7 @@ static int av1_alloc_frame(av1dec_t *d, int w, int h) {
             miStride <= d->mi.mi_stride &&
             miRows <= d->mi_buf_rows && d->mi.ymodes) {
             /* existing allocation is large enough */
-            d->w = w; d->h = h; d->upscaled_w = w;
+            d->w = pw; d->h = ph; d->upscaled_w = pw;
             d->mi.mi_cols = miCols; d->mi.mi_rows = miRows;
             return 0;
         }
@@ -2544,7 +2934,7 @@ static int av1_alloc_frame(av1dec_t *d, int w, int h) {
         d->cur[0] && miStride <= d->mi.mi_stride &&
         miRows <= d->mi_buf_rows && d->mi.ymodes) {
         /* existing allocation is large enough */
-        d->w = w; d->h = h; d->upscaled_w = w;
+        d->w = pw; d->h = ph; d->upscaled_w = pw;
         d->mi.mi_cols = miCols; d->mi.mi_rows = miRows;
         return 0;
     }
@@ -2557,8 +2947,15 @@ static int av1_alloc_frame(av1dec_t *d, int w, int h) {
          * geometry mismatch here can only mean allocation failure. */
         if (d->y_stride < bufW || d->buf_h < bufH) return -1;
     } else {
+    /* DFD v6: the chroma planes stay at their CODED size (== the
+     * pixel-domain luma dims under the exact-2:1 arm; see the
+     * av1_chroma_stride_of helper) -- the chroma decode is NATIVE
+     * in the v6 lane. */
+    int cs6 = av1_chroma_stride_of(d, bufW);
+    int ch6 = (d->fit_sh && d->dfd_v6 && !d->dfd_v3) ? bufH
+                                                     : bufH / 2;
     int ysize = bufW * bufH + 64;
-    int csize = (bufW / 2) * (bufH / 2) + 64;
+    int csize = cs6 * ch6 + 64;
     uint8_t *y = (uint8_t *)calloc(1, ysize);
     uint8_t *cb = (uint8_t *)calloc(1, csize);
     uint8_t *cr = (uint8_t *)calloc(1, csize);
@@ -2569,10 +2966,50 @@ static int av1_alloc_frame(av1dec_t *d, int w, int h) {
     free(d->cur[0]); free(d->cur[1]); free(d->cur[2]);
     d->cur[0] = y; d->cur[1] = cb; d->cur[2] = cr;
     d->y_stride = bufW;
-    d->c_stride = bufW / 2;
+    d->c_stride = cs6;
     d->buf_h = bufH;
     }
-    d->w = w; d->h = h; d->upscaled_w = w;
+    d->w = pw; d->h = ph; d->upscaled_w = pw;
+
+    /* DFD exact-edge cache, part 2: the ODD-ROW SHADOW + the
+     * ODD-COL SHADOW (see the ec_shadow/ec_colsh field blocks in
+     * av1_internal.h): the row half is full plane width, one row
+     * per ODD native row (shadow row (2k-1)>>1 = k-1); the col
+     * half is full plane height, one col per ODD native col at
+     * EVERY native row (shadow col (2k-1)>>1 = k-1). Allocated
+     * when the DFD lane is armed, grown with the planes, freed at
+     * destroy; the +64 tail pad mirrors the plane buffers.
+     *
+     * THE TWELFTH-ROUND FIX (the real DisplayFit round): the old
+     * `d->fit_sh && d->have_seq` gate never allocated the shadows
+     * on FOUNDRY FRAME INSTANCES -- the chain installs the parsed
+     * sequence state onto an instance (av1ff node spawn) without
+     * ever running its sequence-header parse, so have_seq stays 0
+     * while fit_sh (latched from the inherited request at the
+     * frame-header refresh) is 1. Every intra edge gather then
+     * fell to the LEGACY half-plane fallback (the folded plane's
+     * replicated samples instead of the exact native odd rows --
+     * av1_pred.c's exact branches test ec_shadow/ec_colsh for
+     * NULL), a +-1-2 edge approximation per block that the causal
+     * intra chain amplifies into an ~18-MAD luma wash (measured:
+     * the parallel lane's whole-frame deviation vs its own serial
+     * run, 26,819/27,290 TUs; the chroma CfL walk reads that wash
+     * and the reference chain compounds it into the deep-GOP
+     * drift the eleventh round gated as the folded-lane "CfL
+     * coupling"). The serial path always had the shadows
+     * (have_seq set by its own seq parse), which is why the
+     * single-threaded fit lane measured bit-exact while every
+     * foundry lane "compounded": THE EXACT-EDGE MACHINE NEVER RAN
+     * IN PARALLEL. The dims derive from the mi grid (native mi
+     * units even under the fit lane -- av1_alloc_frame's miCols/
+     * miRows arguments), not from the seq struct, so have_seq is
+     * not needed here; miCols/miRows > 0 at every call site
+     * (av1_alloc_frame runs after the frame-header geometry
+     * latches). */
+    /* exact-edge shadows (the shared helper; see the twelfth-round
+     * note above -- the foundry's av1ff_alloc_meta calls the same
+     * helper so the parallel lane's instances get the buffers too) */
+    av1dfd_shadows_ensure(d, miCols, miRows);
 
     /* MI grid arrays */
     return av1_alloc_mi_grid(d, miCols, miRows, miStride);
@@ -2772,17 +3209,176 @@ void av1ff_saved_scratch_bind(av1dec_t *inst) {
  * 16 instances each pinned a cur triple at chain time, the pool cap
  * (24) was exceeded by curs + refs, and every frame past the cap
  * malloc'd/freed a fresh 3.2MB triple (2.4M soft faults/session). */
+/* ---- DFD exact-edge shadows: shared allocation helper --------------
+ * (the odd-row shadow + the odd-col shadow + the v3 even-row plane;
+ * see the ec_shadow field block in av1_internal.h). Called from BOTH
+ * geometry paths: av1_alloc_frame (the sync lane) AND
+ * av1ff_alloc_meta (the foundry instances -- THE TWELFTH-ROUND FIX:
+ * the parallel lane never ran av1_alloc_frame, so the instance's
+ * shadows stayed NULL and every intra edge gather fell to the LEGACY
+ * half-plane fallback -- the +-1-2 edge approximation whose causal
+ * chain amplification was the whole "folded lane compounds chroma"
+ * saga; see the long note in av1_alloc_frame). */
+static void av1dfd_shadows_ensure(av1dec_t *d, int miCols, int miRows) {
+    if (!d->fit_sh) return;
+    int subx = d->seq.subsampling_x;
+    int suby = d->seq.subsampling_y;
+    int mi_w = miCols * AV1_MI_SIZE;
+    int mi_h = miRows * AV1_MI_SIZE;
+    /* THE PACK-DOWN (the sixteenth round): try the exact-geometry
+     * pool FIRST -- the serial chain's next frame takes the family
+     * the previous frame gave at its READY. A hit rebinds every
+     * pointer/stride at the SAME geometry (no realloc, no 128-fill
+     * -- the stale-data contract the instance-retain path already
+     * carried; ec_qres is re-zeroed per frame below/at the callers). */
+    if (ff_ecmap_pool_take(d, mi_w, mi_h, subx, suby,
+                           (d->dfd_v6 && !d->dfd_v3) ? 1 : 0))
+        return;
+    size_t bytes_before = d->ecmaps_bytes;
+    {
+        int pwids[3], phs[3];
+        pwids[0] = mi_w;
+        phs[0] = (mi_h + 1) >> 1;
+        pwids[1] = pwids[2] = mi_w >> subx;
+        phs[1] = phs[2] = ((mi_h >> 1) + 1) >> 1;
+        for (int p = 0; p < 3; p++) {
+            size_t need = (size_t)pwids[p] * phs[p] + 64;
+            if (!d->ec_shadow[p] || d->ec_sstride[p] < pwids[p] ||
+                d->ec_sh < phs[p]) {
+                uint8_t *nb = (uint8_t *)realloc(d->ec_shadow[p], need);
+                if (nb) {
+                    memset(nb, 128, need);
+                    d->ecmaps_bytes += need - d->ec_shadow_ab[p];
+                    d->ec_shadow[p] = nb;
+                    d->ec_sstride[p] = pwids[p];
+                    d->ec_shadow_ab[p] = need;
+                }
+            }
+        }
+        if (d->ec_shadow[0]) d->ec_sh = phs[0];
+    }
+    {
+        int cw[3], chh[3];
+        cw[0] = mi_w >> 1;
+        chh[0] = mi_h;
+        cw[1] = cw[2] = (mi_w >> subx) >> 1;
+        chh[1] = chh[2] = mi_h >> suby;
+        for (int p = 0; p < 3; p++) {
+            size_t need = (size_t)cw[p] * chh[p] + 64;
+            if (!d->ec_colsh[p] || d->ec_csstride[p] < cw[p]) {
+                uint8_t *nb = (uint8_t *)realloc(d->ec_colsh[p], need);
+                if (nb) {
+                    memset(nb, 128, need);
+                    d->ecmaps_bytes += need - d->ec_colsh_ab[p];
+                    d->ec_colsh[p] = nb;
+                    d->ec_csstride[p] = cw[p];
+                    d->ec_colsh_ab[p] = need;
+                }
+            }
+        }
+    }
+    {
+        int rw[3], rh[3];
+        rw[0] = mi_w;
+        rh[0] = (mi_h + 1) >> 1;
+        rw[1] = rw[2] = mi_w >> subx;
+        rh[1] = rh[2] = ((mi_h >> suby) + 1) >> 1;
+        for (int p = 0; p < 3; p++) {
+            size_t need = (size_t)rw[p] * rh[p] + 64;
+            if (!d->ec_row2[p] || d->ec_r2stride[p] < rw[p]) {
+                uint8_t *nb = (uint8_t *)realloc(d->ec_row2[p], need);
+                if (nb) {
+                    memset(nb, 128, need);
+                    d->ecmaps_bytes += need - d->ec_row2_ab[p];
+                    d->ec_row2[p] = nb;
+                    d->ec_r2stride[p] = rw[p];
+                    d->ec_row2_ab[p] = need;
+                }
+            }
+        }
+    }
+    /* DFD v9 (the fourteenth round): the CFL-EXACT RESIDUE plane
+     * (see the ec_qres field block in av1_internal.h). Luma only,
+     * one int8 per FIT cell; armed iff the v6/v7 geometry is (the
+     * co-site CfL walk is the only reader -- the v2/v3/v4 lanes
+     * never allocate it, so their bytes cannot move). Fresh
+     * allocations are ZEROED (0 == "no residue" -- the inter
+     * cells' neutral), never the shadows' 128 fill. The per-FRAME
+     * zeroing lives at the two per-frame geometry sites
+     * (av1_alloc_frame / av1ff_alloc_meta), NOT here: this helper
+     * runs on growth only in the sync lane. */
+    if (d->dfd_v6 && !d->dfd_v3) {
+        /* THE GEOMETRY LESSON (the ASAN catch): edge TUs legally
+         * extend past the frame's bottom/right into the PLANE's
+         * 128-padded slack (the value fold-store writes there
+         * harmlessly -- bufW/bufH are sb-aligned). The residue
+         * plane must carry the SAME slack: sized to the padded fit
+         * geometry (round_up(mi/2, 128)), not the bare frame dims,
+         * or the AVX2 twin's 16-byte residue stores at the last
+         * edge-TU row run past the allocation (the 120-frame
+         * teardown's "double free or corruption (out)"). */
+        int qw = ((mi_w >> 1) + 127) & ~127;
+        int qh = (((mi_h + 1) >> 1) + 127) & ~127;
+        size_t need = (size_t)qw * qh + 64;
+        if (!d->ec_qres || d->ec_qres_stride < qw || d->ec_qres_h < qh) {
+            int8_t *nb = (int8_t *)realloc(d->ec_qres, need);
+            if (nb) {
+                memset(nb, 0, need);
+                d->ecmaps_bytes += need - d->ec_qres_ab;
+                d->ec_qres = nb;
+                d->ec_qres_stride = qw;
+                d->ec_qres_h = qh;
+                d->ec_qres_ab = need;
+            }
+        }
+    }
+    /* the geometry stamp (the pool's exact-fit key) + the census */
+    d->ec_geom_w = mi_w;
+    d->ec_geom_h = mi_h;
+    d->ec_geom_subx = subx;
+    d->ec_geom_suby = suby;
+    if (d->ecmaps_bytes != bytes_before) {
+        if (bytes_before == 0 && d->ecmaps_bytes > 0)
+            __sync_fetch_and_add(&g_ecmaps_live_n, 1);
+        __sync_fetch_and_add(
+            &g_ecmaps_live_bytes,
+            (long)d->ecmaps_bytes - (long)bytes_before);
+        __sync_fetch_and_add(&g_ecmap_allocs, 1);
+    }
+}
+
 int av1ff_alloc_meta(av1dec_t *d, int w, int h) {
     if (w <= 0 || h <= 0) return -1;
     int miCols = 2 * ((w + 7) >> 3);
     int miRows = 2 * ((h + 7) >> 3);
     int miStride = (miCols + 64) & ~7;
+    /* DFD: the PIXEL domain runs at half resolution -- av1_alloc_frame's
+     * derivation, which the foundry's meta split MISSED: instances
+     * banked NATIVE triples and decoded at native geometry while the
+     * DFD transforms wrote the half-res picture into their top-left
+     * quadrant; the emits then reported native dims to a fit-sized
+     * ring -- the 4K-on-1080p green-frame field break. The mi grid
+     * stays at the FULL coded size (the symbol domain is untouched). */
+    int pw = d->fit_sh ? (w >> 1) : w;
+    int ph = d->fit_sh ? (h >> 1) : h;
+    /* THE TWELFTH-ROUND FIX: the foundry instance needs the exact-edge
+     * shadows -- it decodes the tiles, and every intra edge gather
+     * reads ec_shadow/ec_colsh (NULL = the legacy approximate branch,
+     * the folded-lane chroma-drift root cause; see the note in
+     * av1_alloc_frame). av1_alloc_frame never runs here. */
+    av1dfd_shadows_ensure(d, miCols, miRows);
+    /* DFD v9: the foundry's PER-FRAME residue zeroing (the twin
+     * of av1_alloc_frame's -- this runs once per instance build,
+     * before any tile task spawns; see the ec_qres field block). */
+    if (d->ec_qres)
+        memset(d->ec_qres, 0,
+               (size_t)d->ec_qres_stride * (size_t)d->ec_qres_h);
     if (miStride <= d->mi.mi_stride && miRows <= d->mi_buf_rows &&
         d->mi.ymodes) {
         /* existing grid is large enough (instances persist across
          * ring rotations; the arrays are re-zeroed by the chain
  * step's per-frame verbatim block) */
-        d->w = w; d->h = h; d->upscaled_w = w;
+        d->w = pw; d->h = ph; d->upscaled_w = pw;
         d->mi.mi_cols = miCols; d->mi.mi_rows = miRows;
         return 0;
     }
@@ -2793,13 +3389,13 @@ int av1ff_alloc_meta(av1dec_t *d, int w, int h) {
          * is banked. Pool miss falls through to the calloc path. */
         if (d->mi.ymodes) av1ff_grid_pool_give(d);
         if (av1ff_grid_pool_take(d, miStride, miRows + 16)) {
-            d->w = w; d->h = h; d->upscaled_w = w;
+            d->w = pw; d->h = ph; d->upscaled_w = pw;
             d->mi.mi_cols = miCols; d->mi.mi_rows = miRows;
             return 0;
         }
     }
     if (av1_alloc_mi_grid(d, miCols, miRows, miStride) != 0) return -1;
-    d->w = w; d->h = h; d->upscaled_w = w;
+    d->w = pw; d->h = ph; d->upscaled_w = pw;
     return 0;
 }
 
@@ -2954,6 +3550,250 @@ int av1ff_grid_pool_count(void) {
     return g_ff_grid_pool_n;
 }
 
+/* ---- THE PACK-DOWN: the exact-map pool + the ballast release -------
+ * (the sixteenth round -- the 1.7GB field report). The exact-edge map
+ * family (ec_shadow + ec_colsh + ec_row2 + ec_qres, ~23MB at 4K) and
+ * the v3/v10 native-triple caches (v3_refresh_b, v3_dslot_b) had NO
+ * release between a frame's commit and the INSTANCE's next frame;
+ * the foundry rotates one instance per node ring slot, so a banking
+ * session pinned ~50 instances' worth of dead state (the host probe
+ * at lead 22: buf3 75 triples / 885MB, the maps uncounted on top).
+ * The maps go through a 2-entry EXACT-GEOMETRY LIFO pool -- the
+ * serial chain's next frame takes exactly what the previous frame
+ * gave (same content geometry), the stale-data contract IDENTICAL to
+ * the instance-retain behavior it replaces (the arrays already
+ * carried cross-frame stale data on a rotating instance; the readers
+ * are write-before-read per frame, and ec_qres is re-zeroed at both
+ * per-frame geometry sites). The triples release through the buf3
+ * refcount (the slots hold their own shares). */
+#define FF_ECMAP_POOL_MAX 2
+typedef struct {
+    uint8_t *shadow[3], *colsh[3], *row2[3];
+    int sstride[3], csstride[3], r2stride[3];
+    int sh_rows;                    /* shadow plane rows (capacity) */
+    int8_t *qres;
+    int qres_stride, qres_h;
+    int mi_w, mi_h, subx, suby;     /* the generating geometry */
+    int has_qres;
+    size_t bytes;
+} av1ff_ecmap_ent_t;
+static av1ff_ecmap_ent_t g_ff_ecmap_pool[FF_ECMAP_POOL_MAX];
+static int g_ff_ecmap_pool_n;
+static size_t g_ff_ecmap_pool_idle_bytes;
+static volatile int g_ff_ecmap_pool_lock;
+
+static void ff_ecmap_pool_lock_take(void) {
+    while (__sync_lock_test_and_set(&g_ff_ecmap_pool_lock, 1)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+static void ff_ecmap_pool_lock_give(void) {
+    __sync_lock_release(&g_ff_ecmap_pool_lock);
+}
+
+/* free every plane of one entry (pool-overflow give / teardown) */
+static void ff_ecmap_ent_free(av1ff_ecmap_ent_t *e) {
+    for (int p = 0; p < 3; p++) {
+        free(e->shadow[p]); free(e->colsh[p]); free(e->row2[p]);
+    }
+    free(e->qres);
+    if (e->bytes) {
+        __sync_fetch_and_add(&g_ecmaps_live_n, -1);
+        __sync_fetch_and_add(
+            &g_ecmaps_live_bytes, -(long)e->bytes);
+    }
+    memset(e, 0, sizeof *e);
+}
+
+/* detach the instance's map family into the pool (or free it).
+ * Reader-free contract: the node's READY / recycle / teardown only.
+ * A family with ANY missing plane never pools (freed whole). The
+ * live counters track ALLOCATED families (bound or pooled); a pooled
+ * give moves the bytes without touching them. allow_pool=0 (the
+ * destroy path) frees outright so a decoder torn down AFTER the
+ * foundry's pool flush cannot strand an entry. */
+static void ff_ecmap_pool_give(av1dec_t *d, int allow_pool) {
+    if (!d) return;
+    int any = 0;
+    for (int p = 0; p < 3; p++)
+        if (d->ec_shadow[p] || d->ec_colsh[p] || d->ec_row2[p])
+            any = 1;
+    if (!any && !d->ec_qres) return;   /* nothing held */
+    int complete = 1;
+    for (int p = 0; p < 3; p++)
+        if (!d->ec_shadow[p] || !d->ec_colsh[p] || !d->ec_row2[p])
+            complete = 0;
+    int pooled = 0;
+    if (allow_pool && complete && d->ecmaps_bytes) {
+        av1ff_ecmap_ent_t e;
+        memset(&e, 0, sizeof e);
+        for (int p = 0; p < 3; p++) {
+            e.shadow[p] = d->ec_shadow[p];
+            e.colsh[p] = d->ec_colsh[p];
+            e.row2[p] = d->ec_row2[p];
+            e.sstride[p] = d->ec_sstride[p];
+            e.csstride[p] = d->ec_csstride[p];
+            e.r2stride[p] = d->ec_r2stride[p];
+        }
+        e.sh_rows = d->ec_sh;
+        e.qres = d->ec_qres;
+        e.qres_stride = d->ec_qres_stride;
+        e.qres_h = d->ec_qres_h;
+        e.mi_w = d->ec_geom_w;
+        e.mi_h = d->ec_geom_h;
+        e.subx = d->ec_geom_subx;
+        e.suby = d->ec_geom_suby;
+        e.has_qres = d->ec_qres ? 1 : 0;
+        e.bytes = d->ecmaps_bytes;
+        ff_ecmap_pool_lock_take();
+        if (g_ff_ecmap_pool_n < FF_ECMAP_POOL_MAX) {
+            g_ff_ecmap_pool[g_ff_ecmap_pool_n++] = e;
+            g_ff_ecmap_pool_idle_bytes += e.bytes;
+            pooled = 1;
+        }
+        ff_ecmap_pool_lock_give();
+    }
+    if (!pooled) {
+        /* free the family outright; the counters drop with it */
+        for (int p = 0; p < 3; p++) {
+            free(d->ec_shadow[p]);
+            free(d->ec_colsh[p]);
+            free(d->ec_row2[p]);
+        }
+        free(d->ec_qres);
+        if (d->ecmaps_bytes) {
+            __sync_fetch_and_add(&g_ecmaps_live_n, -1);
+            __sync_fetch_and_add(&g_ecmaps_live_bytes,
+                                 -(long)d->ecmaps_bytes);
+        }
+    }
+    /* detach from the instance either way */
+    for (int p = 0; p < 3; p++) {
+        d->ec_shadow[p] = NULL; d->ec_colsh[p] = NULL;
+        d->ec_row2[p] = NULL;
+        d->ec_sstride[p] = d->ec_csstride[p] = d->ec_r2stride[p] = 0;
+        d->ec_shadow_ab[p] = d->ec_colsh_ab[p] = d->ec_row2_ab[p] = 0;
+    }
+    d->ec_qres = NULL;
+    d->ec_qres_stride = d->ec_qres_h = 0;
+    d->ec_qres_ab = 0;
+    d->ecmaps_bytes = 0;
+    d->ec_sh = 0;
+    d->ec_geom_w = d->ec_geom_h = 0;
+}
+
+/* exact-geometry take: rebinds a pooled family iff it was generated
+ * for the same (mi_w, mi_h, subx, suby) and qres presence. Returns 1
+ * on a hit (all strides/rows rebound; the growth tests in
+ * av1dfd_shadows_ensure then see exact fits and skip every realloc). */
+static int ff_ecmap_pool_take(av1dec_t *d, int mi_w, int mi_h,
+                              int subx, int suby, int want_qres) {
+    if (!d) return 0;
+    int hit = -1;
+    ff_ecmap_pool_lock_take();
+    for (int i = g_ff_ecmap_pool_n - 1; i >= 0; i--) {
+        if (g_ff_ecmap_pool[i].mi_w == mi_w
+            && g_ff_ecmap_pool[i].mi_h == mi_h
+            && g_ff_ecmap_pool[i].subx == subx
+            && g_ff_ecmap_pool[i].suby == suby
+            && (g_ff_ecmap_pool[i].has_qres || !want_qres)) {
+            hit = i;
+            break;
+        }
+    }
+    av1ff_ecmap_ent_t e;
+    memset(&e, 0, sizeof e);
+    if (hit >= 0) {
+        e = g_ff_ecmap_pool[hit];
+        g_ff_ecmap_pool_idle_bytes -= e.bytes;
+        g_ff_ecmap_pool[hit] = g_ff_ecmap_pool[--g_ff_ecmap_pool_n];
+    }
+    ff_ecmap_pool_lock_give();
+    if (hit < 0) return 0;
+    __sync_fetch_and_add(&g_ecmap_pool_hits, 1);
+    for (int p = 0; p < 3; p++) {
+        d->ec_shadow[p] = e.shadow[p];
+        d->ec_colsh[p] = e.colsh[p];
+        d->ec_row2[p] = e.row2[p];
+        d->ec_sstride[p] = e.sstride[p];
+        d->ec_csstride[p] = e.csstride[p];
+        d->ec_r2stride[p] = e.r2stride[p];
+        /* ab[] ledger: the entry's per-plane bytes were recorded at
+         * the generating ensure; recompute from the family layout
+         * (stride x rows + 64, the ensure's own formula). */
+        d->ec_shadow_ab[p] = (size_t)e.sstride[p]
+            * (p ? ((e.mi_h >> e.suby) + 1 >> 1)
+               : ((e.mi_h + 1) >> 1)) + 64;
+        d->ec_colsh_ab[p] = (size_t)e.csstride[p]
+            * (p ? (e.mi_h >> e.suby) : e.mi_h) + 64;
+        d->ec_row2_ab[p] = (size_t)e.r2stride[p]
+            * (p ? ((e.mi_h >> e.suby) + 1 >> 1)
+               : ((e.mi_h + 1) >> 1)) + 64;
+    }
+    d->ec_sh = e.sh_rows;
+    d->ec_qres = e.qres;
+    d->ec_qres_stride = e.qres_stride;
+    d->ec_qres_h = e.qres_h;
+    d->ec_qres_ab = e.qres
+        ? (size_t)e.qres_stride * e.qres_h + 64 : 0;
+    d->ecmaps_bytes = e.bytes;
+    d->ec_geom_w = e.mi_w;
+    d->ec_geom_h = e.mi_h;
+    d->ec_geom_subx = e.subx;
+    d->ec_geom_suby = e.suby;
+    return 1;
+}
+
+void av1ff_ecmap_pool_flush(void) {
+    ff_ecmap_pool_lock_take();
+    for (int i = 0; i < g_ff_ecmap_pool_n; i++)
+        ff_ecmap_ent_free(&g_ff_ecmap_pool[i]);
+    g_ff_ecmap_pool_n = 0;
+    g_ff_ecmap_pool_idle_bytes = 0;
+    ff_ecmap_pool_lock_give();
+}
+
+int av1ff_ecmap_pool_count(void) {
+    return g_ff_ecmap_pool_n;
+}
+
+long av1dec_ecmaps_live_bytes(void) { return g_ecmaps_live_bytes; }
+long av1dec_ecmaps_live_n(void)     { return g_ecmaps_live_n; }
+
+/* THE PACK-DOWN ITSELF: release the per-instance ballast at the
+ * node's reader-free point (READY / recycle / the sync wrapup end /
+ * teardown). Idempotent; never touches the coordinator's slot bank
+ * (the slots hold their own refcounted shares of the triples). */
+void av1ff_pack_down(av1dec_t *d) {
+    if (!d) return;
+    if (d->v3_refresh_b) {
+        av1_buf3_release(d, d->v3_refresh_b);
+        d->v3_refresh_b = NULL;
+        d->v3_refresh_fc = -1;
+        d->v3_refresh_os = -1;
+    }
+    if (d->v3_dslot_b) {
+        av1_buf3_release(d, d->v3_dslot_b);
+        d->v3_dslot_b = NULL;
+        d->v3_dslot_fc = -1;
+        d->v3_dslot_os = -1;
+        d->v3_dslot_idx = -1;
+        d->v3_dslot[0] = NULL;
+        d->v3_dslot[1] = NULL;
+        d->v3_dslot[2] = NULL;
+    }
+    /* R28: the per-decoder LR frame staging is no longer freed here:
+     * the buffers live for the DECODER's lifetime (grown once per
+     * geometry at the stage ensure, freed in av1dec_destroy after the
+     * lane join). The per-frame pack-down free churned a full-frame
+     * realloc every frame for nothing. (The per-thread LR scratch is
+     * owned by each thread's exit destructor now -- see the ownership
+     * note in av1_filter.c; decoder destroys never touch it.) */
+    ff_ecmap_pool_give(d, 1);
+}
+
 /* memory census accessors (telemetry only) */
 long av1dec_buf3_live_n(void)    { return g_buf3_live_n; }
 long av1dec_buf3_live_bytes(void){ return g_buf3_live_bytes; }
@@ -2965,6 +3805,24 @@ long av1dec_grid_live_n(void)    { return g_grid_live_n; }
 long av1dec_grid_live_bytes(void){ return g_grid_live_bytes; }
 long av1dec_inst_n(void)         { return g_av1_inst_n; }
 void av1dec_inst_n_inc(void)     { __sync_fetch_and_add(&g_av1_inst_n, 1); }
+void av1dec_inst_n_dec(void)     { __sync_fetch_and_add(&g_av1_inst_n, -1); }
+
+/* THE R17 CENSUS-HONESTY FREE (the swap-cycle creep round): the
+ * destroy path's direct frees (the pooled entries + the rc-0 live
+ * roles) bypassed av1_buf3_release, so the live counters never
+ * dropped -- the swap-cycle driver measured +16 phantom triples
+ * per destroy (pool <=8 + roles <=10) while the REAL RSS stayed
+ * flat: the [MEM] census + the player's live-bytes backstop read
+ * GBs of ghosts after a few dozen file swaps and the backstop
+ * drained the runway for nothing (the field's "memory creeping").
+ * Every real free now pays its counter back. */
+static void av1_buf3_free_counted(av1_buf3_t *b) {
+    __sync_fetch_and_add(&g_buf3_live_n, -1);
+    __sync_fetch_and_add(&g_buf3_live_bytes,
+                         -(long)buf3_bytes(b));
+    free(b->p[0]); free(b->p[1]); free(b->p[2]);
+    free(b);
+}
 size_t av1dec_t_size(void)        { return sizeof(av1dec_t); }
 size_t av1dec_scratch_bytes(void){ return g_scr_nmi_cap
     ? (size_t)g_scr_nmi_cap * 8 * 4 : 0; }
@@ -3005,10 +3863,493 @@ int av1ff_alloc_cur(av1dec_t *d) {
     return 0;
 }
 
+/* DFD v4: THE DISPLAY FOLD -- the 2x2 mean with round-half-even
+ * (the byte-exact kernel of dfdv3_sef_fold / the decode-path folds;
+ * the FOLDHASH gates hash this math). Lifted to explicit source and
+ * destination geometry so EVERY v4 emit path (cur, SEF slots, sync
+ * snapshots) folds through the same bytes. 4:2:0 8-bit only (the
+ * DFD latch refuses anything else); source must be exactly 2x the
+ * destination in both axes (the latch gate guarantees it for the
+ * session; the callers check before calling). */
+static void dfdv4_fold_planes(uint8_t *dy, uint8_t *du, uint8_t *dv,
+                              int dys, int dcs,
+                              const uint8_t *sy, const uint8_t *su,
+                              const uint8_t *sv, int sys, int scs,
+                              int sw, int sh, int dw, int dh) {
+    for (int r = 0; r < dh; r++) {
+        const uint8_t *r0 = sy + (size_t)(2 * r) * sys;
+        const uint8_t *r1 = r0 + sys;
+        uint8_t *dp = dy + (size_t)r * dys;
+        for (int c = 0; c < dw; c++) {
+            int sum = r0[2 * c] + r0[2 * c + 1] + r1[2 * c] +
+                      r1[2 * c + 1];
+            int v = (sum + 2) >> 2;
+            if ((sum & 3) == 2 && (v & 1)) v--;
+            dp[c] = (uint8_t)v;
+        }
+    }
+    int cw = (dw + 1) >> 1, ch = (dh + 1) >> 1;
+    int scw = (sw + 1) >> 1, sch = (sh + 1) >> 1;
+    for (int r = 0; r < ch; r++) {
+        const uint8_t *u0 = su + (size_t)(2 * r) * scs;
+        const uint8_t *u1 = u0 + scs;
+        const uint8_t *v0 = sv + (size_t)(2 * r) * scs;
+        const uint8_t *v1 = v0 + scs;
+        uint8_t *dpu = du + (size_t)r * dcs;
+        uint8_t *dpv = dv + (size_t)r * dcs;
+        for (int c = 0; c < cw; c++) {
+            int su4 = u0[2 * c] + u0[2 * c + 1] + u1[2 * c] +
+                      u1[2 * c + 1];
+            int vu = (su4 + 2) >> 2;
+            if ((su4 & 3) == 2 && (vu & 1)) vu--;
+            dpu[c] = (uint8_t)vu;
+            int sv4 = v0[2 * c] + v0[2 * c + 1] + v1[2 * c] +
+                      v1[2 * c + 1];
+            int vv = (sv4 + 2) >> 2;
+            if ((sv4 & 3) == 2 && (vv & 1)) vv--;
+            dpv[c] = (uint8_t)vv;
+        }
+        (void)scw; (void)sch;
+    }
+}
+
+/* DFD v6: is the v6 chroma-native/luma-fit emit armed? */
+static int dfdv6_emit(const av1dec_t *d) {
+    return d->fit_sh && d->dfd_v6 && !d->dfd_v3;
+}
+
+/* THE R17 CHROMA PASSTHROUGH ARM (see the cfull converter block for
+ * the full rationale): when set on the decoder, the v6-family emit
+ * hands the CODED chroma planes out zero-copy (hold) instead of
+ * folding them 2x2 -- a 4K stream's chroma grid maps 1:1 onto the
+ * 1080p display, so the presentation reads every coded chroma
+ * sample with NO resampling. The player detects the shape by
+ * c_stride == y_stride. Grain frames keep the folded 420 path
+ * (film grain is a 420-space process); BRAN_NOCHROMAPT=1 restores
+ * the folded posture. */
+static int dfd_chroma_pt(const av1dec_t *d) {
+    return d->fit_sh && d->dfd_v6 && !d->dfd_v3 && d->chroma_pt;
+}
+
+void av1dec_set_chroma_pt(av1dec_t *d, int on) {
+    if (!d) return;
+    {
+        static int off = -1;
+        if (off < 0)
+            off = getenv("BRAN_NOCHROMAPT") ? 1 : 0;
+        if (off) on = 0;
+    }
+    d->chroma_pt = on ? 1 : 0;
+    /* R21 (the full revert): the r20 pt-coupled chroma deblock is
+     * GONE. The r20 field result on the r19 kit read "colors mostly
+     * gray + more bleeding" -- the 1:1 display of the raw coded
+     * chroma showed every coding block edge at display resolution
+     * (the r20 grid-step measurement: 1.36-1.52 vs the reference's
+     * 1.12-1.21), and the deblock layered to fix that washed the
+     * chroma toward neutral. The r21 display kernel replaces the
+     * 1:1 entirely: the cfull converters now apply THE EXACT
+     * COMPOSITE -- the average of what the sealed 420 cc upsample
+     * would have shown at the four native sub-positions under each
+     * display pixel -- which is, by construction, the chroma the
+     * native-class reference (decode 4K, convert to RGB 4K, area-
+     * fold to 1080p) carries. No raw coded sample is ever shown
+     * unfiltered, no double resample exists anywhere in the chain,
+     * and nothing is deblocked that the reference would not have
+     * deblocked. The deblock arms that remain are the TIER's own
+     * (the v10 lane's lf_clf_db at its arm sites) -- nothing rides
+     * the passthrough anymore. */
+}
+
+int av1dec_chroma_pt(const av1dec_t *d) {
+    return d ? d->chroma_pt : 0;
+}
+
+static int dfdv4_fit_scratch(av1dec_t *d, int w, int h);   /* below */
+
+/* DFD v6: the CHROMA-ONLY emit fold. The v6 lane's chroma planes
+ * are CODED-sized (== the fit luma dims under the exact-2:1 arm);
+ * the emitted 4:2:0 triple carries chroma at half that. The kernel
+ * is the v4 lane's certified 2x2 round-half-even (the same per-op
+ * arithmetic, lifted verbatim), applied to U and V; the luma plane
+ * is ALREADY fit and passes 1:1 untouched. */
+static void dfdv6_fold_chroma(uint8_t *du, uint8_t *dv, int dcs,
+                              const uint8_t *su, const uint8_t *sv,
+                              int scs, int w, int h) {
+    int cw = (w + 1) >> 1, ch = (h + 1) >> 1;
+    for (int r = 0; r < ch; r++) {
+        const uint8_t *u0 = su + (size_t)(2 * r) * scs;
+        const uint8_t *u1 = u0 + scs;
+        const uint8_t *v0 = sv + (size_t)(2 * r) * scs;
+        const uint8_t *v1 = v0 + scs;
+        uint8_t *dpu = du + (size_t)r * dcs;
+        uint8_t *dpv = dv + (size_t)r * dcs;
+        for (int c = 0; c < cw; c++) {
+            int su4 = u0[2 * c] + u0[2 * c + 1] + u1[2 * c] +
+                      u1[2 * c + 1];
+            int vu = (su4 + 2) >> 2;
+            if ((su4 & 3) == 2 && (vu & 1)) vu--;
+            dpu[c] = (uint8_t)vu;
+            int sv4 = v0[2 * c] + v0[2 * c + 1] + v1[2 * c] +
+                      v1[2 * c + 1];
+            int vv = (sv4 + 2) >> 2;
+            if ((sv4 & 3) == 2 && (vv & 1)) vv--;
+            dpv[c] = (uint8_t)vv;
+        }
+    }
+}
+
+/* DFD v6: normalize a source triple for emit. The v6 decode holds
+ * (fit luma, CODED chroma); every emit sink presents a 4:2:0 fit
+ * triple, so the chroma folds once through the persistent scratch
+ * (luma untouched, 1:1). On success the plane pointers/strides are
+ * redirected to the normalized triple and 1 is returned; the
+ * downstream emit code is UNCHANGED (the v4 gate then sees
+ * src == fit and takes its plain path over the normalized planes).
+ * Non-v6 lanes return 0 with the pointers untouched (byte-identical
+ * behavior). Scratch OOM (only possible after a mid-session
+ * geometry change) also returns 0 -- the caller's plain path then
+ * presents the un-normalized triple under its own clamps, the same
+ * documented degrade the v4 sites carry. */
+static int dfdv6_emit_norm(av1dec_t *d,
+                           const uint8_t **py, const uint8_t **pu,
+                           const uint8_t **pv, int *pys, int *pcs,
+                           int w, int h) {
+    if (!dfdv6_emit(d)) return 0;
+    if (w <= 0 || h <= 0) return 0;
+    if (!dfdv4_fit_scratch(d, w, h)) return 0;
+    dfdv6_fold_chroma(d->sef_fold[1], d->sef_fold[2],
+                      d->sef_fstride / 2, *pu, *pv, *pcs, w, h);
+    *pu = d->sef_fold[1];
+    *pv = d->sef_fold[2];
+    *pcs = d->sef_fstride / 2;
+    (void)py; (void)pys;   /* luma passes 1:1 */
+    return 1;
+}
+
+/* DFD v4: the persistent fit scratch (the sef_fold triple, reused:
+ * v3 hands the folded SEF out of it, v4 folds EVERY emit through
+ * it -- the lanes never coexist). Sized SB-aligned like the v3 SEF
+ * form. Returns 0 on OOM (the caller degrades to the un-folded emit,
+ * which can only happen after a mid-session geometry change). */
+static int dfdv4_fit_scratch(av1dec_t *d, int w, int h) {
+    int sb = 128;
+    int bw = (w + sb - 1) & ~(sb - 1), bh = (h + sb - 1) & ~(sb - 1);
+    size_t ysz = (size_t)bw * bh, csz = (size_t)(bw / 2) * (bh / 2);
+    if (d->sef_fold[0] && d->sef_fstride >= bw
+        && d->sef_fold_alloc_w >= bw && d->sef_fold_alloc_h >= bh)
+        return 1;
+    if (d->sef_fold[0] && d->sef_fstride >= bw
+        && (size_t)d->sef_fstride * bh <= d->sef_fold_bytes_y
+        /* the bytes-c accept: csz is ALREADY the whole chroma plane
+         * ((bw/2)*(bh/2)) -- the pre-fix `csz * bh` multiplied the
+         * plane by the height a second time, so the wide-reuse
+         * branch could never accept and every call fell through to
+         * the realloc below (harmless -- the alloc-w/h branch above
+         * covers the steady state -- but the condition was never
+         * the intended one). */
+        && csz <= d->sef_fold_bytes_c)
+        return 1;
+    {
+        uint8_t *ny = (uint8_t *)realloc(d->sef_fold[0], ysz);
+        uint8_t *nu = d->sef_fold[1], *nv = d->sef_fold[2];
+        if (!ny) return 0;
+        d->sef_fold[0] = ny;
+        nu = (uint8_t *)realloc(d->sef_fold[1], csz);
+        if (!nu) return 0;
+        d->sef_fold[1] = nu;
+        nv = (uint8_t *)realloc(d->sef_fold[2], csz);
+        if (!nv) return 0;
+        d->sef_fold[2] = nv;
+        d->sef_fstride = bw;
+        d->sef_fold_alloc_w = bw;
+        d->sef_fold_alloc_h = bh;
+        d->sef_fold_bytes_y = ysz;
+        d->sef_fold_bytes_c = csz;
+    }
+    return 1;
+}
+
+/* DFD v4: the emit gate. TRUE when this emit must present the
+ * 2x2 fold of a NATIVE source at the session's fit geometry:
+ * requires the v4 lane armed AND the source to be exactly 2x the
+ * fit target (a source already at fit dims passes through -- e.g.
+ * a twin's pre-folded SEF snapshot; a source at neither geometry
+ * degrades un-folded rather than guessing). */
+static int dfdv4_emit_fold(av1dec_t *d, int src_w, int src_h,
+                           int *fw, int *fh) {
+    if (!d || !d->fit_out || src_w <= 0 || src_h <= 0) return 0;
+    if (src_w != 2 * d->fit_w || src_h != 2 * d->fit_h) return 0;
+    if (fw) *fw = d->fit_w;
+    if (fh) *fh = d->fit_h;
+    return 1;
+}
+
+/* DFD v3: the SEF output fold. The slots hold the NATIVE recon;
+ * the session's display geometry is the fit plane, so a shown-
+ * existing frame folds its slot once (round-half-even, the decode
+ * path's own fold) into this persistent scratch and the output
+ * presents THAT -- the pre-v3 lane presented the (fit-sized) slot
+ * directly, so the byte contract downstream is unchanged. */
+static void dfdv3_sef_fold(av1dec_t *d, int slot) {
+    int subx = d->seq.subsampling_x, suby = d->seq.subsampling_y;
+    int w = d->ref_upscaled_w[slot], h = d->ref_h[slot];
+    if (w <= 0 || h <= 0) return;
+    /* the SOURCE is the slot's NATIVE plane: the stored metadata is
+     * the fit view, so double it for the read extent. */
+    int nw = w << d->fit_sh, nh = h << d->fit_sh;
+    int sb = 128;
+    int bw = (w + sb - 1) & ~(sb - 1), bh = (h + sb - 1) & ~(sb - 1);
+    size_t ysz = (size_t)bw * bh, csz = (size_t)(bw / 2) * (bh / 2);
+    if (!d->sef_fold[0]) {
+        d->sef_fold[0] = (uint8_t *)malloc(ysz);
+        d->sef_fold[1] = (uint8_t *)malloc(csz);
+        d->sef_fold[2] = (uint8_t *)malloc(csz);
+        d->sef_fstride = bw;
+        if (!d->sef_fold[0] || !d->sef_fold[1] || !d->sef_fold[2]) {
+            free(d->sef_fold[0]); free(d->sef_fold[1]);
+            free(d->sef_fold[2]);
+            d->sef_fold[0] = d->sef_fold[1] = d->sef_fold[2] = NULL;
+            return;
+        }
+    }
+    for (int p = 0; p < 3; p++) {
+        int P = p ? (nw >> subx) : nw;   /* the NATIVE source extent */
+        int Q = p ? (nh >> suby) : nh;
+        const uint8_t *sp = d->ref[slot][p];
+        int ss = p ? d->ref_c_stride[slot] : d->ref_y_stride[slot];
+        uint8_t *dp = d->sef_fold[p];
+        int ds = p ? d->sef_fstride / 2 : d->sef_fstride;
+        for (int i = 0; i < (Q >> 1); i++) {
+            const uint8_t *r0 = sp + (size_t)(2 * i) * ss;
+            const uint8_t *r1 = r0 + ss;
+            uint8_t *rp = dp + (size_t)i * ds;
+            for (int j = 0; j < (P >> 1); j++) {
+                int sum = r0[2 * j] + r0[2 * j + 1] + r1[2 * j] +
+                          r1[2 * j + 1];
+                int v = (sum + 2) >> 2;
+                if ((sum & 3) == 2 && (v & 1)) v--;
+                rp[j] = (uint8_t)v;
+            }
+        }
+    }
+}
+
+/* DFD v10 SEF fold (the fifteenth round): the shown slot holds
+ * (NATIVE luma, CODED chroma) -- fold ONLY the luma into the
+ * persistent fit scratch (the same round-half-even kernel as every
+ * other fold); the chroma stays the slot's coded planes and the
+ * caller's dfdv6_emit_norm call below folds it to the fit-chroma
+ * geometry exactly as the v7 lane does. Returns 0 on OOM (the
+ * caller degrades to the un-folded emit). */
+static int dfdv10_fold_luma(av1dec_t *d, const uint8_t *sp, int ss,
+                            int w, int h, const uint8_t **oy,
+                            int *oys) {
+    /* fold a NATIVE luma plane (sp/ss) to the fit geometry through
+     * the persistent scratch; w/h are the FIT dims (the caller's
+     * metadata view). Returns 0 on OOM. */
+    if (w <= 0 || h <= 0 || !sp) return 0;
+    int nw = w << d->fit_sh, nh = h << d->fit_sh;
+    if (!dfdv4_fit_scratch(d, w, h)) return 0;
+    uint8_t *dp = d->sef_fold[0];
+    int ds = d->sef_fstride;
+    for (int i = 0; i < (nh >> 1); i++) {
+        const uint8_t *r0 = sp + (size_t)(2 * i) * ss;
+        const uint8_t *r1 = r0 + ss;
+        uint8_t *rp = dp + (size_t)i * ds;
+        for (int j = 0; j < (nw >> 1); j++) {
+            int sum = r0[2 * j] + r0[2 * j + 1] + r1[2 * j] +
+                      r1[2 * j + 1];
+            int v = (sum + 2) >> 2;
+            if ((sum & 3) == 2 && (v & 1)) v--;
+            rp[j] = (uint8_t)v;
+        }
+    }
+    if (oy) *oy = d->sef_fold[0];
+    if (oys) *oys = d->sef_fstride;
+    return 1;
+}
+
+static int dfdv10_sef_fold(av1dec_t *d, int slot) {
+    int w = d->ref_upscaled_w[slot], h = d->ref_h[slot];
+    if (w <= 0 || h <= 0) return 0;
+    return dfdv10_fold_luma(d, d->ref[slot][0], d->ref_y_stride[slot],
+                            w, h, NULL, NULL);
+}
+
+/* THE R17 CHROMA PASSTHROUGH's SEF helper (the foundry's collect
+ * calls this from the staged-SEF branch): fold a NATIVE slot luma
+ * to the fit geometry through the coordinator's persistent scratch.
+ * Same values as dfdv10_sef_fold; the public form takes explicit
+ * planes (the foundry's event snapshot, not the ref[] binding). */
+int av1_dfdv10_sef_fold_pub(av1dec_t *d, const uint8_t *sp, int ss,
+                            int w, int h, const uint8_t **oy, int *oys) {
+    return dfdv10_fold_luma(d, sp, ss, w, h, oy, oys);
+}
+
+/* DFD v3: rebuild the frame's FULL NATIVE reconstruction into a
+ * reference slot from the three quad-phase maps -- the even-even
+ * corner plane (ec_aplane), the odd-row shadow (ec_shadow) and the
+ * odd-col shadow (ec_colsh), all written during THIS frame's decode
+ * and exact per sample (intra TUs: pred_buf+Residual; inter TUs:
+ * the native-geometry MC output + Residual). Nothing reads the
+ * folded plane, so no fold rounding ever reaches the reference.
+ * Per quad (rows 2k,2k+1 x cols 2m,2m+1):
+ *   nat[2k][2m]     = aplane[k][m]
+ *   nat[2k][2m+1]   = colsh[2k][m]
+ *   nat[2k+1][2m]   = shadow[k][2m]
+ *   nat[2k+1][2m+1] = shadow[k][2m+1]   (== colsh[2k+1][m]) */
+static void dfdv3_slot_store(av1dec_t *d, uint8_t *dst[3],
+                             int ystride, int cstride) {
+    int subx = d->seq.subsampling_x, suby = d->seq.subsampling_y;
+    for (int p = 0; p < 3; p++) {
+        int P = (d->mi.mi_cols * AV1_MI_SIZE) >> (p ? subx : 0);
+        int Q = (d->mi.mi_rows * AV1_MI_SIZE) >> (p ? suby : 0);
+        uint8_t *dp = dst[p];
+        int ds = p ? cstride : ystride;
+        if (!d->ec_row2[p] || !d->ec_shadow[p]) {
+            for (int r = 0; r < Q; r++)
+                memset(dp + (size_t)r * ds, 128, (size_t)P);
+            continue;
+        }
+        for (int k = 0; k < (Q >> 1); k++) {
+            memcpy(dp + (size_t)(2 * k) * ds,
+                   d->ec_row2[p] + (size_t)k * d->ec_r2stride[p],
+                   (size_t)P);
+            memcpy(dp + (size_t)(2 * k + 1) * ds,
+                   d->ec_shadow[p] + (size_t)k * d->ec_sstride[p],
+                   (size_t)P);
+        }
+    }
+}
+
+static void dfdv10_slot_store(av1dec_t *d, uint8_t *dst[3],
+                              int ystride, int cstride);
+static av1_buf3_t *dfdv10_refresh_triple(av1dec_t *d);
+
+
+/* DFD v10 refresh triple (the fifteenth round): build ONCE per
+ * frame the NATIVE-LUMA reference triple (the luma rebuilt from the
+ * quad-phase maps, the chroma copied from cur), cached on
+ * v3_refresh_b with the frame tags exactly like the v3 refresh.
+ * Called from BOTH slot paths: decode_frame_wrapup (the sync lane)
+ * and av1ff_pixel_commit (the foundry lane -- the foundry's decode
+ * never runs the wrapup; its pixel commit binds the slots itself).
+ * Returns NULL on OOM (the caller degrades to the folded cur_b
+ * fallback). */
+static av1_buf3_t *dfdv10_refresh_triple(av1dec_t *d) {
+    if (d->v3_refresh_fc == d->frame_counter &&
+        d->v3_refresh_os == d->obu_seq && d->v3_refresh_b)
+        return d->v3_refresh_b;
+    av1_frame_t *f = &d->fr;
+    int sb = 128;
+    int bw = (f->frame_width + sb - 1) & ~(sb - 1);
+    int bh = (f->frame_height + sb - 1) & ~(sb - 1);
+    /* the NZ pooled acquire (the pack-down round): the store writes
+     * every row -- no zeroing, and the previous frame's released
+     * triple recycles straight back */
+    av1_buf3_t *b = av1_buf3_acquire_nz(d, bw, bh);
+    if (!b) return NULL;
+    dfdv10_slot_store(d, b->p, b->y_stride, b->c_stride);
+    /* THE R17 NATIVE-LUMA DEBLOCK ARM: the rebuild just wrote the
+     * native luma (bit-exact the native pre-LF plane); the arm now
+     * deblocks it IN PLACE with the identity's own kernels + mi-grid
+     * decisions (av1_lf_ydb_deblock in av1_filter.c), so the triple
+     * the slots bind carries the SAME post-deblock luma the
+     * identity's references carry -- the CfL-coupled reference
+     * delta collapses at the root (see the lf_clf_ydb field block).
+     * Skipped when the frame refreshes nothing (nothing will read
+     * the plane) or the arm is off. */
+    if (d->lf_clf_ydb
+        && (d->fr.refresh_frame_flags
+            & ((1u << AV1_NUM_REF_FRAMES) - 1)))
+        av1_lf_ydb_deblock(d, b->p[0], b->y_stride);
+    av1_buf3_release(d, d->v3_refresh_b);
+    d->v3_refresh_b = b;
+    d->v3_refresh_fc = d->frame_counter;
+    d->v3_refresh_os = d->obu_seq;
+    return b;
+}
+
+/* DFD v10 slot store (the fifteenth round): the LUMA rebuilds from
+ * the quad-phase maps exactly as dfdv3_slot_store's (the ec_row2 +
+ * ec_shadow planes carry every native row under v10 -- the inter TUs
+ * write them through the v3-era pred tail + nec_write_recon paths,
+ * the intra TUs through the strip writers), while the CHROMA planes
+ * copy straight from the current frame's coded-chroma planes (the
+ * v6/v7 semantics: the chroma chain is native-geometry and never
+ * folds, so cur IS the reference chroma verbatim). */
+static void dfdv10_slot_store(av1dec_t *d, uint8_t *dst[3],
+                              int ystride, int cstride) {
+    int subx = d->seq.subsampling_x, suby = d->seq.subsampling_y;
+    /* luma: the quad-phase rebuild */
+    {
+        int P = d->mi.mi_cols * AV1_MI_SIZE;
+        int Q = d->mi.mi_rows * AV1_MI_SIZE;
+        uint8_t *dp = dst[0];
+        int ds = ystride;
+        if (!d->ec_row2[0] || !d->ec_shadow[0]) {
+            for (int r = 0; r < Q; r++)
+                memset(dp + (size_t)r * ds, 128, (size_t)P);
+        } else {
+            for (int k = 0; k < (Q >> 1); k++) {
+                memcpy(dp + (size_t)(2 * k) * ds,
+                       d->ec_row2[0] + (size_t)k * d->ec_r2stride[0],
+                       (size_t)P);
+                memcpy(dp + (size_t)(2 * k + 1) * ds,
+                       d->ec_shadow[0] + (size_t)k * d->ec_sstride[0],
+                       (size_t)P);
+            }
+        }
+    }
+    /* chroma: the coded-native copy from cur (the v6/v7 chain) */
+    for (int p = 1; p < 3; p++) {
+        int P = (d->mi.mi_cols * AV1_MI_SIZE) >> subx;
+        int Q = (d->mi.mi_rows * AV1_MI_SIZE) >> suby;
+        uint8_t *dp = dst[p];
+        int ds = cstride;
+        const uint8_t *sp = d->cur[p];
+        int ss = d->c_stride;
+        for (int r = 0; r < Q; r++)
+            memcpy(dp + (size_t)r * ds, sp + (size_t)r * ss, (size_t)P);
+    }
+}
+
 static int av1_alloc_refs(av1dec_t *d, int w, int h) {
     int sb = 128;
-    int bufW = (w + sb - 1) & ~(sb - 1);
-    int bufH = (h + sb - 1) & ~(sb - 1);
+    /* DFD: ref planes are pixel-domain (half res when armed).
+     * DFD v3 EXCEPTION: the reference SLOTS stay at the FULL NATIVE
+     * geometry -- the inter MC reads the true native reference (the
+     * folded-reference MC was walled at the ref's lost intra-pair
+     * detail; measured +-37..67 at sharp edges, chained through the
+     * GOP as the field's bleeding patches). The refresh REBUILDS the
+     * native recon from the a-plane + the two shadows (exact; see
+     * dfdv3_slot_store). BRAN_DFDV2=1 (dfd_v3 == 0) restores the
+     * folded-slot lane. The current frame's own planes stay fit.
+     * DFD v10 (the fifteenth round): the SAME exception for the v10
+     * exact-inter tier -- the LUMA slot planes are native (the luma
+     * MC runs the native kernels over them), while the CHROMA slot
+     * planes keep the v6/v7 coded-native dims: the v3 exception's
+     * own shape (bufW native, chroma bufW/2) IS the v10 shape for
+     * 4:2:0 (the native triple's chroma == the coded chroma), so the
+     * alloc expression below is shared and no new triple shape
+     * exists. */
+    int pw = (d->fit_sh && !d->dfd_v3 && !d->dfd_v10) ? (w >> 1) : w;
+    int ph = (d->fit_sh && !d->dfd_v3 && !d->dfd_v10) ? (h >> 1) : h;
+    /* DFD v6: the LUMA slot planes stay at the fit dims (the folded
+     * luma reference lane -- the v2 shape), but the CHROMA slot
+     * planes must carry CODED chroma (the native color chain: the
+     * chroma MC reads these planes at their true geometry; a folded
+     * chroma slot is exactly the class the v3 round measured as the
+     * bleed). The buf3 path expresses this through the cfull shape
+     * (the triple's own c_stride/c_h); the legacy path sizes the
+     * chroma planes here. DFD v10: cf6 stays 0 -- bufW is already
+     * the NATIVE luma width under the v10 exception, so the plain
+     * halving below lands the chroma at its coded dims exactly. */
+    int cf6 = (d->fit_sh && d->dfd_v6 && !d->dfd_v3 && !d->dfd_v10) ? 1 : 0;
+    int bufW = (pw + sb - 1) & ~(sb - 1);
+    int bufH = (ph + sb - 1) & ~(sb - 1);
+    int cW6 = cf6 ? bufW : bufW / 2;
+    int cH6 = cf6 ? bufH : bufH / 2;
     if (d->buf3_on) {
         /* Legacy pre-allocates ZEROED planes for every slot so a
          * corrupt stream that references a never-refreshed slot
@@ -3021,14 +4362,21 @@ static int av1_alloc_refs(av1dec_t *d, int w, int h) {
          * dims (ref_w/ref_h), which stay inside that triple. */
         for (int i = 0; i < AV1_NUM_REF_FRAMES; i++) {
             if (d->ref_valid[i]) continue;
-            if (d->ref_b[i] && d->ref_b[i]->y_stride >= bufW &&
-                d->ref_b[i]->buf_h >= bufH)
+            /* the shape test matters under DFD v6: a half-chroma standby
+             * triple would be READ at the v6 chroma geometry and run
+             * past the chroma plane (the +64 pad only covers MC
+             * overread). */
+            if (d->ref_b[i] && d->ref_b[i]->y_stride >= bufW
+                && d->ref_b[i]->buf_h >= bufH
+                && d->ref_b[i]->c_stride >= cW6
+                && d->ref_b[i]->c_h >= cH6)
                 continue;   /* already zeroed and large enough */
             if (d->ref_b[i]) {
                 av1_buf3_release(d, d->ref_b[i]);
                 d->ref_b[i] = NULL;
             }
-            av1_buf3_t *b = av1_buf3_alloc(bufW, bufH);
+            av1_buf3_t *b = cf6 ? av1_buf3_alloc_cf(bufW, bufH)
+                                : av1_buf3_alloc(bufW, bufH);
             if (!b) return -1;
             av1_buf3_bind_ref(d, i, b);
         }
@@ -3039,11 +4387,11 @@ static int av1_alloc_refs(av1dec_t *d, int w, int h) {
     for (int i = 0; i < AV1_NUM_REF_FRAMES; i++) {
         free(d->ref[i][0]); free(d->ref[i][1]); free(d->ref[i][2]);
         d->ref[i][0] = (uint8_t *)calloc(1, (size_t)bufW * bufH + 64);
-        d->ref[i][1] = (uint8_t *)calloc(1, (size_t)(bufW / 2) * (bufH / 2) + 64);
-        d->ref[i][2] = (uint8_t *)calloc(1, (size_t)(bufW / 2) * (bufH / 2) + 64);
+        d->ref[i][1] = (uint8_t *)calloc(1, (size_t)cW6 * cH6 + 64);
+        d->ref[i][2] = (uint8_t *)calloc(1, (size_t)cW6 * cH6 + 64);
         if (!d->ref[i][0] || !d->ref[i][1] || !d->ref[i][2]) return -1;
         d->ref_y_stride[i] = bufW;
-        d->ref_c_stride[i] = bufW / 2;
+        d->ref_c_stride[i] = cW6;
     }
     d->ref_alloc_w = bufW;
     d->ref_alloc_h = bufH;
@@ -3456,8 +4804,10 @@ static void decode_frame_wrapup(av1dec_t *d) {
         static FILE *snapf = NULL;
         if (!snapf) snapf = fopen(getenv("AV1_DBG_FRSNAP"), "wb");
         if (snapf) {
-            int fw = d->fr.frame_width ? d->fr.frame_width : d->w;
-            int fh_ = d->fr.frame_height ? d->fr.frame_height : d->h;
+            /* DFD: dump the PIXEL domain (d->w/d->h are the plane
+             * geometry -- half res when armed) */
+            int fw = d->w ? d->w : (d->fr.frame_width >> d->fit_sh);
+            int fh_ = d->h ? d->h : (d->fr.frame_height >> d->fit_sh);
             int cw = (fw + d->seq.subsampling_x) >> d->seq.subsampling_x;
             int ch = (fh_ + d->seq.subsampling_y) >> d->seq.subsampling_y;
             fprintf(stderr, "FRSNAP pkt=%d obu=%d oh=%d w=%d h=%d\n",
@@ -3491,9 +4841,11 @@ static void decode_frame_wrapup(av1dec_t *d) {
             d->frame_ctx[i] = d->ctx;
             d->ref_valid[i] = 1;
             d->ref_order_hint[i] = f->order_hint;
-            d->ref_w[i] = f->frame_width;
-            d->ref_h[i] = f->frame_height;
-            d->ref_upscaled_w[i] = f->upscaled_width;
+            /* DFD: ref plane geometry is pixel-domain (half when
+             * armed); the mi/motion metadata below stays full. */
+            d->ref_w[i] = f->frame_width >> d->fit_sh;
+            d->ref_h[i] = f->frame_height >> d->fit_sh;
+            d->ref_upscaled_w[i] = f->upscaled_width >> d->fit_sh;
             d->ref_render_w[i] = f->render_width;
             d->ref_render_h[i] = f->render_height;
             d->ref_mi_cols[i] = f->mi_cols;
@@ -3588,15 +4940,94 @@ static void decode_frame_wrapup(av1dec_t *d) {
              * entirely; the state that matters (CDFs, motion fields,
              * seg maps, slot metadata) was saved above. */
             if (!d->entropy_only) {
+            if (d->buf3_on && d->fit_sh && d->dfd_v10) {
+                /* DFD v10 (the fifteenth round): the slot takes the
+                 * NATIVE-LUMA triple (the shared builder caches it
+                 * per frame; keyframes share one triple across all 8
+                 * refreshed slots, exactly the v3 semantics) */
+                av1_buf3_t *vb = dfdv10_refresh_triple(d);
+                if (vb) {
+                    if (d->ref_b[i] != vb) {
+                        __sync_fetch_and_add(&vb->rc, 1);
+                        av1_buf3_release(d, d->ref_b[i]);
+                        av1_buf3_bind_ref(d, i, vb);
+                    }
+                } else if (d->ref_b[i] != d->cur_b) {
+                    /* alloc failure: the folded fallback (the old
+                     * tier, never a crash) */
+                    av1_buf3_release(d, d->ref_b[i]);
+                    __sync_fetch_and_add(&d->cur_b->rc, 1);
+                    av1_buf3_bind_ref(d, i, d->cur_b);
+                }
+            } else
+            if (d->buf3_on && d->fit_sh && d->dfd_v3) {
+                /* DFD v3: the slot takes a NATIVE triple rebuilt from
+                 * the quad-phase maps (NOT cur_b, which is the fit
+                 * plane; the folded plane never becomes a reference).
+                 * REBUILD ONCE PER FRAME and SHARE the refcounted
+                 * triple across every refreshed slot (keyframes
+                 * refresh all 8 -- per-slot rebuilds moved 8x12.4MB
+                 * of pure traffic per keyframe). */
+                if (d->v3_dslot_b &&
+                    d->v3_dslot_fc == d->frame_counter &&
+                    d->v3_dslot_os == d->obu_seq &&
+                    d->v3_dslot_idx == i) {
+                    /* DIRECT-SLOT: the strips already built this
+                     * sub's native triple -- bind it, no rebuild. */
+                    if (d->ref_b[i] != d->v3_dslot_b) {
+                        __sync_fetch_and_add(&d->v3_dslot_b->rc, 1);
+                        av1_buf3_release(d, d->ref_b[i]);
+                        av1_buf3_bind_ref(d, i, d->v3_dslot_b);
+                    }
+                    continue;
+                }
+                if (d->v3_refresh_fc != d->frame_counter ||
+                    d->v3_refresh_os != d->obu_seq || !d->v3_refresh_b) {
+                    int sb = 128;
+                    int bw = (f->frame_width + sb - 1) & ~(sb - 1);
+                    int bh = (f->frame_height + sb - 1) & ~(sb - 1);
+                    /* the NZ pooled acquire (the pack-down round) */
+                    av1_buf3_t *b = av1_buf3_acquire_nz(d, bw, bh);
+                    if (b) {
+                        dfdv3_slot_store(d, b->p, b->y_stride,
+                                         b->c_stride);
+                        av1_buf3_release(d, d->v3_refresh_b);
+                        d->v3_refresh_b = b;
+                        d->v3_refresh_fc = d->frame_counter;
+                        d->v3_refresh_os = d->obu_seq;
+                    }
+                }
+                if (d->v3_refresh_b) {
+                    if (d->ref_b[i] != d->v3_refresh_b) {
+                        __sync_fetch_and_add(
+                            &d->v3_refresh_b->rc, 1);
+                        av1_buf3_release(d, d->ref_b[i]);
+                        av1_buf3_bind_ref(d, i, d->v3_refresh_b);
+                    }
+                } else if (d->ref_b[i] != d->cur_b) {
+                    /* alloc failure: the folded fallback (the old
+                     * tier, never a crash) */
+                    av1_buf3_release(d, d->ref_b[i]);
+                    __sync_fetch_and_add(&d->cur_b->rc, 1);
+                    av1_buf3_bind_ref(d, i, d->cur_b);
+                }
+            } else
             if (d->buf3_on) {
                 if (d->ref_b[i] != d->cur_b) {
                     av1_buf3_release(d, d->ref_b[i]);
                     __sync_fetch_and_add(&d->cur_b->rc, 1);
                     av1_buf3_bind_ref(d, i, d->cur_b);
                 }
+            } else if (d->fit_sh && d->dfd_v3) {
+                /* legacy lane, v3: rebuild native into the slot */
+                if (d->ref[i][0])
+                    dfdv3_slot_store(d, d->ref[i], d->ref_y_stride[i],
+                                     d->ref_c_stride[i]);
             } else {
             size_t ys = (size_t)d->y_stride * d->buf_h;
-            size_t cs = (size_t)d->c_stride * (d->buf_h / 2);
+            /* DFD v6: the chroma slot copy carries the v6 chroma
+             * geometry (coded rows under v6; the helper). */
+            size_t cs = (size_t)d->c_stride * av1_chroma_rows(d);
             if (d->ref[i][0] && d->cur[0]) {
                 memcpy(d->ref[i][0], d->cur[0], ys);
                 memcpy(d->ref[i][1], d->cur[1], cs);
@@ -3611,6 +5042,13 @@ static void decode_frame_wrapup(av1dec_t *d) {
 #endif
     /* mf_rf / mf_mv live in the persistent wrapup scratch now -- no
      * per-frame free. */
+    /* THE PACK-DOWN (the sixteenth round), sync lane: the frame's
+     * native-triple caches and the exact-map family have no readers
+     * past this point (the emit reads cur / the slot bank; the next
+     * frame's ensure re-takes the pooled maps). Releasing here keeps
+     * the SYNC lane's footprint at the same banked-instead-of-live
+     * posture the foundry's READY transition enforces. */
+    av1ff_pack_down(d);
 
 #ifdef AV1_BLOCK_STATS
     /* debug: per-mi block info dump for damage cross-tabulation.
@@ -4215,6 +5653,374 @@ void av1dec_yuv420_to_bgra_cc(const uint8_t *y, const uint8_t *cb,
 #endif
     yuv420_to_bgra_cc_c(y, cb, cr, y_stride, c_stride, width, height,
                         bgra, cc);
+}
+
+/* ================================================================== */
+/* DisplayFit: the fit-scale present conversion (the v1.0.6 round).  */
+/*                                                                    */
+/* A SEPARATE exported present helper.  Every decode path above (and  */
+/* the sealed yuv420_to_*_cc kernels) is untouched; when the fit      */
+/* target is at or above the native frame this DELEGATES to the       */
+/* sealed av1dec_yuv420_to_bgra_cc, so fit == native is byte-for-byte */
+/* the v1.0.6 present BY CONSTRUCTION (and the caller's stage is       */
+/* native-sized in exactly that regime -- the two must agree).        */
+/*                                                                    */
+/* The fold: the SAME per-source-row chroma upsample (cc_vmix_c /     */
+/* cc_hmix_c, the x16 EXACT domain) as the sealed kernel, then a      */
+/* separable EXACT-AREA downscale -- horizontal per source row into    */
+/* fit_w-wide lines, vertical across them into the fit row -- and the */
+/* output pixels evaluate the SAME 2^20 color expressions as          */
+/* yuv420_to_bgra_cc_c, verbatim.  Tap weights are 16.0 fixed point   */
+/* normalized so each output's taps sum to EXACTLY 65536: every       */
+/* accumulation is a bounded int32 (sum <= 65536 * max_sample), the    */
+/* emit is one shift, and a single-tap span (the 1:1 degenerate)      */
+/* reproduces the source sample exactly.  Averaging in the x16 chroma */
+/* domain carries the upsample precision through the downscale (no    */
+/* 8-bit intermediate).                                               */
+/* ================================================================== */
+
+/* point-sample fallback at fit dims: the arena-OOM path and the
+ * BRAN_CCLEGACY twin's fit look (the sealed legacy kernel is the
+ * yuv420_to_bgra_c delta math; the cc nearest twin is the x16
+ * point-sample -- both reproduced here at fit coordinates). */
+static void yuv420_to_bgra_fit_nearest_c(const uint8_t *y, const uint8_t *cb,
+                                         const uint8_t *cr, int y_stride,
+                                         int c_stride, int width, int height,
+                                         int fit_w, int fit_h, uint8_t *bgra,
+                                         const av1_cc_t *cc, int legacy) {
+    for (int jo = 0; jo < fit_h; jo++) {
+        int j = (int)(((int64_t)jo * height) / fit_h);
+        if (j >= height) j = height - 1;
+        const uint8_t *yrow = y + (size_t)j * y_stride;
+        const uint8_t *urow = cb + (size_t)(j >> 1) * c_stride;
+        const uint8_t *vrow = cr + (size_t)(j >> 1) * c_stride;
+        uint8_t *out = bgra + (size_t)jo * fit_w * 4;
+        for (int xo = 0; xo < fit_w; xo++) {
+            int x = (int)(((int64_t)xo * width) / fit_w);
+            if (x >= width) x = width - 1;
+            if (legacy) {
+                /* yuv420_to_bgra_c's expressions at fit coords */
+                int Yv = yrow[x];
+                int U = urow[x >> 1] - 128;
+                int V = vrow[x >> 1] - 128;
+                int dR = (1402 * V + 512) >> 10;
+                int dG = (344 * U + 714 * V + 512) >> 10;
+                int dB = (1772 * U + 512) >> 10;
+                out[xo * 4 + 0] = (uint8_t)av1_clip_pix8(Yv + dB);
+                out[xo * 4 + 1] = (uint8_t)av1_clip_pix8(Yv - dG);
+                out[xo * 4 + 2] = (uint8_t)av1_clip_pix8(Yv + dR);
+                out[xo * 4 + 3] = 255;
+            } else {
+                /* the nearest twin's point geometry in the x16 domain:
+                 * cc_hmix_c(nearest) gives ul = 16 * chroma, so
+                 * U = 16*chroma - 2048 == sc.ul[x] - 2048 exactly */
+                int Yt = (yrow[x] - cc->y_off) * cc->y_mul;
+                int U = urow[x >> 1] * 16 - 2048;
+                int V = vrow[x >> 1] * 16 - 2048;
+                int R = (Yt + V * cc->r_v + CC_RND) >> 20;
+                int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;
+                int B = (Yt + U * cc->b_u + CC_RND) >> 20;
+                out[xo * 4 + 0] = (uint8_t)av1_clip_pix8(B);
+                out[xo * 4 + 1] = (uint8_t)av1_clip_pix8(G);
+                out[xo * 4 + 2] = (uint8_t)av1_clip_pix8(R);
+                out[xo * 4 + 3] = 255;
+            }
+        }
+    }
+}
+
+/* the per-output-pixel color math of yuv420_to_bgra_cc_c, verbatim --
+ * fed from the fit accumulators (already in the same domains: Y is a
+ * sample value, U/V are x16 mix values centered at 2048). */
+static void df_emit_row(uint8_t *out, const int32_t *aY, const int32_t *aU,
+                        const int32_t *aV, int fit_w, const av1_cc_t *cc) {
+    for (int xo = 0; xo < fit_w; xo++) {
+        int Yv = (aY[xo] + 32768) >> 16;
+        int Uv = (aU[xo] + 32768) >> 16;
+        int Vv = (aV[xo] + 32768) >> 16;
+        if (Yv < 0) Yv = 0;
+        if (Yv > 255) Yv = 255;
+        /* x16 EXACT chroma, 2^20 luma, ONE final round */
+        int Yt = (Yv - cc->y_off) * cc->y_mul;
+        int U = Uv - 2048;
+        int V = Vv - 2048;
+        int R = (Yt + V * cc->r_v + CC_RND) >> 20;
+        int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;
+        int B = (Yt + U * cc->b_u + CC_RND) >> 20;
+        out[xo * 4 + 0] = (uint8_t)av1_clip_pix8(B);
+        out[xo * 4 + 1] = (uint8_t)av1_clip_pix8(G);
+        out[xo * 4 + 2] = (uint8_t)av1_clip_pix8(R);
+        out[xo * 4 + 3] = 255;
+    }
+}
+
+static void df_build_taps(int fit_w, int width, int maxth,
+                          int32_t *hts_t, int32_t *htw_t, int32_t *htn);
+
+static void yuv420_to_bgra_cc_fit_c(const uint8_t *y, const uint8_t *cb,
+                                    const uint8_t *cr, int y_stride,
+                                    int c_stride, int width, int height,
+                                    int fit_w, int fit_h, uint8_t *bgra,
+                                    const av1_cc_t *cc) {
+    av1_cc_scratch sc;
+    if (!cc_scratch_init(&sc, width)) {
+        yuv420_to_bgra_fit_nearest_c(y, cb, cr, y_stride, c_stride, width,
+                                     height, fit_w, fit_h, bgra, cc, 0);
+        return;
+    }
+    int cw = (width + 1) >> 1, crows = (height + 1) >> 1;
+    int maxth = (width + fit_w - 1) / fit_w + 2;
+
+    /* the shared fit arena (TLS, grow-only): tap-major tables + the
+     * per-row H-box lines + the two vertical accumulator sets */
+    static _Thread_local uint8_t *df_arena;
+    static _Thread_local size_t df_arena_cap;
+    size_t need_taps = (size_t)fit_w * (size_t)maxth * 2 * sizeof(int32_t)
+                     + (size_t)fit_w * sizeof(int32_t)
+                     + (size_t)fit_w * 3 * sizeof(int32_t)   /* hb lines */
+                     + (size_t)fit_w * 6 * sizeof(int32_t);  /* 2 acc sets */
+    if (df_arena_cap < need_taps) {
+        size_t gw = need_taps * 2;
+        int32_t *nb = (int32_t *)realloc(df_arena, gw);
+        if (!nb) {
+            nb = (int32_t *)realloc(df_arena, need_taps);
+            if (!nb) {
+                cc_scratch_free(&sc);
+                yuv420_to_bgra_fit_nearest_c(y, cb, cr, y_stride, c_stride,
+                                             width, height, fit_w, fit_h,
+                                             bgra, cc, 0);
+                return;
+            }
+            gw = need_taps;
+        }
+        df_arena = (uint8_t *)nb;
+        df_arena_cap = gw;
+    }
+    int32_t *hts_t = (int32_t *)df_arena;                  /* fit_w*maxth */
+    int32_t *htw_t = hts_t + (size_t)fit_w * maxth;       /* fit_w*maxth */
+    int32_t *htn = htw_t + (size_t)fit_w * maxth;         /* fit_w */
+    int32_t *hby = htn + fit_w;                            /* fit_w */
+    int32_t *hbu = hby + fit_w;
+    int32_t *hbv = hbu + fit_w;
+    int32_t *accA = hbv + fit_w;                           /* 3*fit_w */
+    int32_t *accB = accA + 3 * fit_w;                       /* 3*fit_w */
+    df_build_taps(fit_w, width, maxth, hts_t, htw_t, htn);
+
+    /* ---- vertical bookkeeping: output row ko spans [koS, koE) in
+     * 16.16 source-row units.  Source rows arrive in order; a row can
+     * straddle at most two output rows (fit < src), so a two-row
+     * rolling accumulator pair (accA = open row, accB = next) covers
+     * every case.  Row weights: exact area rescaled by 65536/span --
+     * the same normalization as the table. */
+    int ko = 0;
+    int64_t koE = ((int64_t)1 * height << 16) / fit_h;
+    memset(accA, 0, (size_t)fit_w * 3 * sizeof(int32_t));
+    memset(accB, 0, (size_t)fit_w * 3 * sizeof(int32_t));
+    for (int j = 0; j < height && ko < fit_h; j++) {
+        int cj = j >> 1, jodd = j & 1;
+        const uint8_t *un = cc_neighbor_row(cb, c_stride, cj, crows, jodd);
+        const uint8_t *vn = cc_neighbor_row(cr, c_stride, cj, crows, jodd);
+        cc_vmix_c(sc.tu, cw, cb + (size_t)cj * c_stride, un, cc->csp,
+                  jodd, cc->nearest);
+        cc_vmix_c(sc.tv, cw, cr + (size_t)cj * c_stride, vn, cc->csp,
+                  jodd, cc->nearest);
+        cc_hmix_c(sc.ul, width, sc.tu, cc->csp, cc->nearest);
+        cc_hmix_c(sc.vl, width, sc.tv, cc->csp, cc->nearest);
+        const uint8_t *yrow = y + (size_t)j * y_stride;
+
+        /* H-box this source row once (luma + both x16 chroma lines) */
+        for (int xo = 0; xo < fit_w; xo++) {
+            int n = htn[xo];
+            int32_t sy = 0, su = 0, sv = 0;
+            for (int t = 0; t < n; t++) {
+                int32_t wv = htw_t[(size_t)t * fit_w + xo];
+                int k = hts_t[(size_t)t * fit_w + xo];
+                sy += wv * yrow[k];
+                su += wv * sc.ul[k];
+                sv += wv * sc.vl[k];
+            }
+            hby[xo] = (sy + 32768) >> 16;
+            hbu[xo] = (su + 32768) >> 16;
+            hbv[xo] = (sv + 32768) >> 16;
+        }
+
+        int64_t rs = (int64_t)j << 16, re = rs + 65536;
+        while (ko < fit_h && koE <= rs) {
+            /* close the open output row */
+            df_emit_row(bgra + (size_t)ko * fit_w * 4,
+                        accA, accA + fit_w, accA + 2 * fit_w, fit_w, cc);
+            ko++;
+            koE = ((int64_t)(ko + 1) * height << 16) / fit_h;
+            int32_t *sw = accA;
+            accA = accB;
+            accB = sw;
+            memset(accB, 0, (size_t)fit_w * 3 * sizeof(int32_t));
+        }
+        if (ko >= fit_h) break;
+        int64_t koS = ((int64_t)ko * height << 16) / fit_h;
+        int64_t span = koE - koS;
+        int64_t ov1 = (re < koE ? re : koE) - rs;
+        if (ov1 < 0) ov1 = 0;
+        int32_t w1 = (int32_t)((ov1 * 65536) / span);
+        int32_t w2 = 0;
+        int64_t ov2 = re - koE;
+        if (ov2 > 0 && ko + 1 < fit_h) w2 = (int32_t)((ov2 * 65536)
+                    / ((((int64_t)(ko + 2) * height << 16) / fit_h) - koE));
+        for (int xo = 0; xo < fit_w; xo++) {
+            if (w1) {
+                accA[xo] += w1 * hby[xo];
+                accA[fit_w + xo] += w1 * hbu[xo];
+                accA[2 * fit_w + xo] += w1 * hbv[xo];
+            }
+            if (w2) {
+                accB[xo] += w2 * hby[xo];
+                accB[fit_w + xo] += w2 * hbu[xo];
+                accB[2 * fit_w + xo] += w2 * hbv[xo];
+            }
+        }
+    }
+    if (ko < fit_h)
+        df_emit_row(bgra + (size_t)ko * fit_w * 4,
+                    accA, accA + fit_w, accA + 2 * fit_w, fit_w, cc);
+    cc_scratch_free(&sc);
+}
+
+
+#if defined(__x86_64__) || defined(_M_X64)
+/* the AVX2 fold (defined with the SIMD twins below -- after cc_lines_avx2
+ * / CC_SAT8 / cc_k_t; bit-identical to the C kernel by construction) */
+static int dfit_have_avx2(void);
+static void yuv420_to_bgra_cc_fit_avx2(const uint8_t *y, const uint8_t *cb,
+                                       const uint8_t *cr, int y_stride,
+                                       int c_stride, int width, int height,
+                                       int fit_w, int fit_h, uint8_t *bgra,
+                                       const av1_cc_t *cc);
+#endif
+/* ---- the horizontal tap table, TAP-MAJOR + zero-filled --------------
+ * (the v1.0.6 speed round).  Layout: hts_t[t*fit_w + k] = source
+ * column, htw_t[t*fit_w + k] = weight, htn[k] = tap count, with the
+ * slots t >= htn[k] ZERO-FILLED (weight 0, index 0) so a lane
+ * sweeping past a column's tap count adds exact zeros -- the AVX2
+ * fold below processes 8 output columns per vector and needs the
+ * invariants "index always in range, weight 0 past the count".  The
+ * VALUES are the v1.0.6 sealed table verbatim: spans in 16.16, exact
+ * area rescaled by 65536/span, floor + sprinkle-back so each
+ * column's taps sum to EXACTLY 65536.  The C fallback reads the
+ * same table (htn-bounded), so C and AVX2 produce bit-identical
+ * accumulations (integer adds, order-free). */
+static void df_build_taps(int fit_w, int width, int maxth,
+                          int32_t *hts_t, int32_t *htw_t, int32_t *htn) {
+    for (int k = 0; k < fit_w; k++) {
+        int64_t S = ((int64_t)k * width << 16) / fit_w;
+        int64_t E = ((int64_t)(k + 1) * width << 16) / fit_w;
+        int64_t span = E - S;
+        int n = 0;
+        int64_t acc = 0;
+        for (int t = (int)(S >> 16); n < maxth && t < width; t++) {
+            int64_t rs = (int64_t)t << 16, re = rs + 65536;
+            int64_t ov = (re < E ? re : E) - (rs > S ? rs : S);
+            if (ov <= 0) {
+                if (rs >= E) break;
+                continue;
+            }
+            int32_t wv = (int32_t)((ov * 65536) / span);
+            hts_t[(size_t)n * fit_w + k] = t;   /* slot = TAP NUMBER,
+                 * value = source column (the reader sweeps tap slots) */
+            htw_t[(size_t)n * fit_w + k] = wv;
+            acc += wv;
+            n++;
+            if (re >= E) break;
+        }
+        /* normalize: the taps must sum to EXACTLY 65536 (the int32
+         * bound and the 1:1 degenerate both depend on it).  The
+         * per-tap floor loses < n total; sprinkle it back. */
+        if (n <= 0) {   /* unreachable (span >= 65536); point-sample */
+            n = 1;
+            hts_t[(size_t)0 * fit_w + k] = 0;
+            htw_t[(size_t)0 * fit_w + k] = 0;
+            acc = 0;
+        }
+        while (acc != 65536) {
+            int32_t d = (int32_t)(65536 - acc);
+            if (d > 0) {
+                for (int t = 0; t < n && acc < 65536; t++, acc++)
+                    htw_t[(size_t)t * fit_w + k]++;
+            } else {
+                htw_t[(size_t)(n - 1) * fit_w + k] += d;
+                acc = 65536;
+            }
+        }
+        htn[k] = n;
+    }
+    /* zero-fill the unused slots (weight 0 / index 0) for the SIMD
+     * lanes that sweep past a column's count */
+    for (int k = 0; k < fit_w; k++) {
+        for (int t = htn[k]; t < maxth; t++) {
+            hts_t[(size_t)t * fit_w + k] = 0;
+            htw_t[(size_t)t * fit_w + k] = 0;
+        }
+    }
+}
+
+void av1dec_yuv420_to_bgra_cc_fit(const uint8_t *y, const uint8_t *cb,
+                                 const uint8_t *cr, int y_stride,
+                                 int c_stride, int width, int height,
+                                 int fit_w, int fit_h, uint8_t *bgra,
+                                 const av1_cc_t *cc) {
+    /* THE AVX2 FOLD (the v1.0.6 speed round -- the field's 4K case
+     * measured 43ms/frame on the C kernel vs 4.9ms for the sealed
+     * native AVX2 convert, so the fit lane was a net LOSS on the
+     * box; the fold brings the fit convert to native-class cost).
+     * Dispatch (see av1dec_yuv420_to_bgra_cc_fit_lane): AVX2
+     * present, not legacy, csp 0 or nearest; BRAN_NO_AVX2FIT=1 pins
+     * the C twin (the A/B differential; both are bit-identical --
+     * df_ktest T7 + the DFHASH run-vs-run gates prove it). */
+    av1dec_yuv420_to_bgra_cc_fit_lane(y, cb, cr, y_stride, c_stride, width,
+                                      height, fit_w, fit_h, bgra, cc, 0);
+}
+
+/* the lane-forcing twin (the ktest T7 differential): force_c == 1 pins
+ * the C kernel in-process, so the AVX2 fold's bit-exactness is a plain
+ * memcmp against its own scalar twin at any geometry.  The clamps and
+ * the sealed-native delegation run identically in both lanes. */
+void av1dec_yuv420_to_bgra_cc_fit_lane(const uint8_t *y, const uint8_t *cb,
+                                       const uint8_t *cr, int y_stride,
+                                       int c_stride, int width, int height,
+                                       int fit_w, int fit_h, uint8_t *bgra,
+                                       const av1_cc_t *cc, int force_c) {
+    if (!bgra || width <= 0 || height <= 0) return;
+    /* per-axis clamp (never upscale an axis).  BOTH axes native (or a
+     * degenerate fit) -- and only then -- DELEGATES to the sealed
+     * kernel: the caller's stage is native-sized in exactly that
+     * regime (the player's governor disarms at native; a standalone
+     * caller delegating must size for the native frame, as the header
+     * contract says).  A ONE-AXIS fit (the other axis clamped to
+     * native) runs the resampler with an identity axis -- a single
+     * full-weight tap per output, which reproduces the source sample
+     * exactly, so the clamped axis is pass-through. */
+    if (fit_w > width) fit_w = width;
+    if (fit_h > height) fit_h = height;
+    if (fit_w < 2) fit_w = 2;
+    if (fit_h < 2) fit_h = 2;
+    if (fit_w >= width && fit_h >= height) {
+        av1dec_yuv420_to_bgra_cc(y, cb, cr, y_stride, c_stride, width,
+                                 height, bgra, cc);
+        return;
+    }
+    if (!cc || cc->legacy) {
+        yuv420_to_bgra_fit_nearest_c(y, cb, cr, y_stride, c_stride, width,
+                                     height, fit_w, fit_h, bgra, cc, 1);
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!force_c && dfit_have_avx2() && (cc->nearest || cc->csp == 0)) {
+        yuv420_to_bgra_cc_fit_avx2(y, cb, cr, y_stride, c_stride, width,
+                                   height, fit_w, fit_h, bgra, cc);
+        return;
+    }
+#endif
+    yuv420_to_bgra_cc_fit_c(y, cb, cr, y_stride, c_stride, width, height,
+                            fit_w, fit_h, bgra, cc);
 }
 
 /* internal: every in-decoder RGB emit resolves the decoder's own
@@ -5920,6 +7726,868 @@ static void yuv420_to_bgra_cc_row_avx2(const uint8_t *yrow,
     }
 }
 
+/* ==================================================================
+ * THE R17 CHROMA PASSTHROUGH CONVERTERS (4:4:4-position chroma).
+ *
+ * The DFD fit lanes decode chroma at its CODED geometry (1920x1080
+ * for a 4K-on-1080p session) -- exactly the display's own chroma
+ * rate: a 4K 4:2:0 stream's chroma grid maps 1:1 onto the 1080p
+ * monitor, so the SHARPEST possible presentation hands those planes
+ * through with NO resampling at all. The legacy emit folded the
+ * coded chroma 2x2 down to 960x540 and the present bilinear-
+ * upsampled it back -- two resampling passes of pure loss, the
+ * chroma-edge softness the field reported as the residual "tiny
+ * bit of color bleeding" (the decode-side residue is provably
+ * invisible: 5-19 isolated deviating pixels per frame on the worst
+ * frames, symmetric, no patches). These converters take (luma WxH,
+ * chroma WxH at the same grid) and run the SAME x16-exact 2^20
+ * color algebra as the cc twins -- the ONLY difference is the
+ * chroma sample source: ul[x] = cb[x] << 4, no vmix/hmix.
+ * ================================================================== */
+/* ================================================================== */
+/* THE R21 EXACT-COMPOSITE CHROMA (the cfull display kernel)           */
+/*                                                                    */
+/* The r17/r19 passthrough displayed the CODED chroma 1:1 (point       */
+/* sample, no filtering) -- the field read it back as "colors mostly   */
+/* gray and more color bleeding" (every 4:2:0 coding block edge at     */
+/* display resolution). The r20 deblock layered on top of that washed  */
+/* the chroma toward neutral. THE R21 KERNEL replaces the 1:1 with     */
+/* the mathematically exact composite: what the sealed 420 cc upsample */
+/* would have shown at the FOUR NATIVE SUB-POSITIONS under each        */
+/* display pixel, averaged -- i.e. the chroma the native-class         */
+/* reference (decode 4K, convert to RGB at 4K, area-fold RGB 2x2 to    */
+/* 1080p) carries. One pass, no double resample, no unfiltered sample: */
+/*                                                                    */
+/* Derived symbolically from the sealed cc kernels (scripts/           */
+/* r21_composite_derive.py): with the coded chroma C(row, col) and     */
+/* the display pixel (x, y) folding native (2x..2x+1) x (2y..2y+1),    */
+/* the four sub-position x16 values are                               */
+/*   csp0 (between, the default): v = 3C(y)+C(y-1) | 3C(y)+C(y+1);     */
+/*     h = 3v(x)+v(x-1) | 3v(x)+v(x+1).  Summing the four and folding  */
+/*     gives the separable [1 6 1]/8 x [1 6 1]/8 3x3:                  */
+/*     S = 36*C(y,x) + 6*(C(y-1,x)+C(y+1,x)+C(y,x-1)+C(y,x+1))         */
+/*         + C(y-1,x-1)+C(y-1,x+1)+C(y+1,x-1)+C(y+1,x+1)               */
+/*   csp2 (co-sited both axes): the quarter-bilinear degenerates to    */
+/*     the point sample on even positions; the composite is the       */
+/*     [9 3; 3 1]/16 2x2:                                             */
+/*     S = 36*C(y,x) + 12*C(y,x+1) + 12*C(y+1,x) + 4*C(y+1,x+1)        */
+/* In both cases the display value is fold(S) = (S+2)>>2 with the     */
+/* codebase's round-half-even adjust ("(S&3)==2 && (v&1) -> v--"),    */
+/* S in the x16 exact domain (DC: S=64*C -> v=16*C, the sample's own   */
+/* x16 value -- a flat field maps to itself bit-exactly). Edge         */
+/* convention: replicate clamp, the cc_neighbor_row rule. csp1 and    */
+/* the nearest pin keep the 1:1 (rare geometry / the isolation A/B).   */
+/* The C and AVX2 twins evaluate the SAME integer expressions          */
+/* (epi16 throughout: max S = 36*255+6*4*255+4*255 = 16320 << 32767).  */
+/* ================================================================== */
+static void cc_cfull_comp0_c(uint16_t *dst, const uint8_t *rup,
+                             const uint8_t *rc, const uint8_t *rdn,
+                             int width) {
+    for (int x = 0; x < width; x++) {
+        int x0 = x ? x - 1 : 0;
+        int x2 = (x < width - 1) ? x + 1 : width - 1;
+        int s = 36 * (int)rc[x]
+              + 6 * ((int)rup[x] + (int)rdn[x] + (int)rc[x0] + (int)rc[x2])
+              + (int)rup[x0] + (int)rup[x2]
+              + (int)rdn[x0] + (int)rdn[x2];
+        int v = (s + 2) >> 2;
+        if ((s & 3) == 2 && (v & 1)) v--;
+        dst[x] = (uint16_t)v;
+    }
+}
+
+static void cc_cfull_comp2_c(uint16_t *dst, const uint8_t *rc,
+                             const uint8_t *rdn, int width) {
+    for (int x = 0; x < width; x++) {
+        int x2 = (x < width - 1) ? x + 1 : width - 1;
+        int s = 36 * (int)rc[x] + 12 * (int)rc[x2]
+              + 12 * (int)rdn[x] + 4 * (int)rdn[x2];
+        int v = (s + 2) >> 2;
+        if ((s & 3) == 2 && (v & 1)) v--;
+        dst[x] = (uint16_t)v;
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+/* the AVX2 twins: bit-identical to the C builders (integer adds in
+ * epi16, order-free; the same (s+2)>>2 and the same even adjust).
+ * The x-1/x+1 neighbors come from misaligned loads at (src+x-1) /
+ * (src+x+1); lanes 0 and width-1 are computed scalar (the replicate
+ * clamp) so no load ever touches a byte outside the row. */
+__attribute__((target("avx2")))
+static void cc_cfull_comp0_avx2(uint16_t *dst, const uint8_t *rup,
+                                const uint8_t *rc, const uint8_t *rdn,
+                                int width) {
+    if (width < 2) { cc_cfull_comp0_c(dst, rup, rc, rdn, width); return; }
+    const __m256i two = _mm256_set1_epi16(2);
+    const __m256i three6 = _mm256_set1_epi16(36);
+    const __m256i six = _mm256_set1_epi16(6);
+    int x = 1;   /* lane 0 (x=0) scalar: its x-1 neighbor replicates */
+    cc_cfull_comp0_c(dst, rup, rc, rdn, 1);
+    for (; x + 16 <= width - 1; x += 16) {
+        __m256i up = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rup + x)));
+        __m256i c = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rc + x)));
+        __m256i dn = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rdn + x)));
+        /* x-1 / x+1 neighbors: misaligned loads, in-row by the loop
+         * bounds (x >= 1, x+16 <= width-1) */
+        __m256i upm = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rup + x - 1)));
+        __m256i upp = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rup + x + 1)));
+        __m256i cm = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rc + x - 1)));
+        __m256i cp = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rc + x + 1)));
+        __m256i dnm = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rdn + x - 1)));
+        __m256i dnp = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rdn + x + 1)));
+        __m256i cross = _mm256_add_epi16(
+            _mm256_add_epi16(up, dn),
+            _mm256_add_epi16(cm, cp));
+        __m256i corners = _mm256_add_epi16(
+            _mm256_add_epi16(upm, upp),
+            _mm256_add_epi16(dnm, dnp));
+        __m256i s = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_mullo_epi16(c, three6),
+                             _mm256_mullo_epi16(cross, six)),
+            corners);
+        __m256i v = _mm256_srai_epi16(_mm256_add_epi16(s, two), 2);
+        /* the even adjust: v-- where (s&3)==2 && (v&1) */
+        __m256i sand3 = _mm256_and_si256(s, _mm256_set1_epi16(3));
+        __m256i is2 = _mm256_cmpeq_epi16(sand3, _mm256_set1_epi16(2));
+        __m256i vodd = _mm256_and_si256(v, _mm256_set1_epi16(1));
+        __m256i adj = _mm256_and_si256(is2, vodd);
+        v = _mm256_sub_epi16(v, adj);
+        _mm256_storeu_si256((__m256i *)(dst + x), v);
+    }
+    for (; x < width; x++) {
+        int x0 = x ? x - 1 : 0, x2 = (x < width - 1) ? x + 1 : width - 1;
+        int sv = 36 * (int)rc[x]
+              + 6 * ((int)rup[x] + (int)rdn[x] + (int)rc[x0] + (int)rc[x2])
+              + (int)rup[x0] + (int)rup[x2]
+              + (int)rdn[x0] + (int)rdn[x2];
+        int vv = (sv + 2) >> 2;
+        if ((sv & 3) == 2 && (vv & 1)) vv--;
+        dst[x] = (uint16_t)vv;
+    }
+}
+
+__attribute__((target("avx2")))
+static void cc_cfull_comp2_avx2(uint16_t *dst, const uint8_t *rc,
+                                const uint8_t *rdn, int width) {
+    if (width < 2) { cc_cfull_comp2_c(dst, rc, rdn, width); return; }
+    const __m256i two = _mm256_set1_epi16(2);
+    const __m256i w36 = _mm256_set1_epi16(36);
+    const __m256i w12 = _mm256_set1_epi16(12);
+    const __m256i w4 = _mm256_set1_epi16(4);
+    int x = 0;
+    for (; x + 16 <= width; x += 16) {
+        __m256i c = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rc + x)));
+        __m256i dn = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rdn + x)));
+        __m256i cp = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rc + x + 1)));
+        __m256i dnp = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(rdn + x + 1)));
+        __m256i s = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_mullo_epi16(c, w36),
+                             _mm256_mullo_epi16(cp, w12)),
+            _mm256_add_epi16(_mm256_mullo_epi16(dn, w12),
+                             _mm256_mullo_epi16(dnp, w4)));
+        __m256i v = _mm256_srai_epi16(_mm256_add_epi16(s, two), 2);
+        __m256i sand3 = _mm256_and_si256(s, _mm256_set1_epi16(3));
+        __m256i is2 = _mm256_cmpeq_epi16(sand3, _mm256_set1_epi16(2));
+        __m256i vodd = _mm256_and_si256(v, _mm256_set1_epi16(1));
+        __m256i adj = _mm256_and_si256(is2, vodd);
+        v = _mm256_sub_epi16(v, adj);
+        _mm256_storeu_si256((__m256i *)(dst + x), v);
+    }
+    for (; x < width; x++) {
+        int x2 = (x < width - 1) ? x + 1 : width - 1;
+        int sv = 36 * (int)rc[x] + 12 * (int)rc[x2]
+              + 12 * (int)rdn[x] + 4 * (int)rdn[x2];
+        int vv = (sv + 2) >> 2;
+        if ((sv & 3) == 2 && (vv & 1)) vv--;
+        dst[x] = (uint16_t)vv;
+    }
+}
+#endif  /* x86_64 */
+
+static void yuv_cfull_to_rgb_cc_c(const uint8_t *y, const uint8_t *cb,
+                                  const uint8_t *cr, int y_stride,
+                                  int c_stride, int width, int height,
+                                  uint8_t *rgb, const av1_cc_t *cc) {
+    if (!rgb) return;
+    /* the R21 composite: csp0/csp2 get the exact-fold chroma; csp1
+     * and the nearest pin keep the 1:1 point sample. */
+    int comp = (cc->csp == 0) ? 1 : (cc->csp == 2) ? 2 : 0;
+    if (cc->nearest) comp = 0;
+    for (int j = 0; j < height; j++) {
+        const uint8_t *yrow = y + (size_t)j * y_stride;
+        const uint8_t *urow = cb + (size_t)j * c_stride;
+        const uint8_t *vrow = cr + (size_t)j * c_stride;
+        const uint8_t *uup = cb + (size_t)(j ? j - 1 : 0) * c_stride;
+        const uint8_t *udn = cb + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+        const uint8_t *vup = cr + (size_t)(j ? j - 1 : 0) * c_stride;
+        const uint8_t *vdn = cr + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+        uint8_t *out = rgb + (size_t)j * width * 3;
+        for (int x = 0; x < width; x++) {
+            int Yt = (yrow[x] - cc->y_off) * cc->y_mul;
+            int U, V;
+            if (comp == 1) {
+                int x0 = x ? x - 1 : 0;
+                int x2 = (x < width - 1) ? x + 1 : width - 1;
+                int su = 36 * urow[x] + 6 * (uup[x] + udn[x] + urow[x0] + urow[x2])
+                        + uup[x0] + uup[x2] + udn[x0] + udn[x2];
+                int sv = 36 * vrow[x] + 6 * (vup[x] + vdn[x] + vrow[x0] + vrow[x2])
+                        + vup[x0] + vup[x2] + vdn[x0] + vdn[x2];
+                int uu = (su + 2) >> 2;
+                int vv = (sv + 2) >> 2;
+                if ((su & 3) == 2 && (uu & 1)) uu--;
+                if ((sv & 3) == 2 && (vv & 1)) vv--;
+                U = uu - 2048;
+                V = vv - 2048;
+            } else if (comp == 2) {
+                int x2 = (x < width - 1) ? x + 1 : width - 1;
+                int su = 36 * urow[x] + 12 * urow[x2] + 12 * udn[x] + 4 * udn[x2];
+                int sv = 36 * vrow[x] + 12 * vrow[x2] + 12 * vdn[x] + 4 * vdn[x2];
+                int uu = (su + 2) >> 2;
+                int vv = (sv + 2) >> 2;
+                if ((su & 3) == 2 && (uu & 1)) uu--;
+                if ((sv & 3) == 2 && (vv & 1)) vv--;
+                U = uu - 2048;
+                V = vv - 2048;
+            } else {
+                U = (urow[x] << 4) - 2048;
+                V = (vrow[x] << 4) - 2048;
+            }
+            int R = (Yt + V * cc->r_v + CC_RND) >> 20;
+            int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;
+            int B = (Yt + U * cc->b_u + CC_RND) >> 20;
+            out[x * 3 + 0] = (uint8_t)av1_clip_pix8(R);
+            out[x * 3 + 1] = (uint8_t)av1_clip_pix8(G);
+            out[x * 3 + 2] = (uint8_t)av1_clip_pix8(B);
+        }
+    }
+}
+
+static void yuv_cfull_to_bgra_cc_c(const uint8_t *y, const uint8_t *cb,
+                                   const uint8_t *cr, int y_stride,
+                                   int c_stride, int width, int height,
+                                   uint8_t *bgra, const av1_cc_t *cc) {
+    if (!bgra) return;
+    int comp = (cc->csp == 0) ? 1 : (cc->csp == 2) ? 2 : 0;
+    if (cc->nearest) comp = 0;
+    for (int j = 0; j < height; j++) {
+        const uint8_t *yrow = y + (size_t)j * y_stride;
+        const uint8_t *urow = cb + (size_t)j * c_stride;
+        const uint8_t *vrow = cr + (size_t)j * c_stride;
+        const uint8_t *uup = cb + (size_t)(j ? j - 1 : 0) * c_stride;
+        const uint8_t *udn = cb + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+        const uint8_t *vup = cr + (size_t)(j ? j - 1 : 0) * c_stride;
+        const uint8_t *vdn = cr + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+        uint8_t *out = bgra + (size_t)j * width * 4;
+        for (int x = 0; x < width; x++) {
+            int Yt = (yrow[x] - cc->y_off) * cc->y_mul;
+            int U, V;
+            if (comp == 1) {
+                int x0 = x ? x - 1 : 0;
+                int x2 = (x < width - 1) ? x + 1 : width - 1;
+                int su = 36 * urow[x] + 6 * (uup[x] + udn[x] + urow[x0] + urow[x2])
+                        + uup[x0] + uup[x2] + udn[x0] + udn[x2];
+                int sv = 36 * vrow[x] + 6 * (vup[x] + vdn[x] + vrow[x0] + vrow[x2])
+                        + vup[x0] + vup[x2] + vdn[x0] + vdn[x2];
+                int uu = (su + 2) >> 2;
+                int vv = (sv + 2) >> 2;
+                if ((su & 3) == 2 && (uu & 1)) uu--;
+                if ((sv & 3) == 2 && (vv & 1)) vv--;
+                U = uu - 2048;
+                V = vv - 2048;
+            } else if (comp == 2) {
+                int x2 = (x < width - 1) ? x + 1 : width - 1;
+                int su = 36 * urow[x] + 12 * urow[x2] + 12 * udn[x] + 4 * udn[x2];
+                int sv = 36 * vrow[x] + 12 * vrow[x2] + 12 * vdn[x] + 4 * vdn[x2];
+                int uu = (su + 2) >> 2;
+                int vv = (sv + 2) >> 2;
+                if ((su & 3) == 2 && (uu & 1)) uu--;
+                if ((sv & 3) == 2 && (vv & 1)) vv--;
+                U = uu - 2048;
+                V = vv - 2048;
+            } else {
+                U = (urow[x] << 4) - 2048;
+                V = (vrow[x] << 4) - 2048;
+            }
+            int R = (Yt + V * cc->r_v + CC_RND) >> 20;
+            int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;
+            int B = (Yt + U * cc->b_u + CC_RND) >> 20;
+            out[x * 4 + 0] = (uint8_t)av1_clip_pix8(B);
+            out[x * 4 + 1] = (uint8_t)av1_clip_pix8(G);
+            out[x * 4 + 2] = (uint8_t)av1_clip_pix8(R);
+            out[x * 4 + 3] = 255;
+        }
+    }
+}
+
+/* the 1:1 x16 fill (16 bytes -> 16 words << 4) feeding the sealed
+ * AVX2 row kernels verbatim */
+__attribute__((target("avx2")))
+static void cc_fill144_avx2(uint16_t *dst, const uint8_t *src, int width) {
+    int x = 0;
+    for (; x + 16 <= width; x += 16) {
+        __m128i v8 = _mm_loadu_si128((const __m128i *)(src + x));
+        __m256i w = _mm256_slli_epi16(_mm256_cvtepu8_epi16(v8), 4);
+        _mm_storeu_si128((__m128i *)(dst + x),
+                         _mm256_castsi256_si128(w));
+        _mm_storeu_si128((__m128i *)(dst + x + 8),
+                         _mm256_extracti128_si256(w, 1));
+    }
+    for (; x < width; x++) dst[x] = (uint16_t)(src[x] << 4);
+}
+
+void av1dec_yuv_cfull_to_rgb_cc(const uint8_t *y, const uint8_t *cb,
+                                const uint8_t *cr, int y_stride,
+                                int c_stride, int width, int height,
+                                uint8_t *rgb, const av1_cc_t *cc) {
+    if (width <= 0 || height <= 0 || !cc || cc->legacy) {
+        /* the legacy twin's plain math, chroma 1:1 */
+        if (rgb && cc) {
+            for (int j = 0; j < height; j++) {
+                const uint8_t *yrow = y + (size_t)j * y_stride;
+                const uint8_t *urow = cb + (size_t)j * c_stride;
+                const uint8_t *vrow = cr + (size_t)j * c_stride;
+                uint8_t *out = rgb + (size_t)j * width * 3;
+                for (int x = 0; x < width; x++) {
+                    int Y = yrow[x];
+                    int U = urow[x] - 128, V = vrow[x] - 128;
+                    out[x * 3 + 0] = (uint8_t)av1_clip_pix8(
+                        Y + ((1402 * V + 512) >> 10));
+                    out[x * 3 + 1] = (uint8_t)av1_clip_pix8(
+                        Y - ((344 * U + 714 * V + 512) >> 10));
+                    out[x * 3 + 2] = (uint8_t)av1_clip_pix8(
+                        Y + ((1772 * U + 512) >> 10));
+                }
+            }
+        }
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (yuvrgb_have_avx2()) {
+        av1_cc_scratch sc;
+        if (!cc_scratch_init(&sc, width)) {
+            yuv_cfull_to_rgb_cc_c(y, cb, cr, y_stride, c_stride, width,
+                                  height, rgb, cc);
+            return;
+        }
+        cc_k_t k;
+        cc_k_init(&k, cc);
+        /* the R21 composite line build: csp0/csp2 fold the coded
+         * chroma exactly; csp1/nearest keep the 1:1 fill144. */
+        int comp = (cc->csp == 0) ? 1 : (cc->csp == 2) ? 2 : 0;
+        if (cc->nearest) comp = 0;
+        for (int j = 0; j < height; j++) {
+            const uint8_t *urow = cb + (size_t)j * c_stride;
+            const uint8_t *vrow = cr + (size_t)j * c_stride;
+            const uint8_t *uup = cb + (size_t)(j ? j - 1 : 0) * c_stride;
+            const uint8_t *udn = cb + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+            const uint8_t *vup = cr + (size_t)(j ? j - 1 : 0) * c_stride;
+            const uint8_t *vdn = cr + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+            if (comp == 1) {
+                cc_cfull_comp0_avx2(sc.ul, uup, urow, udn, width);
+                cc_cfull_comp0_avx2(sc.vl, vup, vrow, vdn, width);
+            } else if (comp == 2) {
+                cc_cfull_comp2_avx2(sc.ul, urow, udn, width);
+                cc_cfull_comp2_avx2(sc.vl, vrow, vdn, width);
+            } else {
+                cc_fill144_avx2(sc.ul, urow, width);
+                cc_fill144_avx2(sc.vl, vrow, width);
+            }
+            yuv420_to_rgb_cc_row_avx2(y + (size_t)j * y_stride,
+                                      sc.ul, sc.vl, width,
+                                      rgb + (size_t)j * width * 3, cc, &k);
+        }
+        cc_scratch_free(&sc);
+        return;
+    }
+#endif
+    yuv_cfull_to_rgb_cc_c(y, cb, cr, y_stride, c_stride, width, height,
+                          rgb, cc);
+}
+
+void av1dec_yuv_cfull_to_bgra_cc(const uint8_t *y, const uint8_t *cb,
+                                 const uint8_t *cr, int y_stride,
+                                 int c_stride, int width, int height,
+                                 uint8_t *bgra, const av1_cc_t *cc) {
+    if (width <= 0 || height <= 0 || !cc || cc->legacy) {
+        /* the legacy twin's plain math, chroma 1:1 */
+        if (bgra && cc) {
+            for (int j = 0; j < height; j++) {
+                const uint8_t *yrow = y + (size_t)j * y_stride;
+                const uint8_t *urow = cb + (size_t)j * c_stride;
+                const uint8_t *vrow = cr + (size_t)j * c_stride;
+                uint8_t *out = bgra + (size_t)j * width * 4;
+                for (int x = 0; x < width; x++) {
+                    int Y = yrow[x];
+                    int U = urow[x] - 128, V = vrow[x] - 128;
+                    out[x * 4 + 0] = (uint8_t)av1_clip_pix8(
+                        Y + ((1772 * U + 512) >> 10));
+                    out[x * 4 + 1] = (uint8_t)av1_clip_pix8(
+                        Y - ((344 * U + 714 * V + 512) >> 10));
+                    out[x * 4 + 2] = (uint8_t)av1_clip_pix8(
+                        Y + ((1402 * V + 512) >> 10));
+                    out[x * 4 + 3] = 255;
+                }
+            }
+        }
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (yuvrgb_have_avx2()) {
+        av1_cc_scratch sc;
+        if (!cc_scratch_init(&sc, width)) {
+            yuv_cfull_to_bgra_cc_c(y, cb, cr, y_stride, c_stride, width,
+                                   height, bgra, cc);
+            return;
+        }
+        cc_k_t k;
+        cc_k_init(&k, cc);
+        /* the R21 composite line build (see the rgb twin above) */
+        int comp = (cc->csp == 0) ? 1 : (cc->csp == 2) ? 2 : 0;
+        if (cc->nearest) comp = 0;
+        for (int j = 0; j < height; j++) {
+            const uint8_t *urow = cb + (size_t)j * c_stride;
+            const uint8_t *vrow = cr + (size_t)j * c_stride;
+            const uint8_t *uup = cb + (size_t)(j ? j - 1 : 0) * c_stride;
+            const uint8_t *udn = cb + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+            const uint8_t *vup = cr + (size_t)(j ? j - 1 : 0) * c_stride;
+            const uint8_t *vdn = cr + (size_t)(j < height - 1 ? j + 1 : height - 1) * c_stride;
+            if (comp == 1) {
+                cc_cfull_comp0_avx2(sc.ul, uup, urow, udn, width);
+                cc_cfull_comp0_avx2(sc.vl, vup, vrow, vdn, width);
+            } else if (comp == 2) {
+                cc_cfull_comp2_avx2(sc.ul, urow, udn, width);
+                cc_cfull_comp2_avx2(sc.vl, vrow, vdn, width);
+            } else {
+                cc_fill144_avx2(sc.ul, urow, width);
+                cc_fill144_avx2(sc.vl, vrow, width);
+            }
+            yuv420_to_bgra_cc_row_avx2(y + (size_t)j * y_stride,
+                                       sc.ul, sc.vl, width,
+                                       bgra + (size_t)j * width * 4, cc, &k);
+        }
+        cc_scratch_free(&sc);
+        return;
+    }
+#endif
+    yuv_cfull_to_bgra_cc_c(y, cb, cr, y_stride, c_stride, width, height,
+                           bgra, cc);
+}
+
+/* the fit emit, AVX2: df_emit_row's exact expressions fed from the
+ * vertical accumulators (int32 rows, fit_w each).  The C reference:
+ *   Yv = (aY[xo] + 32768) >> 16, clamped 0..255 (an 8-bit sample
+ *   average); Uv/Vv unclamped (x16 chroma domain, <= 4080 by
+ *   construction); then the SAME 2^20 color algebra as the sealed
+ *   row kernel (k->rnd == CC_RND == 1<<19). */
+__attribute__((target("avx2"), always_inline))
+static inline void df_emit_row_avx2(uint8_t *out, const int32_t *aY,
+                                    const int32_t *aU, const int32_t *aV,
+                                    int fit_w, const av1_cc_t *cc,
+                                    const cc_k_t *k) {
+    const __m128i ff = _mm_set1_epi8((char)0xFF);
+    const __m256i z0 = _mm256_setzero_si256();
+    const __m256i z255 = _mm256_set1_epi32(255);
+    const __m256i rnd16 = _mm256_set1_epi32(32768);
+    int xo = 0;
+    for (; xo + 8 <= fit_w; xo += 8) {
+        __m256i Yv = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_loadu_si256(
+                (const __m256i *)(const void *)(aY + xo)), rnd16), 16);
+        Yv = _mm256_min_epi32(_mm256_max_epi32(Yv, z0), z255);
+        __m256i Uv = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_loadu_si256(
+                (const __m256i *)(const void *)(aU + xo)), rnd16), 16);
+        __m256i Vv = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_loadu_si256(
+                (const __m256i *)(const void *)(aV + xo)), rnd16), 16);
+        __m256i U = _mm256_sub_epi32(Uv, k->c2048);
+        __m256i V = _mm256_sub_epi32(Vv, k->c2048);
+        __m256i Yt = _mm256_mullo_epi32(
+            _mm256_sub_epi32(Yv, k->yoff), k->ymul);
+        __m256i R = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_add_epi32(Yt,
+                _mm256_mullo_epi32(V, k->rv)), k->rnd), 20);
+        __m256i G = _mm256_srai_epi32(
+            _mm256_sub_epi32(_mm256_sub_epi32(
+                _mm256_add_epi32(Yt, k->rnd),
+                _mm256_mullo_epi32(U, k->gu)),
+                _mm256_mullo_epi32(V, k->gv)), 20);
+        __m256i B = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_add_epi32(Yt,
+                _mm256_mullo_epi32(U, k->bu)), k->rnd), 20);
+        __m128i r8 = CC_SAT8(R), g8 = CC_SAT8(G), b8 = CC_SAT8(B);
+        __m128i bg = _mm_unpacklo_epi8(b8, g8);
+        __m128i ra = _mm_unpacklo_epi8(r8, ff);
+        _mm_storeu_si128((__m128i *)(void *)(out + (size_t)xo * 4),
+                         _mm_unpacklo_epi16(bg, ra));
+        _mm_storeu_si128((__m128i *)(void *)(out + (size_t)xo * 4 + 16),
+                         _mm_unpackhi_epi16(bg, ra));
+    }
+    for (; xo < fit_w; xo++) {   /* the C tail, verbatim */
+        int Yv = (aY[xo] + 32768) >> 16;
+        int Uv = (aU[xo] + 32768) >> 16;
+        int Vv = (aV[xo] + 32768) >> 16;
+        if (Yv < 0) Yv = 0;
+        if (Yv > 255) Yv = 255;
+        int Yt = (Yv - cc->y_off) * cc->y_mul;
+        int U = Uv - 2048;
+        int V = Vv - 2048;
+        int R = (Yt + V * cc->r_v + CC_RND) >> 20;
+        int G = (Yt + CC_RND - U * cc->g_u - V * cc->g_v) >> 20;
+        int B = (Yt + U * cc->b_u + CC_RND) >> 20;
+        out[xo * 4 + 0] = (uint8_t)av1_clip_pix8(B);
+        out[xo * 4 + 1] = (uint8_t)av1_clip_pix8(G);
+        out[xo * 4 + 2] = (uint8_t)av1_clip_pix8(R);
+        out[xo * 4 + 3] = 255;
+    }
+}
+
+/* ---- the AVX2 fold of the fit kernel (bit-identical to the C kernel
+ * above by construction: the SAME df_build_taps table, the SAME
+ * per-source-row chroma upsample (cc_lines_avx2 -- the sealed bit-
+ * exact SIMD twin of cc_vmix_c/cc_hmix_c), the SAME integer
+ * accumulation expressions (order-free adds, exact int32 products),
+ * and the SAME 2^20 emit algebra as the row kernel.  What changes is
+ * only the WIDTH of the loops: 8 output columns per gather-mul-add
+ * chain in the H-box, 8 lanes in the vertical accumulate, 8 pixels
+ * per emit pass.
+ *
+ * The chroma widening: the H-box gathers 32-bit lanes, and the
+ * upsampled chroma lines are uint16 -- a 32-bit gather at a 16-bit
+ * index would splice neighbors.  Each source row is widened once
+ * into 32-bit u32/v32 lines (SIMD unpack; O(width) per row, the
+ * same order of traffic as the sealed row kernels' loads).
+ *
+ * The zero-filled tap slots let every 8-column group sweep its tap
+ * dimension to the group's max count: lanes past their own
+ * htn[k] add weight-0 products (index 0, in range), so no masks are
+ * needed and the result equals the per-column tap-bounded sum
+ * exactly. */
+static int dfit_have_avx2(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = yuvrgb_have_avx2() ? 1 : 0;
+        if (cached && getenv("BRAN_NO_AVX2FIT"))
+            cached = 0;   /* the A/B twin: pin the C kernel */
+    }
+    return cached;
+}
+
+__attribute__((target("avx2")))
+static void yuv420_to_bgra_cc_fit_avx2(const uint8_t *y, const uint8_t *cb,
+                                      const uint8_t *cr, int y_stride,
+                                      int c_stride, int width, int height,
+                                      int fit_w, int fit_h, uint8_t *bgra,
+                                      const av1_cc_t *cc) {
+    av1_cc_scratch sc;
+    if (!cc_scratch_init(&sc, width)) {
+        yuv420_to_bgra_fit_nearest_c(y, cb, cr, y_stride, c_stride, width,
+                                     height, fit_w, fit_h, bgra, cc, 0);
+        return;
+    }
+    cc_k_t k;
+    cc_k_init(&k, cc);
+    int cw = (width + 1) >> 1, crows = (height + 1) >> 1;
+    int maxth = (width + fit_w - 1) / fit_w + 2;
+
+    /* the fold's arena slice: the shared tables + hb lines + the
+     * 32-bit widened chroma lines (the C arena layout extended). */
+    static _Thread_local uint8_t *dfa;
+    static _Thread_local size_t dfa_cap;
+    size_t need = (size_t)fit_w * (size_t)maxth * 2 * sizeof(int32_t)
+                + (size_t)fit_w * sizeof(int32_t)
+                + (size_t)fit_w * 3 * sizeof(int32_t)      /* hb lines */
+                + (size_t)fit_w * 6 * sizeof(int32_t)      /* acc sets */
+                + (size_t)width * 3 * sizeof(int32_t);     /* y32/u32/v32 */
+    if (dfa_cap < need) {
+        size_t gw = need * 2;
+        int32_t *nb = (int32_t *)realloc(dfa, gw);
+        if (!nb) {
+            nb = (int32_t *)realloc(dfa, need);
+            if (!nb) {   /* OOM: the C kernel is always correct */
+                cc_scratch_free(&sc);
+                {
+                    /* fall back through the SAME public entry with the
+                     * AVX2 gate pinned off for this call -- reentrancy
+                     * is impossible (the gate is read once, cached) */
+                    yuv420_to_bgra_fit_nearest_c(y, cb, cr, y_stride,
+                                                 c_stride, width, height,
+                                                 fit_w, fit_h, bgra, cc, 0);
+                }
+                return;
+            }
+            gw = need;
+        }
+        dfa = (uint8_t *)nb;
+        dfa_cap = gw;
+    }
+    int32_t *hts_t = (int32_t *)dfa;
+    int32_t *htw_t = hts_t + (size_t)fit_w * maxth;
+    int32_t *htn = htw_t + (size_t)fit_w * maxth;
+    int32_t *hby = htn + fit_w;
+    int32_t *hbu = hby + fit_w;
+    int32_t *hbv = hbu + fit_w;
+    int32_t *accA = hbv + fit_w;
+    int32_t *accB = accA + 3 * fit_w;
+    int32_t *y32 = accB + 3 * fit_w;                       /* width */
+    int32_t *u32 = y32 + width;
+    int32_t *v32 = u32 + width;
+    df_build_taps(fit_w, width, maxth, hts_t, htw_t, htn);
+
+    /* the exact-2:1 lane (see the H-box): only for the csp-0
+     * bilinear geometry -- nearest has a different (point-sample)
+     * pair semantics and must ride the table */
+    const int fast2 = (width == fit_w * 2) && !cc->nearest
+                      && cc->csp == 0;
+    const __m256i rnd16 = _mm256_set1_epi32(32768);
+    int ko = 0;
+    int64_t koE = ((int64_t)1 * height << 16) / fit_h;
+    memset(accA, 0, (size_t)fit_w * 3 * sizeof(int32_t));
+    memset(accB, 0, (size_t)fit_w * 3 * sizeof(int32_t));
+    for (int j = 0; j < height && ko < fit_h; j++) {
+        int cj = j >> 1, jodd = j & 1;
+        const uint8_t *un = cc_neighbor_row(cb, c_stride, cj, crows, jodd);
+        const uint8_t *vn = cc_neighbor_row(cr, c_stride, cj, crows, jodd);
+        cc_lines_avx2(sc.ul, sc.tu, cb + (size_t)cj * c_stride, un, cw,
+                      width, cc->csp, jodd, cc->nearest);
+        cc_lines_avx2(sc.vl, sc.tv, cr + (size_t)cj * c_stride, vn, cw,
+                      width, cc->csp, jodd, cc->nearest);
+        const uint8_t *yrow = y + (size_t)j * y_stride;
+
+        /* THE EXACT-2:1 FAST PATH (the field's class: 4K -> 1080p on a
+         * 1080p monitor is exactly this): width == 2*fit_w with the
+         * csp-0 bilinear geometry makes every output column's taps
+         * (2k, 2k+1) at weights (32768, 32768), and the sealed H-box
+         * value is then EXACTLY (v[2k] + v[2k+1] + 1) >> 1 -- no tap
+         * table, no widening, no gathers: one 16-byte luma load + one
+         * 32-byte chroma load per 8 outputs, the pair deinterleave as
+         * a per-dword AND/shift, and the pair-mean add.  The vertical
+         * walk and the emit stay the generic (bit-identical) path.
+         * Every other ratio rides the table path below. */
+        if (fast2) {
+            const __m256i mlo = _mm256_set1_epi32(0x0000FFFF);
+            const __m256i one = _mm256_set1_epi32(1);
+            int xo = 0;
+            for (; xo + 8 <= fit_w; xo += 8) {
+                __m128i yb = _mm_loadu_si128(
+                    (const __m128i *)(const void *)(yrow + 2 * xo));
+                __m256i yv = _mm256_cvtepu8_epi16(yb);   /* 16 words */
+                __m256i ye = _mm256_and_si256(yv, mlo);  /* words 2k  */
+                __m256i yo = _mm256_srli_epi32(yv, 16);  /* words 2k+1 */
+                _mm256_storeu_si256((__m256i *)(void *)(hby + xo),
+                    _mm256_srli_epi32(_mm256_add_epi32(
+                        _mm256_add_epi32(ye, yo), one), 1));
+                __m256i uvw = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(sc.ul + 2 * xo));
+                __m256i ue = _mm256_and_si256(uvw, mlo);
+                __m256i uo = _mm256_srli_epi32(uvw, 16);
+                _mm256_storeu_si256((__m256i *)(void *)(hbu + xo),
+                    _mm256_srli_epi32(_mm256_add_epi32(
+                        _mm256_add_epi32(ue, uo), one), 1));
+                __m256i vvw = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(sc.vl + 2 * xo));
+                __m256i ve = _mm256_and_si256(vvw, mlo);
+                __m256i vo = _mm256_srli_epi32(vvw, 16);
+                _mm256_storeu_si256((__m256i *)(void *)(hbv + xo),
+                    _mm256_srli_epi32(_mm256_add_epi32(
+                        _mm256_add_epi32(ve, vo), one), 1));
+            }
+            for (; xo < fit_w; xo++) {   /* the same pair-mean, scalar */
+                hby[xo] = (yrow[2 * xo] + yrow[2 * xo + 1] + 1) >> 1;
+                hbu[xo] = (sc.ul[2 * xo] + sc.ul[2 * xo + 1] + 1) >> 1;
+                hbv[xo] = (sc.vl[2 * xo] + sc.vl[2 * xo + 1] + 1) >> 1;
+            }
+        } else {
+        /* widen the byte luma and the x16 chroma lines to 32-bit (the
+         * gather domain; a 32-bit gather off a byte line would splice
+         * four neighbors, so all three planes widen first) */
+        for (int x = 0; x + 8 <= width; x += 8) {
+            __m128i yb = _mm_loadl_epi64(
+                (const __m128i *)(const void *)(yrow + x));
+            _mm256_storeu_si256((__m256i *)(void *)(y32 + x),
+                                _mm256_cvtepu8_epi32(yb));
+            __m128i uw16 = _mm_loadu_si128(
+                (const __m128i *)(const void *)(sc.ul + x));
+            __m128i vw16 = _mm_loadu_si128(
+                (const __m128i *)(const void *)(sc.vl + x));
+            _mm256_storeu_si256((__m256i *)(void *)(u32 + x),
+                                _mm256_cvtepu16_epi32(uw16));
+            _mm256_storeu_si256((__m256i *)(void *)(v32 + x),
+                                _mm256_cvtepu16_epi32(vw16));
+        }
+        for (int x = width & ~7; x < width; x++) {
+            y32[x] = yrow[x];
+            u32[x] = sc.ul[x];
+            v32[x] = sc.vl[x];
+        }
+
+        /* H-box: 8 output columns per pass, taps to the group max */
+        int xo = 0;
+        for (; xo + 8 <= fit_w; xo += 8) {
+            int tmax = 1;
+            for (int q = 0; q < 8; q++)
+                if (htn[xo + q] > tmax) tmax = htn[xo + q];
+            __m256i ay = _mm256_setzero_si256();
+            __m256i au = _mm256_setzero_si256();
+            __m256i av = _mm256_setzero_si256();
+            for (int t = 0; t < tmax; t++) {
+                const int32_t *ts = hts_t + (size_t)t * fit_w + xo;
+                const int32_t *tw = htw_t + (size_t)t * fit_w + xo;
+                __m256i wv = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)tw);
+                __m256i kidx = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)ts);
+                __m256i iy = _mm256_i32gather_epi32(y32, kidx, 4);
+                __m256i iu = _mm256_i32gather_epi32(u32, kidx, 4);
+                __m256i iv = _mm256_i32gather_epi32(v32, kidx, 4);
+                ay = _mm256_add_epi32(ay,
+                        _mm256_mullo_epi32(iy, wv));
+                au = _mm256_add_epi32(au,
+                        _mm256_mullo_epi32(iu, wv));
+                av = _mm256_add_epi32(av,
+                        _mm256_mullo_epi32(iv, wv));
+            }
+            ay = _mm256_srai_epi32(_mm256_add_epi32(ay, rnd16), 16);
+            au = _mm256_srai_epi32(_mm256_add_epi32(au, rnd16), 16);
+            av = _mm256_srai_epi32(_mm256_add_epi32(av, rnd16), 16);
+            _mm256_storeu_si256((__m256i *)(void *)(hby + xo), ay);
+            _mm256_storeu_si256((__m256i *)(void *)(hbu + xo), au);
+            _mm256_storeu_si256((__m256i *)(void *)(hbv + xo), av);
+        }
+        for (; xo < fit_w; xo++) {   /* the exact scalar tail */
+            int n = htn[xo];
+            int32_t sy = 0, su = 0, sv = 0;
+            for (int t = 0; t < n; t++) {
+                int32_t wv = htw_t[(size_t)t * fit_w + xo];
+                int k2 = hts_t[(size_t)t * fit_w + xo];
+                sy += wv * yrow[k2];
+                su += wv * u32[k2];
+                sv += wv * v32[k2];
+            }
+            hby[xo] = (sy + 32768) >> 16;
+            hbu[xo] = (su + 32768) >> 16;
+            hbv[xo] = (sv + 32768) >> 16;
+        }
+        }
+
+        int64_t rs = (int64_t)j << 16, re = rs + 65536;
+        while (ko < fit_h && koE <= rs) {
+            /* close the open output row: the emit algebra in 8-lane
+             * passes (the row kernel's expressions fed from the
+             * vertical accumulators), scalar tail at the edge */
+            df_emit_row_avx2(bgra + (size_t)ko * fit_w * 4,
+                            accA, accA + fit_w, accA + 2 * fit_w,
+                            fit_w, cc, &k);
+            ko++;
+            koE = ((int64_t)(ko + 1) * height << 16) / fit_h;
+            int32_t *sw = accA;
+            accA = accB;
+            accB = sw;
+            memset(accB, 0, (size_t)fit_w * 3 * sizeof(int32_t));
+        }
+        if (ko >= fit_h) break;
+        int64_t koS = ((int64_t)ko * height << 16) / fit_h;
+        int64_t span = koE - koS;
+        int64_t ov1 = (re < koE ? re : koE) - rs;
+        if (ov1 < 0) ov1 = 0;
+        int32_t w1 = (int32_t)((ov1 * 65536) / span);
+        int32_t w2 = 0;
+        int64_t ov2 = re - koE;
+        if (ov2 > 0 && ko + 1 < fit_h) w2 = (int32_t)((ov2 * 65536)
+                    / ((((int64_t)(ko + 2) * height << 16) / fit_h) - koE));
+        if (w2) {
+            __m256i w1v = _mm256_set1_epi32(w1);
+            __m256i w2v = _mm256_set1_epi32(w2);
+            for (int x = 0; x + 8 <= fit_w; x += 8) {
+                __m256i vy = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(hby + x));
+                __m256i vu = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(hbu + x));
+                __m256i vv = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(hbv + x));
+                _mm256_storeu_si256((__m256i *)(void *)(accA + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accA + x)),
+                        _mm256_mullo_epi32(vy, w1v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accA + fit_w + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accA + fit_w + x)),
+                        _mm256_mullo_epi32(vu, w1v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accA + 2*fit_w + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accA + 2*fit_w + x)),
+                        _mm256_mullo_epi32(vv, w1v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accB + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accB + x)),
+                        _mm256_mullo_epi32(vy, w2v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accB + fit_w + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accB + fit_w + x)),
+                        _mm256_mullo_epi32(vu, w2v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accB + 2*fit_w + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accB + 2*fit_w + x)),
+                        _mm256_mullo_epi32(vv, w2v)));
+            }
+            for (int x = fit_w & ~7; x < fit_w; x++) {
+                accA[x] += w1 * hby[x];
+                accA[fit_w + x] += w1 * hbu[x];
+                accA[2 * fit_w + x] += w1 * hbv[x];
+                accB[x] += w2 * hby[x];
+                accB[fit_w + x] += w2 * hbu[x];
+                accB[2 * fit_w + x] += w2 * hbv[x];
+            }
+        } else if (w1) {
+            __m256i w1v = _mm256_set1_epi32(w1);
+            for (int x = 0; x + 8 <= fit_w; x += 8) {
+                __m256i vy = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(hby + x));
+                __m256i vu = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(hbu + x));
+                __m256i vv = _mm256_loadu_si256(
+                    (const __m256i *)(const void *)(hbv + x));
+                _mm256_storeu_si256((__m256i *)(void *)(accA + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accA + x)),
+                        _mm256_mullo_epi32(vy, w1v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accA + fit_w + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accA + fit_w + x)),
+                        _mm256_mullo_epi32(vu, w1v)));
+                _mm256_storeu_si256((__m256i *)(void *)(accA + 2*fit_w + x),
+                    _mm256_add_epi32(_mm256_loadu_si256(
+                        (const __m256i *)(const void *)(accA + 2*fit_w + x)),
+                        _mm256_mullo_epi32(vv, w1v)));
+            }
+            for (int x = fit_w & ~7; x < fit_w; x++) {
+                accA[x] += w1 * hby[x];
+                accA[fit_w + x] += w1 * hbu[x];
+                accA[2 * fit_w + x] += w1 * hbv[x];
+            }
+        }
+    }
+    if (ko < fit_h)
+        df_emit_row_avx2(bgra + (size_t)ko * fit_w * 4,
+                         accA, accA + fit_w, accA + 2 * fit_w,
+                         fit_w, cc, &k);
+    cc_scratch_free(&sc);
+}
+
 __attribute__((target("avx2")))
 static void yuv420_to_rgb_cc_avx2(const uint8_t *y, const uint8_t *cb,
                                   const uint8_t *cr, int y_stride,
@@ -6019,6 +8687,219 @@ av1dec_t *av1dec_create_ex(int width, int height, int no_ff) {
             buf3_mode = getenv("BRAN_NO_BUFPOOL") ? 0 : 1;
         d->buf3_on = buf3_mode;
     }
+    /* DFD v3: the exact-inter lane, now an EXPLICIT pin
+     * (BRAN_DFDV3=1). It was the fit-sh default before v4; since the
+     * v6 round the fit-sh default is the v6 chroma-native lane, so
+     * dfd_v3==0 unless pinned (av1_pfit reads it: a nonzero value
+     * would collapse the v6 lane into the v3 all-native-geometry
+     * shape). BRAN_DFDV2=1 pins the old folded-reference behavior
+     * (A/B twin / kill-switch). Latched here, before any geometry
+     * can latch. */
+    {
+        static int v3_mode = -1;
+        if (v3_mode < 0)
+            v3_mode = getenv("BRAN_DFDV3") ? 1 : 0;
+        d->dfd_v3 = v3_mode;
+    }
+    /* DFD v6 (the seventh field report -- the SPEED round): the
+     * CHROMA-NATIVE LUMA-FIT lane, an EXPLICIT PIN (BRAN_DFDV6=1).
+     * The round's differential measured the lane family's honest
+     * posture: EVERY folded lane misses the native loop-filter delta
+     * (the deblock/CDEF corrections live on native-resolution noise
+     * the fold smooths away; measured on the sealed clip: ~18 MAD
+     * luma / ~4 MAD chroma vs the v4 picture, for v6 AND the old v2
+     * lane alike -- the chroma-native machinery buys ref-chain
+     * soundness, not closeness to the filtered picture). Since the
+     * TENTH round the v6 GEOMETRY (chroma-coded chain) is the
+     * DEFAULT through dfd_v7; the explicit v6 pin keeps the v6
+     * LOOP-FILTER posture (folded luma LF + native chroma LF) as
+     * the A/B twin. Latched before any geometry. */
+    {
+        static int v6_mode = -1;
+        if (v6_mode < 0)
+            v6_mode = getenv("BRAN_DFDV6") ? 1 : 0;
+        d->dfd_v6 = v6_mode;
+    }
+    /* DFD v7 (the SPEED PIN, BRAN_DFDV7=1 -- the eleventh round's
+     * honest posture; THE DEFAULT since the fourteenth round). The
+     * tenth round shipped v7 as the default on the field's "we can
+     * do some workarounds for no color bleeding" -- the ELEVENTH
+     * round's full-clip verification gate measured what every
+     * short-window check had missed (the folded-luma lane family
+     * CANNOT carry an exact chroma chain: the CfL prediction's spec
+     * input is the average of the NATIVE luma reconstruction, and
+     * the folded lane's luma deviates) and the default went back to
+     * v4. THE FOURTEENTH ROUND CLOSED IT: the chroma floor's seed
+     * was never the architecture -- it was the v6 co-site walk's
+     * own two defects (the extent-clamp off-by-one reading one cell
+     * early on every edge-touching CfL block's last row/col, and
+     * the fold-rounding quantization of every box sum), both fixed
+     * by the ec_qres residue plane + the clamp repair (see
+     * av1_predict_chroma_from_luma); the keyframe chroma now
+     * measures within the loop-filter delta of the native fold
+     * (U/V MAD 0.06 vs v4 on the sealed clip; was 3.5/2.3), and
+     * the whole 27,290-TU keyframe has ZERO divergent chroma TUs
+     * vs the native lane. v7 is therefore THE DEFAULT again -- the
+     * field's standing contract ("decoding the 4k video at 1080p on
+     * a 1080p monitor... supposed to cut the work the decoder
+     * does") at the v2-v3 speed tier, with the exactness posture:
+     * keyframe luma BIT-EXACT fold(native pre-LF), the chroma chain
+     * exact modulo the LF delta, the inter luma carrying the
+     * documented bounded folded-MC tier (0.7-1.0 MAD, achromatic).
+     * dfd_v6 is FORCED alongside dfd_v7 so the cfull chroma
+     * plumbing arms exactly as the v6 lane's; av1_lf_luma_off
+     * keys the luma deblock/CDEF/LR off (the v6 round measured the
+     * folded luma filters as MAD 0.20 of picture movement for 3x
+     * the native filter cost -- they buy nothing); the chroma
+     * filters run at their coded/native geometry under the
+     * BRAN_V7CLF=1 twin (the default skips them: the round-13 A/B
+     * measured the whole chroma LF at ~0.05 MAD for 25% of the
+     * wall). BRAN_DFDV4=1 pins the native-exact identity lane. */
+    {
+        static int v7_mode = -1;
+        if (v7_mode < 0)
+            v7_mode = (getenv("BRAN_DFDV2") || getenv("BRAN_DFDV3")
+                       || getenv("BRAN_DFDV6") || getenv("BRAN_DFDV4"))
+                      ? 0 : 1;
+        /* THE SEVENTEENTH ROUND made v10 the default for every file
+         * (the field's directive -- "If v10 is not arming, I think v10
+         * should be the new default. For every file."). THE NINE-
+         * TEENTH ROUND REVERTS IT: the field's own A/B (the r17 kit
+         * vs the r14 kit on the same box) measured the v10-every-file
+         * posture at ~2-3x the folded lane's per-frame wall (the
+         * native-luma slot rebuild + the in-chain chroma deblock) and
+         * a NATIVE-CLASS in-flight set -- the exactness holds the
+         * native-luma reference bank + a ~23MB-at-4K exact-map set
+         * per live instance, and a pipeline running behind real-time
+         * (which is what 2-3x the frame budget means on the 2P+4E
+         * box) keeps the WHOLE lead window live at once -- the
+         * field's 2-3GB class on both 4K files. The folded v7 lane
+         * (the round-14 posture the field called "perfect") is the
+         * default again; the no-bleed is carried by the display-path
+         * chroma passthrough, which is lane-agnostic. BRAN_NOV10=1
+         * stays accepted as the (now redundant) pin-off twin. */
+        d->dfd_v7 = v7_mode;
+        if (v7_mode) d->dfd_v6 = 1;   /* the cfull geometry rides */
+    }
+    /* DFD v4 (the bleed-final round): native-exact decode + the 2x2
+     * emit fold. THE DEFAULT from the eleventh round to the
+     * thirteenth; since the FOURTEENTH round it is THE PIN
+     * (BRAN_DFDV4=1) -- the bit-exact identity lane, kept for the
+     * verification gates and the quality twin: the emitted frame is
+     * byte-identical fold(native decode) by construction (the
+     * references are the FILTERED recon the encoder assumed), the
+     * loop filters run at native geometry, and the lane's 120-frame
+     * FNV series is the banked certified identity the gates
+     * compare against. The fourteenth round's default flip back to
+     * the folded v7 lane is sanctioned by the chroma-exact fix (the
+     * ec_qres residue + the CfL clamp repair): the folded lane's
+     * keyframe chroma now sits at the loop-filter delta of this
+     * lane's picture (U/V MAD 0.06 on the sealed clip), with zero
+     * TU-level divergences -- the no-bleed bar the eleventh round
+     * demanded ("I want fast with no color bleeding. I need you to
+     * 100% verify that there is no color bleeding.") is now met by
+     * the fast lane, verified against THIS lane as the reference.
+     * Latched before any geometry. */
+    {
+        static int v4_mode = -1;
+        if (v4_mode < 0)
+            v4_mode = (getenv("BRAN_DFDV4")
+                       && !getenv("BRAN_DFDV2")
+                       && !getenv("BRAN_DFDV3")
+                       && !getenv("BRAN_DFDV6")
+                       && !getenv("BRAN_DFDV7")
+                       && !getenv("BRAN_DFDV10")) ? 1 : 0;
+        d->dfd_v4 = v4_mode;
+    }
+    /* DFD v10 (the fifteenth round -- the EXACT-INTER tier): v7's
+     * geometry + the v3-era native-luma reference machinery, keyed
+     * luma-only at the inter sites (av1_dfd_v10_plane). The field's
+     * fourteenth-round report ("It's better than before, but there's
+     * STILL a very slight color bleeding") measured as the folded-MC
+     * inter tier: on the REAL field file the residue is a broad
+     * ~8-10-level U wash over moving regions + a 14-38-level patch
+     * every ~100 frames (the battery: 4 patches/300 frames, Umax 30,
+     * Ymax 44-62, growth +0.0011/frame resetting at the keyframes) --
+     * all seeded by the folded MC's reference detail loss, coupled
+     * into chroma through the CfL AC term at intra blocks on inter
+     * frames, and COMPOUNDED by the chroma reference chain (the CLF
+     * A/B measured the same patch census at +27% wall -- the filters
+     * smooth the output, not the seed). THE V10 ANSWER: keep the
+     * inter MC at the block's NATIVE geometry over NATIVE luma
+     * reference slots (the v3-round design, re-integrated luma-only
+     * against the certified v7 intra/chroma/symbol machinery), fold
+     * the native pred ONCE per block, and write the ec_qres residue
+     * for inter cells at the exact fold -- the inter recon becomes
+     * the exact fold of the native recon and the whole tier
+     * collapses at the root. THE SEVENTEENTH ROUND made it the
+     * default for every file; THE NINETEENTH ROUND REVERTS THAT --
+     * the field's own kit-vs-kit A/B measured the every-file posture
+     * at ~2-3x the folded lane's per-frame wall and a NATIVE-CLASS
+     * in-flight set (the native-luma slot bank + the ~23MB-at-4K
+     * per-instance exact maps x the full lead window on a
+     * behind-real-time box = the field's 2-3GB class), so the tier
+     * is OPT-IN again: BRAN_DFDV10=1 arms it (the exactness
+     * reference for capable boxes); the folded v7 lane is the
+     * default and the display-path chroma passthrough carries the
+     * no-bleed. BRAN_NOV10=1 stays accepted as the now-redundant
+     * pin-off twin. dfd_v6 + dfd_v7 ride 1 under the tier (the
+     * cfull chroma + the LF posture are the v7 semantics). */
+    {
+        static int v10_mode = -1;
+        if (v10_mode < 0)
+            v10_mode = (getenv("BRAN_DFDV10")
+                        && !getenv("BRAN_NOV10")
+                        && !getenv("BRAN_DFDV2")
+                        && !getenv("BRAN_DFDV3")
+                        && !getenv("BRAN_DFDV4")
+                        && !getenv("BRAN_DFDV6")
+                        && !getenv("BRAN_DFDV7")) ? 1 : 0;
+        d->dfd_v10 = v10_mode;
+        if (v10_mode) {
+            d->dfd_v6 = 1;   /* the cfull chroma chain rides */
+            d->dfd_v7 = 1;   /* the LF posture + the v7 gates ride */
+        }
+        /* THE R16 CHROMA-DEBLOCK ARM: on by default under the v10
+         * lane (the tail closure; see the lf_clf_db field block).
+         * BRAN_NOV10DB=1 restores the fifteenth-round posture;
+         * BRAN_V7CLF=1 (the full CLF twin) takes precedence and
+         * disables the deblock-only arm so the twins never mix.
+         * THE R22 EXTENSION: the arm now rides the DEFAULT v7 lane
+         * too (the field's standing "fix the color bleeding on
+         * z.mp4 completely" directive -- the r16 machinery was
+         * measured only under v10, but the chroma planes it filters
+         * are at the SAME coded geometry under v7, the filtered
+         * chroma enters the reference slots the same way, and the
+         * luma stays keyed off (av1_lf_luma_off reads the lane, not
+         * this arm): chroma-only deblock, +3.9ms/4K-frame class,
+         * the compounding-slope closure the battery measured at U
+         * MAD 0.38 -> 0.21 and ZERO patches. The v7 whole-frame LF
+         * skip in the frame-filter dispatcher yields to this arm
+         * (see the av1_loop_filter_frame call site). */
+        {
+            static int nov10db = -1, v7clf = -1, ydb_on = -1;
+            if (nov10db < 0) {
+                nov10db = getenv("BRAN_NOV10DB") ? 1 : 0;
+                v7clf = getenv("BRAN_V7CLF") ? 1 : 0;
+                ydb_on = getenv("BRAN_V10YDB") ? 1 : 0;
+            }
+            d->lf_clf_db = ((v10_mode || d->dfd_v7) && !nov10db && !v7clf)
+                               ? 1 : 0;
+            /* THE R17 LUMA TAIL CLOSURE -- MEASURED AND REFUTED AS THE
+             * DEFAULT (this round's own A/B: the native-luma deblock
+             * on the v10 slot rebuild cost +11.6ms/frame on the rig
+             * and moved NEITHER battery -- Z: U 0.21 both ways, 0
+             * patches; T3: the frame-187 survivor stayed at Umax 20
+             * -- because the remaining decode residue is 5-19
+             * ISOLATED deviating pixels per frame, invisible by
+             * construction; the VISIBLE residual bleed was the
+             * DISPLAY path, closed by the chroma passthrough
+             * instead). The machinery stays for the A/B record:
+             * BRAN_V10YDB=1 arms it, BRAN_NOV10YDB=1 is the no-op
+             * accepted form. */
+            d->lf_clf_ydb = (d->lf_clf_db && ydb_on) ? 1 : 0;
+        }
+    }
     /* per-decoder recon task board (the global, moved onto
      * the decoder so foundry frame instances each own one) */
     av1_rt_board_alloc(d);
@@ -6046,6 +8927,128 @@ av1dec_t *av1dec_create_ex(int width, int height, int no_ff) {
 
 void av1dec_set_entropy_only(av1dec_t *dec, int on) {
     if (dec) dec->entropy_only = !!on;
+}
+
+int av1dec_set_fit(av1dec_t *dec, int fit_w, int fit_h) {
+    if (!dec) return 0;
+    {
+        static int off = -1;
+        if (off < 0) {
+            const char *e = getenv("BRAN_DFD");
+            off = (e && *e && !strcmp(e, "0")) ? 1 : 0;
+        }
+        if (off) return 0;
+    }
+    if (fit_w < 2 || fit_h < 2 || fit_w > 4096 || fit_h > 4096) {
+        /* the disarm form: clear a pending or armed request (the
+         * caller's collect lane changed before playback started) */
+        dec->fit_req = 0;
+        dec->fit_sh = 0;
+        dec->fit_out = 0;
+        return 0;
+    }
+    if (fit_w & 1 || fit_h & 1) return 0;
+    dec->fit_w = fit_w;
+    dec->fit_h = fit_h;
+    dec->fit_req = 1;
+    /* latch (or refuse) at the next sequence-header parse; if the
+     * header is already known this call may have arrived after the
+     * parse, so latch immediately off the parsed geometry */
+    av1dfd_latch_refresh(dec);
+    return 1;
+}
+
+int av1dec_fit_active(const av1dec_t *dec) {
+    return dec && (dec->fit_sh || dec->fit_out);
+}
+
+int av1dec_dfv6_active(const av1dec_t *dec) {
+    return dec && dec->fit_sh && dec->dfd_v6 && !dec->dfd_v3;
+}
+
+int av1dec_fit_lane(const av1dec_t *dec) {
+    /* which DFD lane the decoder would arm (for the field log):
+     * 10 = v10 exact-inter (the fifteenth round: v7's geometry +
+     * the native-luma refs + the native-geometry luma MC),
+     * 7 = v7 decode-1080p (THE DEFAULT since the fourteenth round;
+     * BRAN_DFDV7=1 the explicit pin), 4 = v4 native+fold (the
+     * bit-exact identity, BRAN_DFDV4=1), 6 = v6 luma-fold
+     * chroma-native (BRAN_DFDV6=1), 3 = the v3 pin (BRAN_DFDV3=1;
+     * on this tree byte-identical to v2 -- the historical exact-
+     * inter machinery was superseded), 2 = the v2 folded pin
+     * (BRAN_DFDV2=1), 0 = disabled or not eligible. Mirrors the env
+     * pin precedence latched at create. */
+    if (!dec || !(dec->fit_sh || dec->fit_out)) return 0;
+    if (dec->fit_out) return 4;
+    if (dec->dfd_v10) return 10;
+    if (dec->dfd_v3) return 3;
+    if (dec->dfd_v7) return 7;
+    if (dec->dfd_v6) return 6;
+    return 2;
+}
+
+int av1dec_v10_adaptive(const av1dec_t *dec) {
+    return dec ? dec->v10_adaptive : 0;
+}
+
+void av1dec_arm_v10_key(av1dec_t *dec, int on) {
+    /* THE ADAPTIVE ARM (the player's headroom test): request the
+     * v10 exact-inter tier; the flip lands at the NEXT KEY frame
+     * header (parse_frame_header) where the all-slots refresh makes
+     * the geometry transition clean. on=0 cancels a pending arm. */
+    if (!dec) return;
+    dec->v10_arm_pending = on ? 1 : 0;
+}
+
+void av1dec_set_v10(av1dec_t *dec, int on) {
+    /* THE ADAPTIVE ARM (the fifteenth round): the player's headroom
+     * test flips the live decoder onto the v10 exact-inter tier at a
+     * KEYFRAME boundary (all 8 slots refresh there -- the geometry
+     * transition is clean; the alloc lane re-runs at the native slot
+     * dims and the pool shape tests reject the fit triples). The
+     * foundry instances re-mirror dfd_v10 at their next fetch (the
+     * same staleness contract as dfd_v6/v7); the coordinator's own
+     * sync decoders pick it up at their next frame header. Idempotent
+     * per decoder; a second call with the same value is a no-op. */
+    if (!dec) return;
+    on = on ? 1 : 0;
+    if (dec->dfd_v10 == on) return;
+    dec->dfd_v10 = on;
+    if (on) {
+        dec->dfd_v6 = 1;
+        dec->dfd_v7 = 1;
+    }
+    /* THE R16 CHROMA-DEBLOCK ARM rides the flip: the tail closure
+     * arms WITH the tier (the env twins BRAN_NOV10DB / BRAN_V7CLF
+     * were already folded into lf_clf_db at create; the adaptive
+     * flip takes the create-time stance). */
+    if (on && !dec->lf_clf_db) {
+        static int nov10db = -1, v7clf = -1;
+        if (nov10db < 0) {
+            nov10db = getenv("BRAN_NOV10DB") ? 1 : 0;
+            v7clf = getenv("BRAN_V7CLF") ? 1 : 0;
+        }
+        if (!nov10db && !v7clf) dec->lf_clf_db = 1;
+    }
+}
+
+void av1dec_last_out_dims(const av1dec_t *dec, int *w, int *h) {
+    if (w) *w = dec ? dec->out_w : 0;
+    if (h) *h = dec ? dec->out_h : 0;
+}
+
+int av1dec_last_planes(const av1dec_t *dec, const uint8_t **y,
+                        const uint8_t **u, const uint8_t **v, int *ys,
+                        int *cs, int *w, int *h) {
+    if (!dec || !dec->out_y || !dec->out_u || !dec->out_v) return -1;
+    if (y) *y = dec->out_y;
+    if (u) *u = dec->out_u;
+    if (v) *v = dec->out_v;
+    if (ys) *ys = dec->out_ystride;
+    if (cs) *cs = dec->out_cstride;
+    if (w) *w = dec->out_w;
+    if (h) *h = dec->out_h;
+    return 0;
 }
 
 int av1dec_set_config(av1dec_t *d, const uint8_t *cfg, size_t size) {
@@ -6156,6 +9159,22 @@ void av1dec_destroy(av1dec_t *d) {
     if (!d) return;
     if (d->ff_owner)
         av1ff_set_owner(d, 0);   /* join lanes before any frees */
+    /* R29 THE FROZEN-OWNER PIN: a wedge's frozen detach (the r27
+     * session_reset guard + the r29 teardown twin) leaves this
+     * decoder as the latched coordinator -- g_ff.co == d with a
+     * leaked lane / LF thread still touching it (chain steps, evq
+     * holds, buf3 shares). Freeing it here is the near-NULL WRITE /
+     * wild EXEC class the r29 chaos injection caught (WRITE 0x8,
+     * EXEC 0x4F). The pin leaks the decoder instead: bounded, once
+     * per process (the latch is once), the same degradation the
+     * latch always bought. Covers BOTH frozen paths (the teardown
+     * and the soft-reset one). */
+    if (av1ff_owner_is_frozen(d)) return;
+    /* R28: the per-decoder LR frame staging -- per-decoder for the
+     * decoder's LIFETIME (grown once per geometry; the lanes are
+     * joined above, so nothing can still be staging stripes) */
+    free(d->lrbuf[0]); free(d->lrbuf[1]); free(d->lrbuf[2]);
+    d->lrbuf[0] = d->lrbuf[1] = d->lrbuf[2] = NULL;
     if (d->buf3_on) {
         /* all triples (roles + free list) are decoder-owned; release
          * each role once, then free every remaining allocation. */
@@ -6165,10 +9184,10 @@ void av1dec_destroy(av1dec_t *d) {
             if (d->ref_b[i])
                 __sync_sub_and_fetch(&d->ref_b[i]->rc, 1);
         for (int i = 0; i < d->bufpool_n; i++) {
-            free(d->bufpool[i]->p[0]);
-            free(d->bufpool[i]->p[1]);
-            free(d->bufpool[i]->p[2]);
-            free(d->bufpool[i]);
+            /* R17: count the free (the pool die-with-decoder path
+             * previously left its counters live -- the phantom half
+             * of the swap-cycle creep) */
+            av1_buf3_free_counted(d->bufpool[i]);
         }
         /* triples with rc>0 are still referenced by roles: the role
          * tags below cover each exactly once, so walk the distinct
@@ -6192,10 +9211,7 @@ void av1dec_destroy(av1dec_t *d) {
         for (int i = 0; i < nl; i++) {
             if (__atomic_load_n(&live[i]->rc, __ATOMIC_ACQUIRE) > 0)
                 continue;   /* someone still holds it */
-            free(live[i]->p[0]);
-            free(live[i]->p[1]);
-            free(live[i]->p[2]);
-            free(live[i]);
+            av1_buf3_free_counted(live[i]);   /* R17: pay the counters */
         }
     } else {
         free(d->cur[0]); free(d->cur[1]); free(d->cur[2]);
@@ -6203,6 +9219,27 @@ void av1dec_destroy(av1dec_t *d) {
             free(d->ref[i][0]); free(d->ref[i][1]); free(d->ref[i][2]);
         }
     }
+    /* THE PACK-DOWN at teardown: the map family releases through
+     * the pool-aware give (frees + drops the census counters;
+     * allow_pool=0 so a post-flush destroy cannot strand an entry);
+     * the raw frees below only remain as the belt-and-suspenders for
+     * a family the give already detached (all NULL then). */
+    ff_ecmap_pool_give(d, 0);
+    free(d->ec_shadow[0]); free(d->ec_shadow[1]); free(d->ec_shadow[2]);
+    d->ec_shadow[0] = d->ec_shadow[1] = d->ec_shadow[2] = NULL;
+    free(d->ec_colsh[0]); free(d->ec_colsh[1]); free(d->ec_colsh[2]);
+    d->ec_colsh[0] = d->ec_colsh[1] = d->ec_colsh[2] = NULL;
+    free(d->ec_row2[0]); free(d->ec_row2[1]); free(d->ec_row2[2]);
+    d->ec_row2[0] = d->ec_row2[1] = d->ec_row2[2] = NULL;
+    free(d->ec_qres);
+    d->ec_qres = NULL;
+    free(d->sef_fold[0]); free(d->sef_fold[1]); free(d->sef_fold[2]);
+    d->sef_fold[0] = d->sef_fold[1] = d->sef_fold[2] = NULL;
+    d->sef_fstride = 0;
+    d->sef_fold_alloc_w = d->sef_fold_alloc_h = 0;
+    d->sef_fold_bytes_y = d->sef_fold_bytes_c = 0;
+    av1_buf3_release(d, d->v3_refresh_b);
+    d->v3_refresh_b = NULL;
     free(d->gout[0]); free(d->gout[1]); free(d->gout[2]);
     free(d->mf_rf_buf);   /* per-decoder wrapup scratch */
     free(d->mf_mv_buf);
@@ -6249,15 +9286,6 @@ void av1dec_destroy(av1dec_t *d) {
         }
         free(d->tp_upd);
         av1_rt_board_free(d);
-    }
-    /* the loop-restoration per-thread scratch registry. All LR
-     * users (foundry lanes via the owner teardown above, this thread)
-     * are quiet now; free the grown buffers and bump the epoch so any
-     * surviving thread re-grows instead of touching freed memory.
- * This was the ~12MB-per-seek leak ( item). */
-    {
-        extern void av1_lf_scratch_free_all(void);
-        av1_lf_scratch_free_all();
     }
 #ifdef Z_DEBUG
     /* register the freed decoder in the foundry poison registry
@@ -6732,6 +9760,79 @@ static void output_current_frame(av1dec_t *d, uint8_t *rgb_out) {
     int w = d->w, h = d->h;
     if (w > d->width) w = d->width;
     if (h > d->height) h = d->height;
+    /* DFD v6: normalize FIRST -- the v6 lane holds (fit luma, CODED
+     * chroma); fold the chroma 2x2 into the persistent scratch so the
+     * emit below (v4 gate + plain path + grain) sees a consistent
+     * 4:2:0 fit triple. Non-v6 lanes: ey/eu/ev == cur, byte-identical. */
+    const uint8_t *ey = d->cur[0], *eu = d->cur[1], *ev2 = d->cur[2];
+    int eys = d->y_stride, ecs = d->c_stride;
+    (void)dfdv6_emit_norm(d, &ey, &eu, &ev2, &eys, &ecs, w, h);
+    /* DFD v10 (the fifteenth round): the emitted LUMA must outlive
+     * the foundry's node recycle -- under v10 the refreshed slots
+     * hold the REBUILT native triple (not cur_b), so cur_b's last
+     * share dies with the node and a 1:1 luma pass would dangle
+     * (the UAF the ASAN probe caught at the 46th frame). Copy the
+     * luma through the persistent scratch -- the same stability the
+     * chroma fold above buys, byte-identical output. */
+    if (d->fit_sh && d->dfd_v10 && !d->dfd_v3 && ey == d->cur[0]
+        && d->sef_fold[0] && d->sef_fstride >= w) {
+        for (int r = 0; r < h; r++)
+            memcpy(d->sef_fold[0] + (size_t)r * d->sef_fstride,
+                   ey + (size_t)r * eys, (size_t)w);
+        ey = d->sef_fold[0];
+        eys = d->sef_fstride;
+    }
+    /* DFD v4: the frame is a NATIVE, loop-filtered decode -- present
+     * its 2x2 display fold at the fit geometry (the post-LF fold is
+     * the whole point of v4: the emitted frame is bit-exact
+     * fold(native)). On scratch OOM degrade un-folded (the caller's
+     * clamps still hold; only possible after a mid-session geometry
+     * change). */
+    {
+        int fw, fh;
+        if (dfdv4_emit_fold(d, w, h, &fw, &fh)
+            && dfdv4_fit_scratch(d, fw, fh)) {
+            dfdv4_fold_planes(d->sef_fold[0], d->sef_fold[1],
+                              d->sef_fold[2], d->sef_fstride,
+                              d->sef_fstride / 2,
+                              d->cur[0], d->cur[1], d->cur[2],
+                              d->y_stride, d->c_stride, w, h, fw, fh);
+            if (d->seq.film_grain_params_present &&
+                (d->fr.grain.apply_grain || d->gout[0])) {
+                if (av1_film_grain_output(d, d->sef_fold[0],
+                                          d->sef_fold[1],
+                                          d->sef_fold[2],
+                                          d->sef_fstride,
+                                          d->sef_fstride / 2,
+                                          fw, fh) == 0) {
+                    if (rgb_out)
+                        yuv420_to_rgb_seq(d, d->gout[0], d->gout[1],
+                                          d->gout[2], d->gout_ystride,
+                                          d->gout_cstride, fw, fh,
+                                          rgb_out);
+                    d->out_y = d->gout[0]; d->out_u = d->gout[1];
+                    d->out_v = d->gout[2];
+                    d->out_ystride = d->gout_ystride;
+                    d->out_cstride = d->gout_cstride;
+                    d->out_w = fw; d->out_h = fh;
+                    return;
+                }
+            }
+            if (rgb_out)
+                yuv420_to_rgb_seq(d, d->sef_fold[0], d->sef_fold[1],
+                                  d->sef_fold[2], d->sef_fstride,
+                                  d->sef_fstride / 2, fw, fh, rgb_out);
+            d->out_y = d->sef_fold[0]; d->out_u = d->sef_fold[1];
+            d->out_v = d->sef_fold[2];
+            d->out_ystride = d->sef_fstride;
+            d->out_cstride = d->sef_fstride / 2;
+            d->out_w = fw; d->out_h = fh;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
+#endif
+            return;
+        }
+    }
 #ifdef AV1_BLOCK_STATS
     fprintf(stderr, "OUT fc=%d obu=%d cur[0][0,0]=%d cur[0][0,1]=%d\n",
             d->frame_counter, d->obu_seq, d->cur[0][0], d->cur[0][1]);
@@ -6741,8 +9842,8 @@ static void output_current_frame(av1dec_t *d, uint8_t *rgb_out) {
      * harness both see the grained output. */
     if (d->seq.film_grain_params_present &&
         (d->fr.grain.apply_grain || d->gout[0])) {
-        if (av1_film_grain_output(d, d->cur[0], d->cur[1], d->cur[2],
-                                  d->y_stride, d->c_stride, d->w, d->h) == 0) {
+        if (av1_film_grain_output(d, ey, eu, ev2,
+                                  eys, ecs, w, h) == 0) {
             if (rgb_out)
             yuv420_to_rgb_seq(d, d->gout[0], d->gout[1], d->gout[2],
                               d->gout_ystride, d->gout_cstride, w, h,
@@ -6756,11 +9857,11 @@ static void output_current_frame(av1dec_t *d, uint8_t *rgb_out) {
         }
     }
     if (rgb_out)
-    yuv420_to_rgb_seq(d, d->cur[0], d->cur[1], d->cur[2], d->y_stride,
-                      d->c_stride, w, h, rgb_out);
+    yuv420_to_rgb_seq(d, ey, eu, ev2, eys,
+                      ecs, w, h, rgb_out);
     /* TEST-ONLY record for the oracle harness */
-    d->out_y = d->cur[0]; d->out_u = d->cur[1]; d->out_v = d->cur[2];
-    d->out_ystride = d->y_stride; d->out_cstride = d->c_stride;
+    d->out_y = ey; d->out_u = eu; d->out_v = ev2;
+    d->out_ystride = eys; d->out_cstride = ecs;
     d->out_w = w; d->out_h = h;
 #ifdef BRAN_TELEM
     av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
@@ -6805,11 +9906,83 @@ static void output_current_frame_yuv(av1dec_t *d, uint8_t *dy,
     int w = d->w, h = d->h;
     if (w > d->width) w = d->width;
     if (h > d->height) h = d->height;
+    /* DFD v6: normalize first (the chroma-only fold into the
+     * persistent scratch; the copy paths below then copy a
+     * consistent 4:2:0 fit triple). Non-v6: ey/eu/ev == cur. */
+    const uint8_t *ey = d->cur[0], *eu = d->cur[1], *ev2 = d->cur[2];
+    int eys = d->y_stride, ecs = d->c_stride;
+    (void)dfdv6_emit_norm(d, &ey, &eu, &ev2, &eys, &ecs, w, h);
+    /* DFD v10: the luma-stability copy (see the RGB twin above) */
+    if (d->fit_sh && d->dfd_v10 && !d->dfd_v3 && ey == d->cur[0]
+        && d->sef_fold[0] && d->sef_fstride >= w) {
+        for (int r = 0; r < h; r++)
+            memcpy(d->sef_fold[0] + (size_t)r * d->sef_fstride,
+                   ey + (size_t)r * eys, (size_t)w);
+        ey = d->sef_fold[0];
+        eys = d->sef_fstride;
+    }
+    /* DFD v4: fold the NATIVE, loop-filtered frame straight into the
+     * caller's compact slot at the fit geometry (bit-exact
+     * fold(native)); grain goes through the scratch + gout copy at
+     * the SAME fit dims. ow/oh report the fit dims the slot now
+     * holds. */
+    {
+        int fw, fh;
+        if (dfdv4_emit_fold(d, w, h, &fw, &fh)
+            && dfdv4_fit_scratch(d, fw, fh)) {
+            if (d->seq.film_grain_params_present &&
+                (d->fr.grain.apply_grain || d->gout[0])) {
+                dfdv4_fold_planes(d->sef_fold[0], d->sef_fold[1],
+                                  d->sef_fold[2], d->sef_fstride,
+                                  d->sef_fstride / 2,
+                                  d->cur[0], d->cur[1], d->cur[2],
+                                  d->y_stride, d->c_stride, w, h,
+                                  fw, fh);
+                if (av1_film_grain_output(d, d->sef_fold[0],
+                                          d->sef_fold[1],
+                                          d->sef_fold[2],
+                                          d->sef_fstride,
+                                          d->sef_fstride / 2,
+                                          fw, fh) == 0) {
+                    copy_yuv420_planes(dy, du, dv, dys, dcs, maxw,
+                                       maxh, d->gout[0], d->gout[1],
+                                       d->gout[2], d->gout_ystride,
+                                       d->gout_cstride, fw, fh);
+                    d->out_y = d->gout[0]; d->out_u = d->gout[1];
+                    d->out_v = d->gout[2];
+                    d->out_ystride = d->gout_ystride;
+                    d->out_cstride = d->gout_cstride;
+                    d->out_w = fw; d->out_h = fh;
+                    if (ow) *ow = (fw > maxw) ? maxw : fw;
+                    if (oh) *oh = (fh > maxh) ? maxh : fh;
+#ifdef BRAN_TELEM
+                    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                               d->bt_sample);
+#endif
+                    return;
+                }
+            }
+            /* clean no-grain: fold straight into the slot */
+            dfdv4_fold_planes(dy, du, dv, dys, dcs,
+                              d->cur[0], d->cur[1], d->cur[2],
+                              d->y_stride, d->c_stride, w, h,
+                              fw, fh);
+            d->out_y = dy; d->out_u = du; d->out_v = dv;
+            d->out_ystride = dys; d->out_cstride = dcs;
+            d->out_w = fw; d->out_h = fh;
+            if (ow) *ow = (fw > maxw) ? maxw : fw;
+            if (oh) *oh = (fh > maxh) ? maxh : fh;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
+#endif
+            return;
+        }
+    }
     /* film grain: same copy-then-output contract (spec 7.18.3) */
     if (d->seq.film_grain_params_present &&
         (d->fr.grain.apply_grain || d->gout[0])) {
-        if (av1_film_grain_output(d, d->cur[0], d->cur[1], d->cur[2],
-                                  d->y_stride, d->c_stride, d->w, d->h) == 0) {
+        if (av1_film_grain_output(d, ey, eu, ev2,
+                                  eys, ecs, w, h) == 0) {
             copy_yuv420_planes(dy, du, dv, dys, dcs, maxw, maxh,
                                d->gout[0], d->gout[1], d->gout[2],
                                d->gout_ystride, d->gout_cstride, w, h);
@@ -6818,8 +9991,9 @@ static void output_current_frame_yuv(av1dec_t *d, uint8_t *dy,
             d->out_ystride = d->gout_ystride;
             d->out_cstride = d->gout_cstride;
             d->out_w = w; d->out_h = h;
-            if (ow) *ow = w;
-            if (oh) *oh = h;
+            /* same slot-dims contract as the plain branch above */
+            if (ow) *ow = (w > maxw) ? maxw : w;
+            if (oh) *oh = (h > maxh) ? maxh : h;
 #ifdef BRAN_TELEM
             av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
 #endif
@@ -6827,13 +10001,19 @@ static void output_current_frame_yuv(av1dec_t *d, uint8_t *dy,
         }
     }
     copy_yuv420_planes(dy, du, dv, dys, dcs, maxw, maxh,
-                       d->cur[0], d->cur[1], d->cur[2],
-                       d->y_stride, d->c_stride, w, h);
-    d->out_y = d->cur[0]; d->out_u = d->cur[1]; d->out_v = d->cur[2];
-    d->out_ystride = d->y_stride; d->out_cstride = d->c_stride;
+                       ey, eu, ev2,
+                       eys, ecs, w, h);
+    d->out_y = ey; d->out_u = eu; d->out_v = ev2;
+    d->out_ystride = eys; d->out_cstride = ecs;
     d->out_w = w; d->out_h = h;
-    if (ow) *ow = w;
-    if (oh) *oh = h;
+    /* DFD GEOMETRY FIX -- the entry's claimed dims are what the SLOT
+     * actually holds, not the frame's own geometry: copy_yuv420_planes
+     * above clamped the copy to maxw x maxh, so reporting the
+     * unclamped w/h would hand the ring an entry whose present-time
+     * read runs past the slot (the OOB/4-corner class). On the clean
+     * lanes frame dims == ring dims and this is value-identical. */
+    if (ow) *ow = (w > maxw) ? maxw : w;
+    if (oh) *oh = (h > maxh) ? maxh : h;
 #ifdef BRAN_TELEM
     av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, d->bt_sample);
 #endif
@@ -6950,9 +10130,60 @@ static int show_existing_frame(av1dec_t *d, uint8_t *rgb_out) {
 
     /* Output at the STORED frame's dimensions (spec 7.18 via 7.4),
      * clipped to the caller's create-time buffer (same contract as
-     * output_current_frame). */
-    int w = d->ref_upscaled_w[slot];
-    int h = d->ref_h[slot];
+     * output_current_frame). DFD v3: the slot holds the NATIVE recon
+     * -- fold it to the fit geometry first (the pre-v3 slot was
+     * fit-sized and presented directly; the byte contract downstream
+     * is unchanged). */
+    const uint8_t *oy = d->ref[slot][0], *ou = d->ref[slot][1],
+                   *ov = d->ref[slot][2];
+    int oys = d->ref_y_stride[slot], ocs = d->ref_c_stride[slot];
+    int ow = d->ref_upscaled_w[slot], oh = d->ref_h[slot];
+    if (d->fit_sh && d->dfd_v3 && d->ref_valid[slot] && d->ref[slot][0]) {
+        dfdv3_sef_fold(d, slot);
+        if (d->sef_fold[0]) {
+            oy = d->sef_fold[0]; ou = d->sef_fold[1]; ov = d->sef_fold[2];
+            oys = d->sef_fstride; ocs = d->sef_fstride / 2;
+        }
+    }
+    /* DFD v10 (the fifteenth round): the shown slot holds (NATIVE
+     * luma, CODED chroma) -- fold the LUMA to the fit geometry
+     * (dfdv10_sef_fold); the chroma stays the slot's coded planes
+     * and the dfdv6_emit_norm call directly below folds it to the
+     * fit-chroma geometry exactly as the v7 lane's emit does (the
+     * v6 norm's luma-passes-1:1 contract applies to the ALREADY
+     * folded luma). */
+    if (d->fit_sh && d->dfd_v10 && !d->dfd_v3 && d->ref_valid[slot]
+        && d->ref[slot][0]) {
+        if (dfdv10_sef_fold(d, slot)) {
+            oy = d->sef_fold[0];
+            oys = d->sef_fstride;
+        }
+    }
+    /* DFD v6: the shown slot holds (fit luma, CODED chroma) --
+     * normalize the chroma through the persistent scratch so the
+     * presentation below reads a consistent 4:2:0 fit triple (the
+     * luma passes 1:1). */
+    (void)dfdv6_emit_norm(d, &oy, &ou, &ov, &oys, &ocs, ow, oh);
+    /* DFD v4: the slot holds the NATIVE, loop-filtered frame (v4's
+     * refs are the filtered recon) -- fold it to the fit geometry
+     * through the same display-fold kernel; the shown frame then
+     * presents at the session geometry with the byte contract
+     * unchanged. */
+    {
+        int fw, fh;
+        if (dfdv4_emit_fold(d, ow, oh, &fw, &fh)
+            && dfdv4_fit_scratch(d, fw, fh)) {
+            dfdv4_fold_planes(d->sef_fold[0], d->sef_fold[1],
+                              d->sef_fold[2], d->sef_fstride,
+                              d->sef_fstride / 2,
+                              oy, ou, ov, oys, ocs, ow, oh, fw, fh);
+            oy = d->sef_fold[0]; ou = d->sef_fold[1];
+            ov = d->sef_fold[2];
+            oys = d->sef_fstride; ocs = d->sef_fstride / 2;
+            ow = fw; oh = fh;
+        }
+    }
+    int w = ow, h = oh;
     if (w <= 0 || h <= 0) { w = d->w; h = d->h; }
     if (w > d->width) w = d->width;
     if (h > d->height) h = d->height;
@@ -6960,11 +10191,7 @@ static int show_existing_frame(av1dec_t *d, uint8_t *rgb_out) {
      * reference planes stay pristine (spec 7.18.3 modifies OutY/U/V). */
     if (d->seq.film_grain_params_present &&
         (d->fr.grain.apply_grain || d->gout[0])) {
-        if (av1_film_grain_output(d, d->ref[slot][0], d->ref[slot][1],
-                                  d->ref[slot][2], d->ref_y_stride[slot],
-                                  d->ref_c_stride[slot],
-                                  d->ref_upscaled_w[slot],
-                                  d->ref_h[slot]) == 0) {
+        if (av1_film_grain_output(d, oy, ou, ov, oys, ocs, ow, oh) == 0) {
             if (rgb_out)
             yuv420_to_rgb_seq(d, d->gout[0], d->gout[1], d->gout[2],
                               d->gout_ystride, d->gout_cstride, w, h,
@@ -6993,14 +10220,10 @@ static int show_existing_frame(av1dec_t *d, uint8_t *rgb_out) {
             return 1;
         }
     }
-    yuv420_to_rgb_seq(d, d->ref[slot][0], d->ref[slot][1],
-                      d->ref[slot][2], d->ref_y_stride[slot],
-                      d->ref_c_stride[slot], w, h, rgb_out);
+    yuv420_to_rgb_seq(d, oy, ou, ov, oys, ocs, w, h, rgb_out);
     /* TEST-ONLY record for the oracle harness */
-    d->out_y = d->ref[slot][0]; d->out_u = d->ref[slot][1];
-    d->out_v = d->ref[slot][2];
-    d->out_ystride = d->ref_y_stride[slot];
-    d->out_cstride = d->ref_c_stride[slot];
+    d->out_y = oy; d->out_u = ou; d->out_v = ov;
+    d->out_ystride = oys; d->out_cstride = ocs;
     d->out_w = w; d->out_h = h;
     d->last_frame_type = d->fr.frame_type;
 #ifdef AV1_BLOCK_STATS
@@ -7472,6 +10695,49 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
 #endif
         return -1;
     }
+    /* DFD v3 DIRECT-SLOT: when this sub refreshes EXACTLY ONE slot,
+     * allocate the native triple up front and let the strip writers
+     * build the slot's rows IN PLACE as the tiles decode (the row2/
+     * shadow traffic and the end-of-frame rebuild both drop; the
+     * refresh just binds the finished triple). Keyframes (8 slots)
+     * and non-decoded subs keep the rebuild path. The previous
+     * frame's unfinished direct triple (a decode error, an abort)
+     * is dropped here by the tag check. DFD v10: the direct-slot is
+     * EXCLUDED -- under v10 the strip writers only build the LUMA
+     * (the chroma strips never run; the chroma plane is native
+     * geometry and lands in cur directly), so a v10 direct triple's
+     * chroma would never be written; the v10 lane always takes the
+     * rebuild path (dfdv10_slot_store: the luma maps + the chroma
+     * copy from cur). A future round may arm a v10-aware direct slot
+     * (the luma strips + a chroma copy at bind). */
+    if (d->buf3_on && d->fit_sh && d->dfd_v3 && !d->dfd_v10 &&
+        !d->entropy_only &&
+        d->fr.refresh_frame_flags && !d->fr.show_existing_slot &&
+        __builtin_popcount((unsigned)d->fr.refresh_frame_flags) == 1) {
+        int sb = 128;
+        int bw = (d->fr.frame_width + sb - 1) & ~(sb - 1);
+        int bh = (d->fr.frame_height + sb - 1) & ~(sb - 1);
+        av1_buf3_t *b = av1_buf3_alloc_nz(bw, bh);
+        if (b) {
+            if (d->v3_dslot_fc != d->frame_counter ||
+                d->v3_dslot_os != d->obu_seq)
+                av1_buf3_release(d, d->v3_dslot_b);
+            d->v3_dslot_b = b;
+            d->v3_dslot_fc = d->frame_counter;
+            d->v3_dslot_os = d->obu_seq;
+            d->v3_dslot_idx = __builtin_ctz(
+                (unsigned)d->fr.refresh_frame_flags);
+            d->v3_dslot[0] = b->p[0];
+            d->v3_dslot[1] = b->p[1];
+            d->v3_dslot[2] = b->p[2];
+            d->v3_dstride = b->y_stride;
+        }
+    } else {
+        if (d->v3_dslot_fc != d->frame_counter ||
+            d->v3_dslot_os != d->obu_seq)
+            av1_buf3_release(d, d->v3_dslot_b);
+        d->v3_dslot_b = NULL;
+    }
 #ifdef AV1_STAGETIME
     ST_MARK(1);
 #endif
@@ -7734,11 +11000,11 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
                  d->frame_counter - 1, d->obu_seq);
         FILE *pf = fopen(pn, "wb");
         if (pf) {
-            for (int i = 0; i < d->fr.frame_height; i++)
+            for (int i = 0; i < d->h; i++)
                 fwrite(d->cur[0] + (size_t)i * d->y_stride, 1,
-                       d->fr.frame_width, pf);
-            int cw = d->fr.frame_width >> d->seq.subsampling_x;
-            int ch = d->fr.frame_height >> d->seq.subsampling_y;
+                       d->w, pf);
+            int cw = d->w >> d->seq.subsampling_x;
+            int ch = d->h >> d->seq.subsampling_y;
             for (int p = 1; p < d->planes && p < 3; p++)
                 for (int i = 0; i < ch; i++)
                     fwrite(d->cur[p] + (size_t)i * d->c_stride, 1, cw, pf);
@@ -7772,7 +11038,7 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
         allf_ctr++;
         FILE *fo = fopen(pn, "wb");
         if (fo) {
-            const int w = d->fr.upscaled_width, hh = d->fr.frame_height;
+            const int w = d->w, hh = d->h;   /* DFD: pixel domain */
             for (int i = 0; i < hh; i++)
                 fwrite(d->cur[0] + (size_t)i * d->y_stride, 1, w, fo);
             for (int p = 1; p < 3; p++)
@@ -7790,9 +11056,9 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
         /* per-frame output flatness (hidden frames should stay flat while
          * the SOSORRY lead-in is black) */
         int pmin = 255, pmax = 0; long psum = 0;
-        for (int i = 0; i < d->fr.frame_height; i++) {
+        for (int i = 0; i < d->h; i++) {
             const uint8_t *rp = d->cur[0] + (size_t)i * d->y_stride;
-            for (int j = 0; j < d->fr.frame_width; j++) {
+            for (int j = 0; j < d->w; j++) {
                 int v = rp[j];
                 if (v < pmin) pmin = v;
                 if (v > pmax) pmax = v;
@@ -7815,7 +11081,7 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
                      d->fr.order_hint);
             FILE *o = fopen(path, "wb");
             if (o) {
-                int fw = d->fr.frame_width, fh_ = d->fr.frame_height;
+                int fw = d->w, fh_ = d->h;   /* DFD: pixel domain */
                 int cw = (fw + d->seq.subsampling_x) >> d->seq.subsampling_x;
                 int ch = (fh_ + d->seq.subsampling_y) >> d->seq.subsampling_y;
                 for (int i = 0; i < fh_; i++)
@@ -7870,11 +11136,11 @@ static int decode_one_frame(av1dec_t *d, const uint8_t *tg_data, int tg_size) {
                  getenv("AV1_SUBFRAME_DUMP"), d->frame_counter - 1, d->obu_seq);
         FILE *sf = fopen(pn, "wb");
         if (sf) {
-            for (int i = 0; i < d->fr.frame_height; i++)
+            for (int i = 0; i < d->h; i++)
                 fwrite(d->cur[0] + (size_t)i * d->y_stride, 1,
-                       d->fr.frame_width, sf);
-            int cw = d->fr.frame_width >> d->seq.subsampling_x;
-            int ch = d->fr.frame_height >> d->seq.subsampling_y;
+                       d->w, sf);
+            int cw = d->w >> d->seq.subsampling_x;
+            int ch = d->h >> d->seq.subsampling_y;
             for (int p = 1; p < d->planes && p < 3; p++)
                 for (int i = 0; i < ch; i++)
                     fwrite(d->cur[p] + (size_t)i * d->c_stride, 1, cw, sf);
@@ -7979,8 +11245,24 @@ int av1ff_scan_packet(av1dec_t *co, const uint8_t *data, size_t size,
 int av1ff_alloc_slot_bank(av1dec_t *co, int w, int h) {
     if (w <= 0 || h <= 0) return -1;
     int sb = 128;
-    int bufW = (w + sb - 1) & ~(sb - 1);
-    int bufH = (h + sb - 1) & ~(sb - 1);
+    /* DFD GEOMETRY FIX: the never-valid standby triples are
+     * PIXEL-DOMAIN (half res when armed) -- the same fit shift
+     * av1_alloc_refs (the sync lane) always applied; the bank used
+     * to allocate them at the FULL coded geometry, so a 4K-on-1080p
+     * session banked seven native 11.9MB zeroed triples against 3.0MB
+     * fit slots (the [MEM] census inflation + the pool then happily
+     * reuses the oversized natives for fit frames: every stride on
+     * the box doubles for no reason). The mi-grid sizing below stays
+     * at the FULL coded geometry -- the symbol domain never halves. */
+    int pw = (co->fit_sh && !co->dfd_v3) ? (w >> 1) : w;   /* v3: native */
+    int ph = (co->fit_sh && !co->dfd_v3) ? (h >> 1) : h;
+    int bufW = (pw + sb - 1) & ~(sb - 1);
+    int bufH = (ph + sb - 1) & ~(sb - 1);
+    /* DFD v6: the never-valid standby triples carry the v6 shape
+     * (fit luma + CODED chroma -- the cfull form) so a first-ref
+     * read on this session sees zeros at exactly the geometry the
+     * chroma kernels will write. */
+    int cf6 = (co->fit_sh && co->dfd_v6 && !co->dfd_v3) ? 1 : 0;
     int miCols = 2 * ((w + 7) >> 3);
     int miRows = 2 * ((h + 7) >> 3);
     int miStride = (miCols + 64) & ~7;
@@ -8015,14 +11297,20 @@ int av1ff_alloc_slot_bank(av1dec_t *co, int w, int h) {
         av1_buf3_bank_lock_take();
         for (int i = 0; i < AV1_NUM_REF_FRAMES; i++) {
             if (co->ref_valid[i]) continue;
-            if (co->ref_b[i] && co->ref_b[i]->y_stride >= bufW &&
-                co->ref_b[i]->buf_h >= bufH)
+            /* DFD v6: same chroma-shape capacity test as the acquire
+             * path -- a never-valid HALF triple must not serve a cfull
+             * session (see av1_alloc_refs). */
+            if (co->ref_b[i] && co->ref_b[i]->y_stride >= bufW
+                && co->ref_b[i]->buf_h >= bufH
+                && (!cf6 || (co->ref_b[i]->c_stride >= bufW
+                             && co->ref_b[i]->c_h >= bufH)))
                 continue;
             if (co->ref_b[i]) {
                 av1_buf3_release(co, co->ref_b[i]);
                 co->ref_b[i] = NULL;
             }
-            av1_buf3_t *b = av1_buf3_alloc(bufW, bufH);
+            av1_buf3_t *b = cf6 ? av1_buf3_alloc_cf(bufW, bufH)
+                                : av1_buf3_alloc(bufW, bufH);
             if (!b) {
                 av1_buf3_bank_lock_give();
                 return -1;
@@ -8082,6 +11370,14 @@ typedef struct av1ff_seek_state {
     av1_seq_t seq;
     int have_seq, seq_unsupported, planes;
     int last_frame_type, order_hint, seen_frame_header;
+    int fit_sh;      /* the capture's PIXEL-LANE geometry (0 = native,
+                     * 1 = half-res): the install refuses a state whose
+                     * pixel lane differs from the destination's -- the
+                     * slot metadata below (ref_w/ref_h/ref_upscaled_w)
+                     * is PIXEL-DOMAIN and a lane-crossing install would
+                     * put native dims over half-res planes (the seek
+                     * 4-corner/smear/crash class; repro
+                     * dfd_repro_seek.c). */
     av1_mv_t global_mvs[AV1_TOTAL_REFS_PER_FRAME];
     /* working CDFs */
     av1_cdf_ctx_t ctx, tile_ctx, update_ctx;
@@ -8097,15 +11393,62 @@ typedef struct av1ff_seek_state {
     int ref_type[AV1_NUM_REF_FRAMES];
     int refid_saved[AV1_NUM_REF_FRAMES];
     int saved_order_hints[AV1_NUM_REF_FRAMES][AV1_REFS_PER_FRAME];
-    int saved_gm_type[AV1_NUM_REF_FRAMES];
-    int saved_gm_params[AV1_NUM_REF_FRAMES][6];
+    /* THE R27 GM-SHAPE FIX: these two were [8] and [8][6] while the
+     * decoder's fields are [8][AV1_TOTAL_REFS_PER_FRAME] and
+     * [8][AV1_TOTAL_REFS_PER_FRAME][6] -- the capture memcpy read
+     * only slot 0's rows, and the INSTALL memcpy'd sizeof-of-the-
+     * DECODER'S-array (256 / 1536 bytes) out of the 32 / 192-byte
+     * struct members, writing 224 / 1344 bytes of whatever followed
+     * the source (the blob's own saved_grain + flags + mfmv + TAIL
+     * -- the saved motion fields!) across the live decoder's
+     * warped-motion params. Every install left the gm models of
+     * slots 1..7 as tail bytes: warped blocks predicted from
+     * garbage affine models -- the corrupted-until-keyframe seek
+     * landing, deterministically (7/8 targets on splitdance,
+     * scripts/seek_oracle.c pass 5: a SELF-install diverged). Same
+     * shape as the decoder now. */
+    int saved_gm_type[AV1_NUM_REF_FRAMES]
+                     [AV1_TOTAL_REFS_PER_FRAME];
+    int saved_gm_params[AV1_NUM_REF_FRAMES]
+                       [AV1_TOTAL_REFS_PER_FRAME][6];
     av1_grain_t saved_grain[AV1_NUM_REF_FRAMES];
-    int saved_seg_zero[AV1_NUM_REF_FRAMES];
-    int saved_mvs_zero[AV1_NUM_REF_FRAMES];
-    int saved_rf_neg1[AV1_NUM_REF_FRAMES];
+    /* THE R27 FLAG-TYPE FIX: these three were int[8] here while the
+     * decoder's fields are uint8_t[8] -- the capture's sizeof-based
+     * memcpy read 32 bytes out of each 8-byte array (pulling in the
+     * NEIGHBOR arrays + the mfmv pointer) and the install's
+     * per-element writes landed the scrambled low bytes into the
+     * WRONG flags: after every install the live's constant-fill
+     * elisions disagreed with the arrays' real content -- the
+     * saved maps/mvs a post-seek frame read were stale, and the
+     * landing + window decoded wrong until the next keyframe (the
+     * field's "seek lands corrupted ~half the time"; 7/8 targets
+     * deterministically corrupt via scripts/seek_oracle.c). Same
+     * type as the decoder now: the memcpys are in-bounds and the
+     * per-element installs land each flag where it belongs. */
+    uint8_t saved_seg_zero[AV1_NUM_REF_FRAMES];
+    uint8_t saved_mvs_zero[AV1_NUM_REF_FRAMES];
+    uint8_t saved_rf_neg1[AV1_NUM_REF_FRAMES];
+    /* THE R27 MFMV TAIL: the temporal motion-field buffer (the
+     * projection the CURRENT frame's TMVP reads before its own
+     * estimation runs). Not carrying it was the seek-corruption
+     * root cause: a leap over an estimator sample left the live
+     * decoder's mfmv at the LAST FULL sample's projection while
+     * every other piece of installed state sat at the blob's
+     * position -- the first umv frame after the boundary read
+     * stale TMVP candidates, picked different MVs, and the landing
+     * + window decoded wrong until the next keyframe (the field's
+     * "seek lands corrupted ~half the time"; deterministically
+     * 7/8 targets on splitdance via scripts/seek_oracle.c). The
+     * bytes ride AFTER the per-slot tails: w8*h8 cells of
+     * MFMV_CELL_STRIDE int16s. mfmv_w8==0 = no estimation ran in
+     * the prefix (a fresh decoder's semantics: every TMVP read
+     * bails on w8/h8==0). */
+    int mfmv_w8, mfmv_h8;
     /* the three per-slot big arrays follow inline as one tail block:
-     * 8 slots x nmi cells, per slot: mvs(2 x int16) rf(int8) seg(u8) */
-    unsigned char tail[];   /* 8 * nmi * (2*2 + 1 + 1) bytes */
+     * 8 slots x nmi cells, per slot: mvs(2 x int16) rf(int8) seg(u8),
+     * then (when mfmv_w8 > 0) the mfmv region. */
+    unsigned char tail[];   /* 8 * nmi * (2*2 + 1 + 1) bytes
+                             * [+ mfmv_w8*mfmv_h8*MFMV_CELL_STRIDE*2] */
 } av1ff_seek_state_t;
 
 #define S247_TAIL_STRIDE(nmi) ((size_t)(nmi) * (2 * 2 + 1 + 1))
@@ -8119,10 +11462,21 @@ av1ff_seek_state_t *av1ff_seek_state_capture(const av1dec_t *src) {
         if (!src->saved_mvs[i] || !src->saved_segment_ids[i] ||
             !src->saved_ref_frames[i])
             return NULL;
+    int st_w8 = 0, st_h8 = 0;
+    if (src->mfmv && src->mfmv_w8 > 0 && src->mfmv_h8 > 0) {
+        st_w8 = src->mfmv_w8;
+        st_h8 = src->mfmv_h8;
+    }
     av1ff_seek_state_t *st = (av1ff_seek_state_t *)malloc(
-        sizeof(av1ff_seek_state_t) + AV1_NUM_REF_FRAMES * S247_TAIL_STRIDE(nmi));
+        sizeof(av1ff_seek_state_t) + AV1_NUM_REF_FRAMES * S247_TAIL_STRIDE(nmi)
+        + (st_w8 && st_h8 ? (size_t)st_h8 * st_w8 * MFMV_CELL_STRIDE
+                          * sizeof(int16_t) : 0));
     if (!st) return NULL;
     st->nmi = nmi;
+    st->mfmv_w8 = st_w8;
+    st->mfmv_h8 = st_h8;
+    st->fit_sh = src->fit_sh;   /* the pixel-lane tag the install guard
+                                 * checks (see the field's comment) */
     st->fr = src->fr;
     st->seq = src->seq;
     st->have_seq = src->have_seq;
@@ -8170,6 +11524,15 @@ av1ff_seek_state_t *av1ff_seek_state_capture(const av1dec_t *src) {
         memcpy(rf, src->saved_ref_frames[i], nmi);
         memcpy(seg, src->saved_segment_ids[i], nmi);
     }
+    /* the r27 mfmv tail: the temporal projection buffer's live
+     * region (sentinel-filled by the estimator's own pass -- the
+     * unwritten cells read -32768 = invalid, exactly what a reader
+     * at the blob's position must see) */
+    if (st_w8 && st_h8 && src->mfmv) {
+        size_t mbytes = (size_t)st_h8 * st_w8 * MFMV_CELL_STRIDE
+                        * sizeof(int16_t);
+        memcpy(t, src->mfmv, mbytes);
+    }
     return st;
 }
 
@@ -8182,11 +11545,29 @@ int av1ff_seek_state_install(av1dec_t *co, const av1ff_seek_state_t *st) {
     size_t co_nmi = co->ff_bank_nmi ? co->ff_bank_nmi
                                     : (size_t)co->mi.mi_stride * co->mi_buf_rows;
     if (!co_nmi || st->nmi != co_nmi) return -1;
+    /* DFD GEOMETRY FIX -- the pixel-lane guard. The slot metadata
+     * this state carries (ref_w/ref_h/ref_upscaled_w) is
+     * PIXEL-DOMAIN: a state captured on a native-lane decoder
+     * (e.g. an un-fit seek-grind twin) memcpy's native dims over
+     * the destination's HALF-RES bank triples while the plane
+     * bindings + strides stay half-res. Every consumer then
+     * diverges: MC's reference bounds run up to 4x past the
+     * half-res planes (garbage prediction / page-fault crashes --
+     * the "seek noise until the next keyframe" + "sometimes
+     * crashes" field reports), and SEF snapshots hand out
+     * (3840x2160 claimed, 1920-stride actual) entries whose
+     * present-path read wraps the half-res plane exactly 4x --
+     * the video splitting into 4 at the screen corners, plus the
+     * stride-skipped chroma smear. Deterministic repro:
+     * scripts/dfd_repro_seek.c. The guard keeps the install
+     * lane-pure; the caller (s247_wait_drive) falls back to the
+     * exact grind -- the same degradation the nmi mismatch
+     * always had. */
+    if (st->fit_sh != co->fit_sh) return -1;
     for (int i = 0; i < AV1_NUM_REF_FRAMES; i++)
         if (!co->saved_mvs[i] || !co->saved_segment_ids[i] ||
             !co->saved_ref_frames[i])
             return -1;
-
     /* running parse state (the target's header parse reads these) */
     co->fr = st->fr;
     co->seq = st->seq;
@@ -8244,6 +11625,39 @@ int av1ff_seek_state_install(av1dec_t *co, const av1ff_seek_state_t *st) {
     }
     /* ref_y_stride/ref_c_stride stay the dst's own (bank geometry ==
      * grind anchor geometry, verified by the nmi match above). */
+    /* THE R27 MFMV RESTORE: the temporal motion-field buffer the
+     * next frame's TMVP read needs. mfmv_w8==0 (no estimator ran in
+     * the prefix) sets w8/h8 to 0 so every temporal read bails -- a
+     * fresh decoder's exact semantics. With a region: grow the dst
+     * buffer when the bank never estimated at this geometry, then
+     * copy the cells and the geometry. */
+    if (st->mfmv_w8 > 0 && st->mfmv_h8 > 0) {
+        size_t elems = (size_t)st->mfmv_h8 * st->mfmv_w8
+                       * MFMV_CELL_STRIDE;
+        if (!co->mfmv || (size_t)co->mfmv_alloc < elems) {
+            /* grow through the estimator's own allocator policy:
+             * free the old, take a pooled fit or a fresh aligned
+             * block (av1_inter.c's pattern, kept local here --
+             * mfmv_alloc_new is static there) */
+            int16_t *nb = (int16_t *)malloc(elems * sizeof(int16_t)
+                                            + 64);
+            if (!nb) return -1;
+            /* 32 B alignment (the cell layout's contract) */
+            uintptr_t nbraw = (uintptr_t)nb;
+            nbraw = (nbraw + 31) & ~(uintptr_t)31;
+            int16_t *aligned = (int16_t *)nbraw;
+            free(co->mfmv_raw);
+            co->mfmv = aligned;
+            co->mfmv_raw = nb;
+            co->mfmv_alloc = (int)elems;
+        }
+        memcpy(co->mfmv, t, elems * sizeof(int16_t));
+        co->mfmv_w8 = st->mfmv_w8;
+        co->mfmv_h8 = st->mfmv_h8;
+    } else {
+        co->mfmv_w8 = 0;
+        co->mfmv_h8 = 0;
+    }
     return 0;
 }
 
@@ -8304,6 +11718,63 @@ int av1ff_chain_step(ff_node_t *n, av1dec_t *co, int *slot_writer_seq) {
 
     /* ---- header parse on the coordinator (chain-serialized) ---- */
     int rc = parse_frame_header(co, n->hdr, n->hdr_size, &hbits);
+    /* DFD: the header parse may have moved the coordinator's latch
+     * (the per-frame intrabc gate clears it; the frame-header-top
+     * refresh re-arms it) -- re-mirror the instance BEFORE any
+     * geometry work below reads fit_sh (av1ff_alloc_meta, the SEF
+     * emit fallback). The ff_inst_for mirror at node-build time can
+     * be one frame stale on exactly this path. */
+    if (inst) {
+        inst->fit_sh = co->fit_sh;
+        inst->fit_out = co->fit_out;   /* DFD v4 mirror */
+        inst->dfd_v6 = co->dfd_v6;   /* DFD v6: the lane pin rides so
+         * the instance's per-plane geometry helpers (av1_pfit / the
+         * chroma layout) see the session's lane; the pin is
+         * per-decoder-latched so this can only change with the
+         * coordinator's own latch semantics. */
+        inst->dfd_v7 = co->dfd_v7;   /* DFD v7: the LF-skip gate
+         * (av1_apply_loop_filters) and the lane report read the
+         * INSTANCE's flag at filter time -- without this mirror a
+         * v7 session's instances would run the v6 folded-LF walk
+         * (the rig's 3x filter disaster) instead of the skip. */
+        inst->dfd_v10 = co->dfd_v10;   /* DFD v10 (round 15): THE
+         * ADAPTIVE FLIP'S LOAD-BEARING MIRROR. The flip fires
+         * inside parse_frame_header ABOVE (at the flip keyframe's
+         * own header); this mirror -- which runs AFTER the parse --
+         * is what puts the flag on THE KEYFRAME'S OWN INSTANCE, so
+         * the keyframe decodes as v10 and its refresh builds the
+         * native-luma slots. Without it the keyframe node (built
+         * pre-flip at ff_inst_for) decodes folded and commits FIT
+         * slots while every following node (built post-flip, v10)
+         * reads them at native geometry -- the mid-stream smear
+         * the first arm test measured at 38 MAD. The chain is
+         * decode-ordered: every node BEFORE the keyframe already
+         * chained under co->dfd_v10==0 and is untouched. */
+        inst->lf_clf_db = co->lf_clf_db;   /* R16: the chroma-deblock
+         * arm rides the same mirror contract (the flip keyframe's
+         * own filter node must see it; av1_apply_loop_filters and
+         * the CDEF/LR skip read the INSTANCE's flag). */
+        inst->lf_clf_ydb = co->lf_clf_ydb; /* R17: the native-luma
+         * deblock arm rides too -- the refresh triple (and its
+         * in-place deblock) builds on the INSTANCE at the pixel
+         * commit, so the instance must carry the arm or the slot
+         * luma never gets filtered. */
+        inst->chroma_pt = co->chroma_pt;   /* R17: the chroma
+         * passthrough -- the emit's pt branch runs on the INSTANCE
+         * (av1ff_emit_frame_hold), so the arm must mirror or the
+         * handoff never fires. */
+        /* DFD v4 EMIT GEOMETRY (the sixth report): the emit fold
+         * keys on the decoder's own fit_w/fit_h -- mirror them (and
+         * the request) alongside the latch flags or the foundry
+         * lane's dfdv4_emit_fold never recognizes its 2x source
+         * and the emit degrades to the native copy path. dfd_v3
+         * does NOT ride (the instance lane's v3-pin shape is
+         * dfd_v3==0, two rounds of FOLDHASH-certified; see the
+         * ff_inst_for note). */
+        inst->fit_req = co->fit_req;
+        inst->fit_w = co->fit_w;
+        inst->fit_h = co->fit_h;
+    }
     if (getenv("FF_CHDEBUG"))
         fprintf(stderr,
                 "CH seq=%d smp=%d split=%d hbits=%d hsz=%d ft=%d oh=%d "
@@ -9149,9 +12620,12 @@ void av1ff_commit_meta(ff_node_t *n, av1dec_t *co, int *slot_writer_seq) {
         co->frame_ctx[i] = inst->ctx;
         co->ref_valid[i] = 1;
         co->ref_order_hint[i] = f->order_hint;
-        co->ref_w[i] = f->frame_width;
-        co->ref_h[i] = f->frame_height;
-        co->ref_upscaled_w[i] = f->upscaled_width;
+        /* DFD: ref plane geometry is pixel-domain (half when armed);
+         * instances inherit the coordinator's fit latch, so the >> is
+         * consistent on both sides of the handoff. */
+        co->ref_w[i] = f->frame_width >> co->fit_sh;
+        co->ref_h[i] = f->frame_height >> co->fit_sh;
+        co->ref_upscaled_w[i] = f->upscaled_width >> co->fit_sh;
         co->ref_render_w[i] = f->render_width;
         co->ref_render_h[i] = f->render_height;
         if (getenv("BRAN_SLOTTRACE"))
@@ -9239,7 +12713,15 @@ void av1ff_filter_node(ff_node_t *n) {
      * are already covered by grpRowFull from group_begin; this is
      * the multi-group hygiene the pool bracket gets from its join. */
     av1ff_lfpipe_group_end_board(n->inst);
-    av1_apply_loop_filters(n->inst);
+    if (n->rgate) {
+        /* REGION GATE: the banded driver -- same kernels, same
+         * values, but the filtered frontier is published per band
+         * so the NEXT frame's recon bands can overlap this filter
+         * stage. */
+        av1_lf_run_banded(n->inst, n);
+    } else {
+        av1_apply_loop_filters(n->inst);
+    }
 }
 
 
@@ -9249,15 +12731,31 @@ void av1ff_pixel_commit(ff_node_t *n, av1dec_t *co) {
     av1dec_t *inst = n->inst;
     av1_frame_t *f = &inst->fr;
     if (!inst->cur_b) return;
+    /* DFD v10 (the fifteenth round): the foundry's decode never
+     * runs decode_frame_wrapup -- the slot handoff happens HERE, so
+     * the v10 NATIVE-LUMA triple must be built HERE too (the luma
+     * from the instance's quad-phase maps, the chroma from cur;
+     * the shared builder caches it per frame exactly as the wrapup
+     * path's). Binding cur_b directly would hand the next frame's
+     * native-geometry MC a FIT-sized luma plane -- the uniform
+     * ~20-40 MAD geometry smear of the first v10 cut. OOM degrades
+     * to the folded cur_b fallback (never a crash). */
+    av1_buf3_t *bind_b = inst->cur_b;
+    if (inst->fit_sh && inst->dfd_v10 && !inst->dfd_v3
+        && !inst->entropy_only) {
+        av1_buf3_t *vb = dfdv10_refresh_triple(inst);
+        if (vb) bind_b = vb;
+    }
     /* the refresh loop releases the old slot triple, takes a
-     * share of cur_b and rewrites the bank entry -- every step of
-     * that sequence must be atomic against the OTHER domain's bank
-     * readers (bind take-loops, SEF snapshots, the sync seed) or a
-     * reader pairs its take with a release that already happened. */
+     * share of the bound triple and rewrites the bank entry -- every
+     * step of that sequence must be atomic against the OTHER
+     * domain's bank readers (bind take-loops, SEF snapshots, the
+     * sync seed) or a reader pairs its take with a release that
+     * already happened. */
     av1_buf3_bank_lock_take();
     for (int i = 0; i < AV1_NUM_REF_FRAMES; i++) {
         if (!((f->refresh_frame_flags >> i) & 1)) continue;
-        if (co->ref_b[i] != inst->cur_b) {
+        if (co->ref_b[i] != bind_b) {
             av1_buf3_release(co, co->ref_b[i]);
 #ifdef BRAN_BUF3_AUDIT
             if (inst->cur_b->aud_state != 1) {
@@ -9269,11 +12767,11 @@ void av1ff_pixel_commit(ff_node_t *n, av1dec_t *co) {
                         inst->cur_b->aud_state, inst->cur_b->rc,
                         co->ref_b[i] ? co->ref_b[i]->aud_serial : 0);
             }
-            BUF3_AUD_TAKE(inst->cur_b);
+            BUF3_AUD_TAKE(bind_b);
 #else
-            __sync_fetch_and_add(&inst->cur_b->rc, 1);
+            __sync_fetch_and_add(&bind_b->rc, 1);
 #endif
-            av1_buf3_bind_ref(co, i, inst->cur_b);
+            av1_buf3_bind_ref(co, i, bind_b);
         }
     }
 
@@ -9318,6 +12816,61 @@ int av1ff_bind_refs(ff_node_t *n, av1dec_t *co) {
         av1_buf3_bind_ref(inst, s, b);
     }
     av1_buf3_bank_lock_give();
+    return 0;
+}
+
+/* region-gated recon (the v1.0.6 pipeline round): the bind.
+ * Mirrors av1ff_bind_refs above (the same bank-lock serialized
+ * section, the same decode-position contract) but per SLOT: when the
+ * slot's writer node is region-capable and has published its final
+ * triple (FFN_LF/FFN_FILTERED), the instance binds THE WRITER'S
+ * final_b directly -- its rows are not final yet, so the band claims
+ * fence on the writer's filtered frontier (av1_tile.c). Slots whose
+ * writer is committed (or absent) bind the coordinator bank as
+ * before (content final, no fence). Also seeds the instance's fence
+ * context (rgate_on / fence_seq). */
+int av1ff_bind_refs_region(ff_node_t *n, av1dec_t *co) {
+    av1dec_t *inst = n->inst;
+    if (!inst) return -1;
+    inst->rgate_on = 0;
+    for (int s = 0; s < AV1_NUM_REF_FRAMES; s++)
+        inst->fence_seq[s] = -1;
+    int any_fence = 0;
+    av1_buf3_bank_lock_take();
+    for (int s = 0; s < AV1_NUM_REF_FRAMES; s++) {
+        av1_buf3_t *b = NULL;
+        int from_writer = 0;
+        int wseq = n->bind_src_seq[s];
+        if (n->rgate && wseq >= 0 && wseq != n->seq &&
+            av1ff_writer_final(wseq, &b) && b) {
+            from_writer = 1;
+        } else {
+            b = co->ref_b[s];
+        }
+        if (!b) {
+            av1_buf3_bank_lock_give();
+            return -1;
+        }
+#ifdef BRAN_BUF3_AUDIT
+        BUF3_AUD_TAKE(b);
+#else
+        __sync_fetch_and_add(&b->rc, 1);
+#endif
+        av1_buf3_bind_ref(inst, s, b);
+        if (from_writer) {
+            inst->fence_seq[s] = wseq;
+            any_fence = 1;
+        }
+    }
+    av1_buf3_bank_lock_give();
+    inst->rgate_on = any_fence ? 1 : 0;
+    {
+        static int dbg2 = -1;
+        if (dbg2 < 0) dbg2 = getenv("RGATE_DEBUG") ? 1 : 0;
+        if (dbg2)
+            fprintf(stderr, "RGATE bind seq=%d rgate=%d nf=%d\n",
+                    n->seq, n->rgate, any_fence);
+    }
     return 0;
 }
 
@@ -9423,6 +12976,40 @@ static void av1ff_sync_dec_free(void) {
 
 av1dec_t *av1ff_sync_decode(av1dec_t *co, const uint8_t *tg, int tgsz,
                             int *rc_out) {
+    if (g_ff_sync_dec) {
+        g_ff_sync_dec->fit_sh = co->fit_sh;   /* DFD: the semantics twin
+                                    * follows the coordinator's CURRENT
+                                    * lane (the per-frame intrabc gate
+                                    * can differ from creation time) */
+        g_ff_sync_dec->fit_out = co->fit_out; /* DFD v4: the emit-fold
+                                    * flag rides with the same mirror
+                                    * (the twin's latch refresh keeps
+                                    * it consistent thereafter) */
+        g_ff_sync_dec->dfd_v6 = co->dfd_v6; /* DFD v6: the lane pin
+                                    * rides (the twin is a raw calloc;
+                                    * its latch refresh must see the
+                                    * session's lane or it arms the
+                                    * wrong one) */
+        g_ff_sync_dec->dfd_v7 = co->dfd_v7; /* DFD v7: the LF-skip
+                                    * gate reads the twin's own flag
+                                    * at filter time -- rides with
+                                    * the same mirror */
+        g_ff_sync_dec->fit_req = co->fit_req;   /* DFD GEOMETRY FIX: the
+                                    * REQUEST must ride too -- the
+                                    * latch refresh at the top of every
+                                    * parse_frame_header recomputes
+                                    * fit_sh from fit_req, and a
+                                    * request-less twin disarmed itself
+                                    * on the very first header parse:
+                                    * native planes + native output on
+                                    * the bank's HALF-RES bindings (the
+                                    * smeared-garbage frames + the
+                                    * [MEM]-census native-triple
+                                    * blow-up on the under-lag/desync
+                                    * lane; repro dfd_repro_co.c). */
+        g_ff_sync_dec->fit_w = co->fit_w;
+        g_ff_sync_dec->fit_h = co->fit_h;
+    }
     if (!g_ff_sync_dec) {
         /* fresh semantics decoder seeded from the bank */
         av1dec_t *sd = (av1dec_t *)calloc(1, sizeof(*sd));
@@ -9436,6 +13023,42 @@ av1dec_t *av1ff_sync_decode(av1dec_t *co, const uint8_t *tg, int tgsz,
         sd->seq = co->seq;
         sd->have_seq = co->have_seq;
         sd->buf3_on = co->buf3_on;
+        sd->fit_sh = co->fit_sh;   /* DFD: the semantics twin decodes in
+                                    * the coordinator's pixel geometry
+                                    * (it borrows the bank's half-res
+                                    * plane bindings below) */
+        sd->fit_out = co->fit_out;   /* DFD v4: emit-fold flag rides */
+        sd->dfd_v3 = co->dfd_v3;   /* THE LANE PINS MUST RIDE TOO: the
+                                    * twin is a raw calloc (not a
+                                    * create_ex), so its own latch
+                                    * refresh (every frame-header parse)
+                                    * would arm the WRONG lane -- a
+                                    * dfd_v4==0 twin recomputes fit_sh=1
+                                    * and decodes HALF-RES against the
+                                    * coordinator's native bank (the
+                                    * smeared-garbage install class). */
+        sd->dfd_v4 = co->dfd_v4;
+        sd->dfd_v6 = co->dfd_v6;   /* DFD v6: same contract (the pin
+                                    * decides the v6 chroma-native lane
+                                    * in the twin's latch refresh). */
+        sd->dfd_v10 = co->dfd_v10; /* DFD v10: same contract (the
+                                    * exact-inter tier's keying must
+                                    * reach the semantics twin or its
+                                    * inter path would run folded
+                                    * against the twin's native-luma
+                                    * ref bindings). */
+        sd->dfd_v7 = co->dfd_v7;   /* DFD v7: same contract (the
+                                    * filter-time skip reads it). */
+        sd->fit_req = co->fit_req;   /* DFD GEOMETRY FIX: without the
+                                    * request the first frame-header
+                                    * parse (av1dfd_latch_refresh at its
+                                    * top) clears fit_sh and the twin
+                                    * decodes NATIVE against the seeded
+                                    * half-res bank -- the repro: 4K fit
+                                    * lane, co-mode armed, out=3840x2160
+                                    * + 83MB of native triples. */
+        sd->fit_w = co->fit_w;
+        sd->fit_h = co->fit_h;
         sd->last_frame_type = co->last_frame_type;
         sd->frame_counter = co->frame_counter;
         /* slot bank copy-in (the inverse of the foundry snapshot):
@@ -9634,6 +13257,25 @@ int av1ff_sef_snapshot(ff_node_t *n, av1dec_t *co) {
         av1_buf3_bank_lock_give();
         return -1;
     }
+    /* DFD GEOMETRY FIX -- the stride sanity guard: the slot's
+     * claimed width can never exceed its own luma stride (the
+     * SB-aligned strides are >= the plane width by construction;
+     * e.g. a 1920-wide half-res plane strides ~1984+). A poisoned
+     * bank (a lane-crossing state install, a diverged fallback
+     * lane) claims 3840-wide slots over ~1920-stride planes;
+     * refusing the snapshot drops THAT one SEF output instead of
+     * handing the present path a geometry that reads past the
+     * plane 4x over (the 4-corner split + smear class). The clean
+     * lanes never trip this: upscaled_w <= y_stride always holds
+     * on a consistent bank. */
+    if (co->ref_upscaled_w[slot] > co->ref_y_stride[slot]) {
+        av1_buf3_bank_lock_give();
+        fprintf(stderr, "FF SEFSNAP-REFUSED seq=%d slot=%d "
+                "uw=%d ys=%d (poisoned slot metadata)\n",
+                n->seq, slot, co->ref_upscaled_w[slot],
+                co->ref_y_stride[slot]);
+        return -1;
+    }
     n->ev.y = co->ref[slot][0];
     n->ev.u = co->ref[slot][1];
     n->ev.v = co->ref[slot][2];
@@ -9667,13 +13309,88 @@ void av1ff_emit_sef(const ff_event_t *ev, av1dec_t *co,
      * nothing and the presentation drops the frame). The header's
      * parsed geometry is the correct fallback; frame_width is set
      * by every frame header parse on the coordinator. */
-    if (w <= 0 || h <= 0) { w = co->fr.frame_width; h = co->fr.frame_height; }
+    if (w <= 0 || h <= 0) { w = co->fr.frame_width >> co->fit_sh;
+                            h = co->fr.frame_height >> co->fit_sh; }
     if (w > co->width) w = co->width;
     if (h > co->height) h = co->height;
+    /* DFD v6: the shown slot's snapshot holds (fit luma, CODED
+     * chroma) -- normalize through the scratch; the tree below
+     * (v4 gate, grain, plain) then sees a 4:2:0 fit triple.
+     * Non-v6: sy/su/sv == the event's planes. */
+    const uint8_t *sy = ev->y, *su = ev->u, *sv = ev->v;
+    int sys = ev->ys, scs = ev->cs;
+    /* DFD v10 (the fifteenth round): the snapshot's LUMA is NATIVE
+     * (the v10 slot shape: native luma + coded chroma) while its
+     * metadata is the fit view -- fold the luma to the fit geometry
+     * through the scratch BEFORE the v6 chroma norm (the v4 gate
+     * below never fires on the v10 lane; OOM degrades un-folded,
+     * same contract as the other emit sites). */
+    if (co->fit_sh && co->dfd_v10 && !co->dfd_v3 && ev->y
+        && ev->ys >= (w << co->fit_sh))
+        /* the SHAPE test (not just the lane flag): a pre-flip slot
+         * (fit luma) can be shown after the adaptive arm -- only a
+         * native-shaped luma (stride >= the native width) folds */
+        (void)dfdv10_fold_luma(co, ev->y, ev->ys, w, h, &sy, &sys);
+    (void)dfdv6_emit_norm(co, &sy, &su, &sv, &sys, &scs, w, h);
+    /* DFD v4: the snapshot planes are NATIVE (the slot's filtered
+     * frame under v4) -- fold to the fit geometry first, then run the
+     * same grain/RGB tree at the fit dims. */
+    {
+        int fw, fh;
+        if (dfdv4_emit_fold(co, w, h, &fw, &fh)
+            && dfdv4_fit_scratch(co, fw, fh)) {
+            dfdv4_fold_planes(co->sef_fold[0], co->sef_fold[1],
+                              co->sef_fold[2], co->sef_fstride,
+                              co->sef_fstride / 2,
+                              sy, su, sv, sys, scs,
+                              w, h, fw, fh);
+            w = fw; h = fh;
+            if (co->seq.film_grain_params_present &&
+                (ev->apply_grain || co->gout[0])) {
+                if (av1_film_grain_output_g(co, &ev->grain,
+                                            co->sef_fold[0],
+                                            co->sef_fold[1],
+                                            co->sef_fold[2],
+                                            co->sef_fstride,
+                                            co->sef_fstride / 2,
+                                            fw, fh) == 0) {
+                    yuv420_to_rgb_seq(co, co->gout[0], co->gout[1],
+                                      co->gout[2], co->gout_ystride,
+                                      co->gout_cstride, w, h, rgb_out);
+                    co->out_y = co->gout[0];
+                    co->out_u = co->gout[1];
+                    co->out_v = co->gout[2];
+                    co->out_ystride = co->gout_ystride;
+                    co->out_cstride = co->gout_cstride;
+                    co->out_w = w;
+                    co->out_h = h;
+#ifdef BRAN_TELEM
+                    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                               ev->sample_idx);
+#endif
+                    return;
+                }
+            }
+            yuv420_to_rgb_seq(co, co->sef_fold[0], co->sef_fold[1],
+                              co->sef_fold[2], co->sef_fstride,
+                              co->sef_fstride / 2, w, h, rgb_out);
+            co->out_y = co->sef_fold[0];
+            co->out_u = co->sef_fold[1];
+            co->out_v = co->sef_fold[2];
+            co->out_ystride = co->sef_fstride;
+            co->out_cstride = co->sef_fstride / 2;
+            co->out_w = w;
+            co->out_h = h;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
+#endif
+            return;
+        }
+    }
     if (co->seq.film_grain_params_present &&
         (ev->apply_grain || co->gout[0])) {
-        if (av1_film_grain_output_g(co, &ev->grain, ev->y, ev->u, ev->v,
-                                    ev->ys, ev->cs, ev->w, ev->h) == 0) {
+        if (av1_film_grain_output_g(co, &ev->grain, sy, su, sv,
+                                    sys, scs, ev->w, ev->h) == 0) {
             yuv420_to_rgb_seq(co, co->gout[0], co->gout[1],
                               co->gout[2], co->gout_ystride,
                               co->gout_cstride, w, h, rgb_out);
@@ -9690,16 +13407,16 @@ void av1ff_emit_sef(const ff_event_t *ev, av1dec_t *co,
             return;
         }
     }
-    yuv420_to_rgb_seq(co, ev->y, ev->u, ev->v, ev->ys, ev->cs, w, h,
+    yuv420_to_rgb_seq(co, sy, su, sv, sys, scs, w, h,
                       rgb_out);
 #ifdef BRAN_TELEM
     av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
 #endif
-    co->out_y = ev->y;
-    co->out_u = ev->u;
-    co->out_v = ev->v;
-    co->out_ystride = ev->ys;
-    co->out_cstride = ev->cs;
+    co->out_y = sy;
+    co->out_u = su;
+    co->out_v = sv;
+    co->out_ystride = sys;
+    co->out_cstride = scs;
     co->out_w = w;
     co->out_h = h;
 }
@@ -9722,13 +13439,79 @@ void av1ff_emit_sef_yuv(const ff_event_t *ev, av1dec_t *co,
      * nothing and the presentation drops the frame). The header's
      * parsed geometry is the correct fallback; frame_width is set
      * by every frame header parse on the coordinator. */
-    if (w <= 0 || h <= 0) { w = co->fr.frame_width; h = co->fr.frame_height; }
+    if (w <= 0 || h <= 0) { w = co->fr.frame_width >> co->fit_sh;
+                            h = co->fr.frame_height >> co->fit_sh; }
     if (w > co->width) w = co->width;
     if (h > co->height) h = co->height;
+    /* DFD v6: normalize the snapshot's chroma (as the RGB twin); the
+     * v4 tree + the copy paths below then read a 4:2:0 fit triple. */
+    const uint8_t *sy2 = ev->y, *su2 = ev->u, *sv2 = ev->v;
+    int sys2 = ev->ys, scs2 = ev->cs;
+    /* DFD v10: fold the snapshot's NATIVE luma first (see the RGB
+     * twin above); the v6 norm then folds the chroma as usual */
+    if (co->fit_sh && co->dfd_v10 && !co->dfd_v3 && ev->y
+        && ev->ys >= (w << co->fit_sh))
+        /* the SHAPE test (see the RGB twin above) */
+        (void)dfdv10_fold_luma(co, ev->y, ev->ys, w, h, &sy2, &sys2);
+    (void)dfdv6_emit_norm(co, &sy2, &su2, &sv2, &sys2, &scs2, w, h);
+    /* DFD v4: the snapshot planes are NATIVE (the slot's filtered
+     * frame under v4) -- fold to the fit geometry; grain goes through
+     * the scratch + gout copy at the fit dims, the clean case folds
+     * straight into the caller's compact slot. */
+    {
+        int fw, fh;
+        if (dfdv4_emit_fold(co, w, h, &fw, &fh)
+            && dfdv4_fit_scratch(co, fw, fh)) {
+            if (co->seq.film_grain_params_present &&
+                (ev->apply_grain || co->gout[0])) {
+                dfdv4_fold_planes(co->sef_fold[0], co->sef_fold[1],
+                                  co->sef_fold[2], co->sef_fstride,
+                                  co->sef_fstride / 2,
+                                  sy2, su2, sv2, sys2, scs2,
+                                  w, h, fw, fh);
+                if (av1_film_grain_output_g(co, &ev->grain,
+                                            co->sef_fold[0],
+                                            co->sef_fold[1],
+                                            co->sef_fold[2],
+                                            co->sef_fstride,
+                                            co->sef_fstride / 2,
+                                            fw, fh) == 0) {
+                    copy_yuv420_planes(dy, du, dv, dys, dcs, maxw,
+                                       maxh, co->gout[0], co->gout[1],
+                                       co->gout[2], co->gout_ystride,
+                                       co->gout_cstride, fw, fh);
+                    co->out_y = co->gout[0]; co->out_u = co->gout[1];
+                    co->out_v = co->gout[2];
+                    co->out_ystride = co->gout_ystride;
+                    co->out_cstride = co->gout_cstride;
+                    co->out_w = fw; co->out_h = fh;
+                    if (ow) *ow = (fw > maxw) ? maxw : fw;
+                    if (oh) *oh = (fh > maxh) ? maxh : fh;
+#ifdef BRAN_TELEM
+                    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                               ev->sample_idx);
+#endif
+                    return;
+                }
+            }
+            dfdv4_fold_planes(dy, du, dv, dys, dcs,
+                              ev->y, ev->u, ev->v, ev->ys, ev->cs,
+                              w, h, fw, fh);
+            co->out_y = dy; co->out_u = du; co->out_v = dv;
+            co->out_ystride = dys; co->out_cstride = dcs;
+            co->out_w = fw; co->out_h = fh;
+            if (ow) *ow = (fw > maxw) ? maxw : fw;
+            if (oh) *oh = (fh > maxh) ? maxh : fh;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
+#endif
+            return;
+        }
+    }
     if (co->seq.film_grain_params_present &&
         (ev->apply_grain || co->gout[0])) {
-        if (av1_film_grain_output_g(co, &ev->grain, ev->y, ev->u, ev->v,
-                                    ev->ys, ev->cs, ev->w, ev->h) == 0) {
+        if (av1_film_grain_output_g(co, &ev->grain, sy2, su2, sv2,
+                                    sys2, scs2, ev->w, ev->h) == 0) {
             copy_yuv420_planes(dy, du, dv, dys, dcs, maxw, maxh,
                                co->gout[0], co->gout[1], co->gout[2],
                                co->gout_ystride, co->gout_cstride, w, h);
@@ -9739,8 +13522,11 @@ void av1ff_emit_sef_yuv(const ff_event_t *ev, av1dec_t *co,
             co->out_cstride = co->gout_cstride;
             co->out_w = w;
             co->out_h = h;
-            if (ow) *ow = w;
-            if (oh) *oh = h;
+            /* DFD GEOMETRY FIX: claim what the clamped copy actually
+             * holds (the copy above bounded the bytes to maxw x
+             * maxh) -- see the hold-emit twin for the crash class. */
+            if (ow) *ow = (w > maxw) ? maxw : w;
+            if (oh) *oh = (h > maxh) ? maxh : h;
 #ifdef BRAN_TELEM
             av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
 #endif
@@ -9748,19 +13534,21 @@ void av1ff_emit_sef_yuv(const ff_event_t *ev, av1dec_t *co,
         }
     }
     copy_yuv420_planes(dy, du, dv, dys, dcs, maxw, maxh,
-                       ev->y, ev->u, ev->v, ev->ys, ev->cs, w, h);
+                       sy2, su2, sv2, sys2, scs2, w, h);
 #ifdef BRAN_TELEM
     av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0, ev->sample_idx);
 #endif
-    co->out_y = ev->y;
-    co->out_u = ev->u;
-    co->out_v = ev->v;
-    co->out_ystride = ev->ys;
-    co->out_cstride = ev->cs;
+    co->out_y = sy2;
+    co->out_u = su2;
+    co->out_v = sv2;
+    co->out_ystride = sys2;
+    co->out_cstride = scs2;
     co->out_w = w;
     co->out_h = h;
-    if (ow) *ow = w;
-    if (oh) *oh = h;
+    /* DFD GEOMETRY FIX: same claim clamp as the grain branch above
+     * (the copy clamped the bytes; the claim must say the same). */
+    if (ow) *ow = (w > maxw) ? maxw : w;
+    if (oh) *oh = (h > maxh) ? maxh : h;
 }
 
 /* player-side hold drop. The free list lives on the pool
@@ -9794,8 +13582,223 @@ void av1ff_emit_frame_hold(ff_node_t *n, av1dec_t *co,
     int w = inst->w, h = inst->h;
     if (w > inst->width) w = inst->width;
     if (h > inst->height) h = inst->height;
-    if (ow) *ow = w;
-    if (oh) *oh = h;
+    /* DFD v4: the instance decoded NATIVE with the loop filters ON;
+     * the collect lane NEVER zero-copies the native cur (the ring
+     * slot is fit-sized) -- fold into the caller's slot at the fit
+     * geometry (bit-exact fold(native)), grain through the scratch +
+     * gout copy at the same dims, hold always NULL (the compact copy
+     * already carries the bytes). */
+    {
+        int fw, fh;
+        if (dfdv4_emit_fold(inst, w, h, &fw, &fh)
+            && dfdv4_fit_scratch(inst, fw, fh)) {
+            if (inst->seq.film_grain_params_present &&
+                (inst->fr.grain.apply_grain || inst->gout[0])) {
+                dfdv4_fold_planes(inst->sef_fold[0],
+                                  inst->sef_fold[1],
+                                  inst->sef_fold[2],
+                                  inst->sef_fstride,
+                                  inst->sef_fstride / 2,
+                                  inst->cur[0], inst->cur[1],
+                                  inst->cur[2], inst->y_stride,
+                                  inst->c_stride, w, h, fw, fh);
+                if (av1_film_grain_output(inst, inst->sef_fold[0],
+                                          inst->sef_fold[1],
+                                          inst->sef_fold[2],
+                                          inst->sef_fstride,
+                                          inst->sef_fstride / 2,
+                                          fw, fh) == 0) {
+                    copy_yuv420_planes(dy, du, dv, dys, dcs, maxw,
+                                       maxh, inst->gout[0],
+                                       inst->gout[1], inst->gout[2],
+                                       inst->gout_ystride,
+                                       inst->gout_cstride, fw, fh);
+                    inst->out_y = inst->gout[0];
+                    inst->out_u = inst->gout[1];
+                    inst->out_v = inst->gout[2];
+                    inst->out_ystride = inst->gout_ystride;
+                    inst->out_cstride = inst->gout_cstride;
+                    inst->out_w = fw; inst->out_h = fh;
+                    co->out_y = inst->out_y;
+                    co->out_u = inst->out_u;
+                    co->out_v = inst->out_v;
+                    co->out_ystride = inst->out_ystride;
+                    co->out_cstride = inst->out_cstride;
+                    co->out_w = fw; co->out_h = fh;
+                    __atomic_store_n(&co->last_frame_type,
+                                     inst->fr.frame_type,
+                                     __ATOMIC_RELAXED);
+                    if (py) *py = NULL;
+                    if (pu) *pu = NULL;
+                    if (pv) *pv = NULL;
+                    if (phold) *phold = NULL;
+                    if (ow) *ow = (fw > maxw) ? maxw : fw;
+                    if (oh) *oh = (fh > maxh) ? maxh : fh;
+#ifdef BRAN_TELEM
+                    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                               inst->frame_counter);
+#endif
+                    return;
+                }
+                /* grain failed: the clean fold below still emits the
+                 * un-grained frame (the original contract) */
+            }
+            dfdv4_fold_planes(dy, du, dv, dys, dcs,
+                              inst->cur[0], inst->cur[1], inst->cur[2],
+                              inst->y_stride, inst->c_stride, w, h,
+                              fw, fh);
+            inst->out_y = dy; inst->out_u = du; inst->out_v = dv;
+            inst->out_ystride = dys; inst->out_cstride = dcs;
+            inst->out_w = fw; inst->out_h = fh;
+            co->out_y = inst->out_y; co->out_u = inst->out_u;
+            co->out_v = inst->out_v;
+            co->out_ystride = inst->out_ystride;
+            co->out_cstride = inst->out_cstride;
+            co->out_w = fw; co->out_h = fh;
+            __atomic_store_n(&co->last_frame_type, inst->fr.frame_type,
+                             __ATOMIC_RELAXED);
+            if (py) *py = NULL;
+            if (pu) *pu = NULL;
+            if (pv) *pv = NULL;
+            if (phold) *phold = NULL;
+            if (ow) *ow = (fw > maxw) ? maxw : fw;
+            if (oh) *oh = (fh > maxh) ? maxh : fh;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                       inst->frame_counter);
+#endif
+            return;
+        }
+    }
+    /* DFD v6: the instance holds (fit luma, CODED chroma); the ring
+     * slot's 4:2:0 carries half-size chroma -- normalize (the
+     * chroma-only fold into the instance's persistent scratch; the
+     * luma passes 1:1) and compact-copy, the same contract as the v4
+     * branch above (grain through the normalized planes + gout, hold
+     * always NULL -- the compact copy carries the bytes). Scratch OOM
+     * (a mid-session geometry change) falls to the clamped fallback
+     * below, the same documented degrade every branch carries. */
+    if (dfdv6_emit(inst)) {
+        /* THE R17 CHROMA PASSTHROUGH (the zero-copy cfull handoff):
+         * under the arm and a clean no-grain frame, the CODED chroma
+         * planes go out with the hold verbatim (luma fit + chroma at
+         * its coded 1:1-on-display geometry -- the slot's converter
+         * branch keys on pcs == pys). No fold, no copy: the sharpest
+         * chroma the stream carries, at LESS emit work than the
+         * folded path. */
+        if (dfd_chroma_pt(inst) && inst->cur_b && inst->cur[0]
+            && !(inst->seq.film_grain_params_present
+                 && (inst->fr.grain.apply_grain || inst->gout[0]))
+            && w <= maxw && h <= maxh) {
+            if (py) *py = inst->cur[0];
+            if (pu) *pu = inst->cur[1];
+            if (pv) *pv = inst->cur[2];
+            if (pys) *pys = inst->y_stride;
+            if (pcs) *pcs = inst->c_stride;
+            __sync_fetch_and_add(&inst->cur_b->rc, 1);
+            if (phold) *phold = inst->cur_b;
+            inst->out_y = inst->cur[0];
+            inst->out_u = inst->cur[1];
+            inst->out_v = inst->cur[2];
+            inst->out_ystride = inst->y_stride;
+            inst->out_cstride = inst->c_stride;
+            inst->out_w = w; inst->out_h = h;
+            co->out_y = inst->out_y;
+            co->out_u = inst->out_u;
+            co->out_v = inst->out_v;
+            co->out_ystride = inst->out_ystride;
+            co->out_cstride = inst->out_cstride;
+            co->out_w = w; co->out_h = h;
+            __atomic_store_n(&co->last_frame_type, inst->fr.frame_type,
+                             __ATOMIC_RELAXED);
+            if (ow) *ow = (w > maxw) ? maxw : w;
+            if (oh) *oh = (h > maxh) ? maxh : h;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                       inst->frame_counter);
+#endif
+            return;
+        }
+        const uint8_t *ey6 = inst->cur[0], *eu6 = inst->cur[1],
+                      *ev6 = inst->cur[2];
+        int eys6 = inst->y_stride, ecs6 = inst->c_stride;
+        if (dfdv6_emit_norm(inst, &ey6, &eu6, &ev6,
+                            &eys6, &ecs6, w, h)) {
+            if (inst->seq.film_grain_params_present &&
+                (inst->fr.grain.apply_grain || inst->gout[0])) {
+                if (av1_film_grain_output(inst, ey6, eu6, ev6,
+                                          eys6, ecs6, w, h) == 0) {
+                    copy_yuv420_planes(dy, du, dv, dys, dcs, maxw,
+                                       maxh, inst->gout[0],
+                                       inst->gout[1], inst->gout[2],
+                                       inst->gout_ystride,
+                                       inst->gout_cstride, w, h);
+                    inst->out_y = inst->gout[0];
+                    inst->out_u = inst->gout[1];
+                    inst->out_v = inst->gout[2];
+                    inst->out_ystride = inst->gout_ystride;
+                    inst->out_cstride = inst->gout_cstride;
+                    inst->out_w = w; inst->out_h = h;
+                    co->out_y = inst->out_y;
+                    co->out_u = inst->out_u;
+                    co->out_v = inst->out_v;
+                    co->out_ystride = inst->out_ystride;
+                    co->out_cstride = inst->out_cstride;
+                    co->out_w = w; co->out_h = h;
+                    __atomic_store_n(&co->last_frame_type,
+                                     inst->fr.frame_type,
+                                     __ATOMIC_RELAXED);
+                    if (py) *py = NULL;
+                    if (pu) *pu = NULL;
+                    if (pv) *pv = NULL;
+                    if (phold) *phold = NULL;
+                    if (ow) *ow = (w > maxw) ? maxw : w;
+                    if (oh) *oh = (h > maxh) ? maxh : h;
+#ifdef BRAN_TELEM
+                    av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                               inst->frame_counter);
+#endif
+                    return;
+                }
+                /* grain failed: the clean normalized emit below */
+            }
+            copy_yuv420_planes(dy, du, dv, dys, dcs, maxw, maxh,
+                               ey6, eu6, ev6, eys6, ecs6, w, h);
+            inst->out_y = dy; inst->out_u = du; inst->out_v = dv;
+            inst->out_ystride = dys; inst->out_cstride = dcs;
+            inst->out_w = w; inst->out_h = h;
+            co->out_y = inst->out_y; co->out_u = inst->out_u;
+            co->out_v = inst->out_v;
+            co->out_ystride = inst->out_ystride;
+            co->out_cstride = inst->out_cstride;
+            co->out_w = w; co->out_h = h;
+            __atomic_store_n(&co->last_frame_type, inst->fr.frame_type,
+                             __ATOMIC_RELAXED);
+            if (py) *py = NULL;
+            if (pu) *pu = NULL;
+            if (pv) *pv = NULL;
+            if (phold) *phold = NULL;
+            if (ow) *ow = (w > maxw) ? maxw : w;
+            if (oh) *oh = (h > maxh) ? maxh : h;
+#ifdef BRAN_TELEM
+            av1_bt_add(BT_EMIT, av1_bt_now_us() - bt_t0,
+                       inst->frame_counter);
+#endif
+            return;
+        }
+    }
+    /* DFD GEOMETRY FIX (the sixth report's crash layer): the fallback
+     * below CLAMPS ITS BYTES to the caller's slot (copy_yuv420_planes
+     * bounds to maxw x maxh), so the claim must say what the slot
+     * actually holds -- the copy lane (output_current_frame_yuv)
+     * already clamps its ow/oh exactly like this; this hold variant
+     * did not, and an un-folded native emit into a fit-sized ring
+     * published a 3840x2160 claim over 1920x1080 bytes: the present
+     * converter then walked the cc_fit chroma stage 4x past the slot
+     * (the open-of-z.mp4 ACCESS_VIOLATION). On the clean lanes the
+     * clamp is value-identical (frame dims == ring dims). */
+    if (ow) *ow = (w > maxw) ? maxw : w;
+    if (oh) *oh = (h > maxh) ? maxh : h;
     if (inst->seq.film_grain_params_present &&
         (inst->fr.grain.apply_grain || inst->gout[0])) {
         /* grain tree, byte-for-byte the contract: try grain, copy
@@ -9844,8 +13847,16 @@ void av1ff_emit_frame_hold(ff_node_t *n, av1dec_t *co,
 #endif
         return;
     }
-    if (inst->cur_b && inst->cur[0]) {
-        /* clean no-grain frame: hand the cur triple out + one hold */
+    if (inst->cur_b && inst->cur[0]
+        && w <= maxw && h <= maxh) {
+        /* clean no-grain frame that fits the caller's slot: hand the
+         * cur triple out + one hold. DFD GEOMETRY FIX -- the
+         * w <= maxw/h <= maxh terms: a frame WIDER/TALLER than the
+         * ring slot (a diverged lane's native decode on a fit-sized
+         * ring) must never publish a zero-copy hold whose claimed
+         * dims exceed the slot the present path will read it with;
+         * it falls to the compact copy below, which clamps the
+         * bytes AND (via the caller's ow/oh) the entry dims. */
         if (py) *py = inst->cur[0];
         if (pu) *pu = inst->cur[1];
         if (pv) *pv = inst->cur[2];
@@ -9897,6 +13908,14 @@ int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
      * the player's open-probe marks the track unsupported instead of
      * writing chroma 2x past the half-size planes. */
     if (d && d->seq_unsupported) return -1;
+    /* r24 -- the WEDGE LATCH, fail-fast leg: a decoder that is
+     * still foundry-bound after a wedge mark accepts no sync work.
+     * The caller unwinds (-1) immediately; the player's recovery
+     * (destroy + create -- the fresh decoder is sequential via the
+     * latch) is the only correct continuation.  Without this, the
+     * open probe / grind / thumbnail hunt would each re-enter the
+     * unbounded collect below against a dead ring. */
+    if (d && d->ff_owner && av1ff_wedged()) return -1;
     /* frame foundry: submit the packet and drain this sample's
  * events (the caller helps the lanes while waiting). the
      * submit tag is this decoder's own per-call counter (the sync
@@ -9908,6 +13927,24 @@ int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
         for (;;) {
             sample = av1ff_submit(d, data, size, d->ff_sync_ctr - 1);
             if (sample != AV1SUBMIT_FULL) break;
+            /* r24 -- THE SUBMIT-FULL WEDGE BOUND.  "FULL can only
+             * mean the current packet's own units are still
+             * draining" holds ONLY in a healthy foundry.  A
+             * dependency-stuck session (gates never open, lanes
+             * idle) returns FULL forever with NO unit running --
+             * the in-unit progress watchdog has no caller, so this
+             * loop was the player's one unbounded spin (the field's
+             * "instantly freeze and do not open": the UI-thread
+             * open probe parked here forever).  The check reuses
+             * av1_progress_dead() -- the same 10s no-stamp deadline
+             * the in-unit spins already honor (BRAN_AV1_DEADLINE_MS
+             * tunes both) -- because a stuck ring stamps nothing:
+             * the first expiry marks the wedge (once per process,
+             * with the census) and every later call fails fast. */
+            if (av1_progress_dead()) {
+                av1ff_wedge_mark("sync submit-FULL");
+                return -1;
+            }
             /* node ring saturated. This path drains every
              * sample to its close before returning, so earlier
              * nodes are all collected and FULL can only mean the
@@ -9915,6 +13952,20 @@ int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
  * help the lanes and retry. (Never blocks: the 
              * infinite backpressure wait is what froze the player.) */
             av1ff_pump();
+            /* THE PRESENT PUMP (v1.0.6 response round). The
+             * between-OBUs hook (bottom of the packet loop below)
+             * never fired inside these wait loops -- on a
+             * decode-bound box the video thread parks here for
+             * hundreds of ms while ALREADY-BANKED ring frames sat
+             * unseen (the on-box "present-stall: frames WERE
+             * queued" freeze class: vq>=2 with 100-500ms present
+             * gaps during every heavy 4K frame). Fire the observer
+             * hook from this park too: the player's hook presents
+             * only COMPLETED ring frames, never touches decode
+             * state, and self-filters to the video thread (the
+             * load thread's probe stays exempt). Same contract as
+             * the between-OBUs call, one more firing site. */
+            if (d->obu_hook) d->obu_hook(d->obu_hook_ctx);
             av1dec_yield_thread();
         }
         if (sample < 0) return -1;
@@ -9924,6 +13975,15 @@ int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
             int rv, cv, closed = 0, si = 0, nf = 0;
             double wall = 0;
             av1ff_pump();
+            /* THE PRESENT PUMP, site 2: this collect loop is where
+             * a decode-bound video thread spends whole heavy frames
+             * (submit -> collect-wait until this sample closes).
+             * The hook here lets the clock consume banked frames
+             * WHILE the current frame decodes -- the freeze fix
+             * for the "frames WERE queued" class. Observer-only,
+             * video-thread filtered by the hook itself; the
+             * wait_event below bounds the firing rate. */
+            if (d->obu_hook) d->obu_hook(d->obu_hook_ctx);
             rv = av1ff_collect(d, rgb_out, &cv, &closed, &si, &nf,
                                &wall);
             if (rv) {
@@ -9931,6 +13991,22 @@ int av1dec_decode_frame(av1dec_t *d, const uint8_t *data, size_t size,
                 if (closed && si == sample) break;
             } else {
                 av1ff_pump();
+                /* r24 -- THE COLLECT-WAIT WEDGE BOUND (twin of the
+                 * submit-FULL leg above): waiting for THIS sample's
+                 * close is unbounded when the ring is
+                 * dependency-stuck -- no unit runs, nothing stamps,
+                 * this loop would spin its 2ms waits forever (the
+                 * field's "shows the first frame and freezes" on the
+                 * audio thread's silent lane; the UI-thread probe's
+                 * "does not open").  Same deadline, same mark-once
+                 * semantics.  A healthy slow decode stamps
+                 * continuously (every tile / band / LF job), so the
+                 * bound can only trip on a foundry that has stopped
+                 * making progress ENTIRELY. */
+                if (av1_progress_dead()) {
+                    av1ff_wedge_mark("sync collect-wait");
+                    return -1;
+                }
                 /* the sync caller no longer burn-spins a core
                  * while the lanes decode. The pump above still runs
                  * every pass (the caller keeps its share of chain

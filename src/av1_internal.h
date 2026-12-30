@@ -486,6 +486,16 @@ typedef struct {
 typedef struct av1_buf3_t {
     uint8_t *p[3];
     int y_stride, c_stride, buf_h;   /* allocation geometry */
+    int c_h;                         /* chroma plane ROW capacity
+                                      * (buf_h normally; the DFD v6
+                                      * cfull triples carry chroma at
+                                      * the luma dims so c_h == buf_h;
+                                      * half-shape triples carry buf_h/2).
+                                      * The pool's capacity test needs it:
+                                      * a v6 decoder must never receive a
+                                      * half-chroma triple (its native-
+                                      * chroma writes would run past the
+                                      * chroma plane). */
     int rc;                          /* owners: 1 per ref slot / cur / cdef */
 #ifdef BRAN_BUF3_AUDIT
     /* debug-only refcount ledger: state machine + op ring with return
@@ -641,6 +651,16 @@ struct ff_node_s {
      * at half the split's lane cost, measured 12.6 vs 23.2 ms/unit). */
     int nt, tg_start, fused, p1_tasks;
     int p1_ticket, p1_left, first_err;
+    /* THE ELEVENTH ROUND -- the honest P1 serialization meter:
+     * p1_t_first_us = the timestamp of the node's FIRST ticket
+     * handout (CAS 0->now in ff_try_p1; plain 0 from the node
+     * memset). The last finisher computes the p1 phase WALL =
+     * now - first and publishes it into the sample telemetry
+     * (av1_bt_p1wall) -- wall/max-tile is the TRUE parallelism
+     * factor (1.0 = fully parallel, N = fully serial), unlike
+     * sum/max which reads ~N for equal tiles either way. The
+     * field's [DECODE+] prints it as tpw=. */
+    volatile int64_t p1_t_first_us;
     int need_est, est_claim;   /* deferred est flag + CAS */
     /* progressive motion-field estimation.
      * est_rows = the grid's 8x8 row count while a banded est is
@@ -688,6 +708,24 @@ struct ff_node_s {
     int bind_src_seq[AV1_NUM_REF_FRAMES];   /* writer seq per slot
                                              * recorded at the chain
                                              * step (pre-commit) */
+    /* ---- region-gated recon (the v1.0.6 pipeline round) ----
+     * rgate: this node decodes through the task-split board AND the
+     * session's geometry is the v4 native lane (fit_sh==0) AND the
+     * lfpipe bracket is not armed -- its RECON bands fence on the
+     * ref writers' per-region filtered progress instead of waiting
+     * for the whole-frame READY, and its own filter stage runs the
+     * banded publisher. filt_rows: the filtered frontier (luma rows
+     * [0, filt_rows) are FINAL post-LF, chroma co-site rows final
+     * too; monotone; atomic release from the filter thread).
+     * final_b/final_p: the plane triple that will hold the final
+     * pixels, published at the LF claim (before FFN_LF) so the
+     * region bind can take it while the writer is still filtering.
+     * filt_h: the frame's luma height for the reader's clamp. */
+    int rgate;
+    volatile int filt_rows;
+    int filt_h;
+    av1_buf3_t *final_b;
+    const uint8_t *final_p[3];
     /* filters + pixel commit */
     int lf_claim;                 /* filter-stage ownership */
     int decode_claim;             /* fused-decode ownership */
@@ -812,6 +850,42 @@ void av1_mfmv_pretouch(av1dec_t *d, int mi_cols, int mi_rows);
 void av1ff_pretouch(int width, int height);   
 int  av1ff_all_done(void);
 void av1ff_wake(void);
+/* r24 -- THE WEDGE LATCH: a foundry session stopped making progress
+ * (dependency-stuck node graph; no unit is running so the in-unit
+ * progress watchdog has no caller).  mark() latches once per process
+ * and captures the census (node states, cursor gaps, lane/LF hearts
+ * -- the field log names the stuck structure in one line); wedged()
+ * is the read; enabled() honors it (fresh decoders = sequential). */
+void av1ff_wedge_mark(const char *who);
+int  av1ff_wedged(void);
+const char *av1ff_wedge_census_text(void);
+/* R29: TRUE when d is the coordinator a wedge's frozen detach left
+ * pinned (wedged && g_ff.co == d). av1dec_destroy must then skip
+ * EVERY free: the leaked lane / LF thread still touches the
+ * coordinator (chain steps, evq holds, buf3 shares) -- freeing it
+ * under them is the near-NULL WRITE / wild EXEC crash class the
+ * r29 chaos injection caught (WRITE 0x8, EXEC 0x4F). The decoder
+ * leaks instead: bounded, once per process (the latch is once). */
+int  av1ff_owner_is_frozen(av1dec_t *d);
+/* region-gated recon (the v1.0.6 pipeline round): the filtered
+ * frontier of the writer node `seq` (luma rows [0, r) final).
+ * -1 = no fence needed (writer recycled / errored / committed).
+ * 0 = not yet publishing (callers treat as "must wait"). */
+int av1ff_frontier_rows(int seq);
+/* The per-band publish WAKE is throttled to RGATE_WAKE_STRIDE rows:
+ * the frontier store is monotone so a waking lane always sees the
+ * newest value; the stride bounds the fence latency (~1-2ms of
+ * filter work) while cutting the wake storm on contended boxes. */
+#define RGATE_WAKE_STRIDE 128
+/* region bind: the writer lookup (1 = bind the writer's published
+ * final triple) */
+int av1ff_writer_final(int seq, av1_buf3_t **out_final_b);
+/* the LF stage plan (shared by the foundry's LF arm and the banded
+ * filter driver) and the banded filter driver itself (region-gated
+ * recon, the v1.0.6 pipeline round) */
+void av1_lf_stage_plan(av1dec_t *d, int *dbOn, int *cdefRun,
+                       int *lrRun);
+void av1_lf_run_banded(av1dec_t *d, ff_node_t *n);
 /* LF dispatch board (av1_filter.c) + lane identity */
 int  av1ff_lane_id(void);        /* TLS lane id; -1 = off-lane */
 int  av1ff_running(void);        /* foundry started? */
@@ -826,6 +900,7 @@ int  av1ff_pin_caller(void);     /* pin calling thread to the P
                                   * scan (Win32; POSIX builds never
                                   * reference it). */
 int  av1_lf_board_help_all(void);/* drain active LF boards (jobs run) */
+int  av1_bb_help_all(void);     /* drain the banded-LF board (rgate) */
 void av1ff_pump(void);
 /* sync-wait: bounded sleep on the foundry wake semaphore so the
  * sync caller (and any submit-full waiter) stops burning a core in
@@ -850,6 +925,7 @@ void av1ff_emit_sef(const ff_event_t *ev, av1dec_t *co,
                     uint8_t *rgb_out);
 void av1ff_node_release_bindings(ff_node_t *n);
 int  av1ff_bind_refs(ff_node_t *n, av1dec_t *co);
+int  av1ff_bind_refs_region(ff_node_t *n, av1dec_t *co);
 int  av1ff_sef_snapshot(ff_node_t *n, av1dec_t *co);
 int  av1ff_co_decode(ff_node_t *n, av1dec_t *co);
 
@@ -881,6 +957,25 @@ int  av1ff_grid_pool_take(av1dec_t *d, int miStride, int miBufRows);
 void av1ff_grid_pool_flush(void);                  /* teardown: free all */
 int  av1ff_grid_pool_count(void);                  /* telemetry: live entries */
 size_t av1ff_grid_pool_bytes(void);                /* telemetry: bytes pooled */
+/* THE PACK-DOWN (the sixteenth round): the exact-edge map family
+ * (ec_shadow/ec_colsh/ec_row2 + ec_qres, ~23MB at 4K) and the
+ * v3/v10 native-triple caches (v3_refresh_b, v3_dslot_b) were held
+ * from a frame's decode until the INSTANCE's next frame -- under the
+ * foundry's per-node rotation that banked ~50 banked instances'
+ * worth of dead state (the measured 885MB buf3 + the uncounted map
+ * family = the 1.7GB field report). av1ff_pack_down(d) returns all
+ * three at the node's reader-free READY transition (the same
+ * contract as the grid/arena/lfpack gives above); the map family
+ * goes through a 2-entry exact-geometry LIFO pool (the serial
+ * chain's next frame takes what the previous frame gave -- the
+ * grid-pool precedent, stale-data contract identical to the
+ * instance-retain behavior it replaces). Idempotent; also called at
+ * ff_recycle (belt-and-suspenders) and the sync wrapup's end. */
+void av1ff_pack_down(av1dec_t *d);
+void av1ff_ecmap_pool_flush(void);                 /* teardown: free all */
+int  av1ff_ecmap_pool_count(void);                 /* telemetry */
+long av1dec_ecmaps_live_bytes(void);               /* census: family total */
+long av1dec_ecmaps_live_n(void);                   /* census: instances */
 /* foundry allocation split. The chain step allocates the mi
  * grid / geometry only (av1ff_alloc_meta); the exclusive cur triple
  * is acquired at BIND time (av1ff_alloc_cur) and the instance's
@@ -909,6 +1004,9 @@ void av1_rt_garbage_hold(int on);
  * whole session on the box). */
 void av1_rt_board_garbage_drain(rt_board_t *rb);
 void av1_rt_board_release_arenas(rt_board_t *rb);   /* recycle */
+/* r25 -- the foundry teardown's active quiesce: force-error every
+ * tile (unparks the recon/replay/claim waiters on this board). */
+void av1_rt_board_error_all(rt_board_t *rb);
 /* shared rt-arena set pool: give at FFN_READY (the
  * reader-free banking point), take at board_begin, flush at
  * foundry teardown. Bounded by bytes (BRAN_ARENAPOOL_MB). */
@@ -1064,6 +1162,11 @@ typedef struct {
     av1_est_walk_t w[AV1_EST_MAX_WALKS];
 } av1_est_plan_t;
 
+/* DFD v3: is the DIRECT-SLOT live for the sub being decoded? */
+#define av1_v3ds_live(_d) \
+    ((_d)->v3_dslot_b && (_d)->v3_dslot_fc == (_d)->frame_counter && \
+     (_d)->v3_dslot_os == (_d)->obu_seq && (_d)->v3_dslot[0])
+
 typedef struct av1dec_t {
     int width, height;               /* container dims (fallback) */
     struct av1dec_t *pool_owner;     /* foundry instances route
@@ -1121,6 +1224,168 @@ typedef struct av1dec_t {
     uint8_t *cur[3];                 /* current frame planes */
     int planes;
 
+    /* ---- DFD exact-edge cache, part 2: the ODD-ROW SHADOW (the
+     * v1.0.6 bleed round; design in the ec_row field block of
+     * av1_tile.h). One full-width buffer per plane holding every
+     * ODD native row (the intra boundary rows 2y-1), direct-mapped:
+     * native row R lives at shadow row R>>1. Every TU writes ALL its
+     * odd rows (not just the bottom: the CORNER sample (2x-1, 2y-1)
+     * and the above-right reach read INTERIOR rows of taller
+     * above/above-left neighbors -- the bottom-row-only store left
+     * them at the 128 alloc fill and every mixed-height partition
+     * poisoned its whole downstream causal chain); each (row, col)
+     * has exactly ONE owning TU, so the store is order-independent
+     * (band-parallel safe, tile-column-disjoint) and no
+     * slots/tags/eviction can lose a hot row (the failure mode of
+     * the slot design: a 128px band of 4px-tall TUs puts 31 distinct
+     * rows in flight while the 8-tall blocks still read row 7 for
+     * the whole band width). Allocated with the planes when the DFD
+     * lane latches; NULL = the legacy half-plane gather. */
+    uint8_t *ec_shadow[3];           /* [plane]: odd-row shadow */
+    int ec_sstride[3];               /* shadow row strides (bytes) */
+    int ec_sh;                       /* shadow plane height (rows) */
+
+    /* DFD exact-edge cache, the COL half (the v1.0.6 bleed final
+     * round): one full-height buffer per plane holding every ODD
+     * native column (the intra boundary cols 2x-1) at ALL native
+     * rows (the left col read spans both parities), direct-mapped:
+     * native col C lives at shadow col C>>1, row R at row R. Every
+     * TU writes its ENTIRE right column; Z-order decode (TL,TR,BL,
+     * BR) means the BL/BR blocks' left cols were written whole
+     * parent-widths earlier and a rolling single-column cache
+     * served them foreign values -- direct mapping has no such
+     * class. Decoder-GLOBAL (no per-tile plumbing): tiles write
+     * tile-column-disjoint positions, so band-parallel writes are
+     * race-free and the per-tile ec_col scratch is gone. Allocated
+     * with ec_shadow; NULL = the legacy half-plane gather. */
+    uint8_t *ec_colsh[3];            /* [plane]: odd-col shadow */
+    int ec_csstride[3];              /* col shadow row strides */
+
+    /* DFD v3 (the inter-bleed final round): the EVEN-ROW plane --
+     * every EVEN native row at full width, direct-mapped: native row
+     * 2k lives at row2[k]. With the odd-row shadow the FULL NATIVE
+     * recon is recoverable EXACTLY, per row:
+     *   nat[2k][j]   = row2[k][j]
+     *   nat[2k+1][j] = shadow[k][j]
+     * -- what the reference refresh needs to store NATIVE-geometry
+     * slots (the inter MC then runs the native kernels over the
+     * true reference, making the fit lane's inter prediction
+     * BIT-IDENTICAL to the native lane's and the folded output
+     * bit-identical to fold(native decode); the folded-reference MC
+     * of the old lane was provably walled at the reference's lost
+     * intra-pair detail -- measured +-37..67 at sharp edges, and it
+     * CHAINED through the reference frames across the GOP as the
+     * field's bleeding patches). */
+    uint8_t *ec_row2[3];             /* [plane]: even-row plane */
+    int ec_r2stride[3];              /* row2 row strides (bytes) */
+
+    /* R28: PER-DECODER LR FRAME STAGING (was the racy g_lrbuf[3]
+     * global). The old global was realloc'd and stripe-written by
+     * EVERY LR user with no cross-decoder coordination: the
+     * thumbnail hunt's sync lr_filter_frame ran on the thumb thread
+     * WHILE the live foundry's banded-board LR jobs staged their
+     * stripes and copied back on the pool -- a realloc freed the
+     * buffers under the pool's feet (the heap-corruption crash
+     * class: the packed box-sum rubble in the field's crash logs)
+     * and the two users' stripes cross-contaminated (corrupt
+     * landings that persist until the next keyframe -- the seek
+     * symptom). Per-decoder buffers close both by construction;
+     * they ride the pack-down/destroy release with the other
+     * per-instance ballast. */
+    uint8_t *lrbuf[3];               /* [plane]: LrFrame staging */
+    size_t lrbuf_cap_y, lrbuf_cap_c;
+
+    /* DFD v9 (the fourteenth round -- THE CFL-EXACT RESIDUE, the
+     * chroma-floor kill): one LUMA-plane-sized int8 grid, one cell
+     * per FIT cell, holding the fold's rounding residue
+     *     delta = s - 4*fit
+     * where s is the 2x2 native box sum of the RECON (the exact sum
+     * the reconstruct's exact intra fold / the pred fold-store /
+     * the palette fold each compute before rounding, and the value
+     * the NATIVE CfL walk (spec 7.11.5) reads as its box sum t:
+     * the native walk's L = t<<1 == (fit<<3) + 2*delta EXACTLY).
+     * THE PROBLEM IT KILLS: av1_predict_chroma_from_luma's v6
+     * co-site walk reads ONE fit sample per chroma sample and
+     * reconstructs the box sum as fit<<3 -- the fold's round-half-
+     * even quantizer throws away s mod 4, so every CfL block's AC
+     * input was off by alpha*(the per-box rounding) >> 6 (a +-0.5
+     * level seed), and the CAUSAL CHROMA INTRA CHAIN amplified it
+     * (PAETH/directional threshold flips -- the same amplification
+     * class the twelfth round's shadow fix documented for luma)
+     * into the measured flat ~3.5-4.2 keyframe chroma floor, the
+     * last blocker between the folded lane and the no-bleed bar.
+     * With the residue the v6 walk's input is bit-identical to the
+     * native walk's at every cell whose luma the exact intra fold
+     * produced (intra regions -- the whole keyframe); INTER cells
+     * (the folded-MC tier) carry no quad sums and read delta == 0
+     * (the per-frame memset) -- the documented bounded inter
+     * injection, unchanged. Allocated in av1dfd_shadows_ensure iff
+     * the v6/v7 geometry is armed (fit_sh && dfd_v6 && !dfd_v3 --
+     * the v2/v3/v4 lanes never touch it, byte-compat by gate);
+     * zeroed EVERY FRAME (av1_alloc_frame + av1ff_alloc_meta --
+     * both per-frame sites, before any tile) so an inter cell can
+     * never read a stale intra frame's residue. int8: delta in
+     * {-2,-1,0,+1,+2} (s mod 4 in {1,3} give -1/+1, the tie gives
+     * +-2). Luma-only: CfL is the only luma-coupled chroma reader. */
+    int8_t *ec_qres;                 /* [luma fit cell]: fold residue */
+    int ec_qres_stride;              /* residue row stride (cells) */
+    int ec_qres_h;                   /* residue plane height (rows) */
+
+    /* THE PACK-DOWN LEDGER (the sixteenth round): the exact-edge map
+     * family above is ~23MB at 4K PER INSTANCE and was retained from
+     * a frame's decode until the INSTANCE's next frame -- under the
+     * foundry's per-node instance rotation that banked ~50 instances'
+     * worth of dead maps (the uncounted half of the 1.7GB field
+     * report). The pack-down returns them to a 2-entry pool at the
+     * node's READY transition; these fields track the allocated bytes
+     * (the census counters) and the generating geometry (the pool's
+     * exact-fit take test). ab[] = the CURRENT allocation's bytes. */
+    size_t ec_shadow_ab[3];          /* shadow plane allocated bytes */
+    size_t ec_colsh_ab[3];           /* colsh plane allocated bytes */
+    size_t ec_row2_ab[3];            /* row2 plane allocated bytes */
+    size_t ec_qres_ab;               /* residue plane allocated bytes */
+    size_t ecmaps_bytes;             /* the family's live total */
+    int ec_geom_w, ec_geom_h;        /* mi_w/mi_h the maps were sized
+                                      * for (the pool take's key) */
+    int ec_geom_subx, ec_geom_suby;
+
+    /* DFD v3: the SEF output fold scratch (a shown-existing frame
+     * folds its native slot into this fit-sized triple once; see
+     * dfdv3_sef_fold). DFD v4 REUSES the same triple as the
+     * persistent display-fold scratch for EVERY emit (the lanes
+     * never coexist; see dfdv4_fit_scratch). Lazily allocated on
+     * first use; freed at destroy. */
+    uint8_t *sef_fold[3];
+    int sef_fstride;
+    int sef_fold_alloc_w, sef_fold_alloc_h;  /* v4: scratch geometry */
+    size_t sef_fold_bytes_y, sef_fold_bytes_c;/* v4: capacity ledger */
+
+    /* DFD v3: the per-frame shared native rebuild triple. A frame's
+     * refresh may target several slots (keyframes: all 8) -- rebuild
+     * ONCE and share the refcounted buf3 among them (the same
+     * sharing the SEF replicate uses), instead of rebuilding per
+     * slot (8x the rebuild traffic on every keyframe). Tagged with
+     * the frame counter so it cannot leak across frames. */
+    struct av1_buf3_t *v3_refresh_b;
+    int v3_refresh_fc;               /* tagged per SUB-frame: the
+                                      * altref subs of one sample
+                                      * refresh DIFFERENT slots with
+                                      * DIFFERENT frames; sharing is
+                                      * only valid within one sub. */
+    int v3_refresh_os;
+
+    /* DFD v3 DIRECT-SLOT: when a sub refreshes exactly ONE slot,
+     * this pre-allocated native triple is built IN PLACE by the
+     * strip writers (av1_pred_ec_strips / nec_write_recon / the v3
+     * inter tail write its even AND odd rows directly) and the
+     * refresh just binds it -- the end-of-frame rebuild (and the
+     * row2 pass it read) never runs. NULL / stale-tag = the rebuild
+     * lane. */
+    struct av1_buf3_t *v3_dslot_b;
+    uint8_t *v3_dslot[3];            /* the live triple's planes */
+    int v3_dstride;                   /* its luma row stride */
+    int v3_dslot_fc, v3_dslot_os, v3_dslot_idx;
+
     /* TEST-ONLY: planes of the most recently OUTPUT frame (set by
      * output_current_frame and show_existing_frame; read by the
      * oracle harness to dump YUV in display order) */
@@ -1136,6 +1401,16 @@ typedef struct av1dec_t {
      * d->ref[i][]; multiple slots may share one triple (rc). */
     av1_buf3_t *cur_b, *cdef_b;
     av1_buf3_t *ref_b[AV1_NUM_REF_FRAMES];
+    /* ---- region-gated recon (the v1.0.6 pipeline round) ----
+     * rgate_on: this READER instance's recon bands fence on the
+     * reference writers' filtered frontiers (set at gate-open bind
+     * by the foundry when the node region-gates; 0 = the classic
+     * whole-frame gate -- the foundry lanes only, never the sync
+     * path). fence_seq[s]: the writer node SEQ whose frontier gates
+     * slot s's reads (-1 = no fence: writer recycled/committed or
+     * the slot bound from the coordinator bank). */
+    int rgate_on;
+    int fence_seq[AV1_NUM_REF_FRAMES];
     av1_buf3_t *bufpool[AV1_BUFPOOL_MAX];
     int bufpool_n;
     size_t bufpool_idle_bytes;   /* byte cap on the idle list */
@@ -1212,6 +1487,12 @@ typedef struct av1dec_t {
     int8_t *saved_ref_frames[AV1_NUM_REF_FRAMES];
     int saved_order_hints[AV1_NUM_REF_FRAMES][AV1_REFS_PER_FRAME];
     int16_t *mfmv;
+/* the mfmv cell stride (32 B: 7 slot pairs + 2 dead pads), shared by
+ * av1_inter.c's cell math and av1dec.c's seek-state tail -- frozen by
+ * the AVX2 single-write cell layout. */
+#ifndef MFMV_CELL_STRIDE
+#define MFMV_CELL_STRIDE 16
+#endif
     int16_t *mfmv_raw;            /* malloc base (mfmv is 32B-aligned);
                                     * free() must use this. NULL when mfmv
  * is NULL or came from a pre- pool
@@ -1279,6 +1560,240 @@ typedef struct av1dec_t {
      * misread, the whole landing was block soup; s247sim measured
      * 28/48 landings >=5% pixels wrong + 18/48 parse failures). */
     int entropy_only;
+    /* ---- DisplayFit Decode (DFD) -------------------------------
+     * The display-driven pixel geometry: when the monitor-fit target
+     * is EXACTLY half the coded size (4K on a 1080p monitor is the
+     * field case) and the stream profile is DFD-safe (no superres,
+     * no screen-content tools, 4:2:0 8-bit), the engine decodes the
+     * PIXEL domain at half resolution -- planes, reference planes,
+     * MC, intra, recon-add, emit all run on a half-res grid (motion
+     * vectors halved with them, <=1/16-pel phase error) -- while the
+     * SYMBOL domain stays full-resolution bit-exact (headers,
+     * entropy, mi grid, mfmv, seeking: identical census to native).
+     * Frames are self-consistent at half res (references are half
+     * res); the emitted frame is (w/2, h/2) and the present fold
+     * becomes 1:1. d->w/d->h/strides/buf_h/ref_w[]/ref_h[]/
+     * ref_upscaled_w[] are PIXEL-domain (half when armed); fr.* and
+     * the mi grid stay FULL. Latched once per session at the
+     * sequence-header parse (av1dec_set_fit requests it); survives
+     * av1dec_reset; foundry instances inherit from the coordinator.
+     * BRAN_DFD=0 pins native (the A/B twin). */
+    int fit_w, fit_h;      /* requested display-fit target */
+    int fit_req;           /* request pending (latch at seq parse) */
+    int fit_sh;            /* 1 = pixel domain decoding at half res */
+    /* DFD v4 (the bleed-final round; THE DEFAULT): 1 = the engine
+     * decodes the stream at FULL NATIVE geometry with the normative
+     * in-loop filters (deblock + CDEF + LR) RUNNING -- the native
+     * lane verbatim -- and only the EMIT folds the finished,
+     * loop-filtered frame 2x2 (round-half-even) down to (fit_w,
+     * fit_h) for the video queue. The emitted frame is therefore
+     * bit-exact fold(native decode) by construction: references are
+     * the FILTERED recon the encoder assumed (the v1-v3 lanes fed
+     * UNFILTERED recon to inter MC -- the "+14..20 flat chroma
+     * patches, growing through the GOP" the field kept reporting as
+     * the color bleed; every earlier differential was normalized
+     * against a no-LF reference and so never measured it).
+     * v4 runs with fit_sh == 0: the whole half-res pixel machinery
+     * (folded planes, quad-phase shadows, fit MC/intra/itx) stays
+     * inert, and the AVX2 intra twin re-engages. Speed = the native
+     * lane + one ~2-4ms emit fold (the v3 lane already paid native
+     * MC + native recon; v4 trades its fit-itx savings for the
+     * filters). BRAN_DFDV3=1 pins the v3 half-res lane,
+     * BRAN_DFDV2=1 the older folded lane (both A/B twins +
+     * kill-switches for decode-bound boxes); BRAN_DFD=0 pins fully
+     * native (no emit fold). Latched once per decoder at create. */
+    int dfd_v4;
+    int fit_out;           /* v4 armed: decode native, emit the
+                            * 2x2 display fold at (fit_w, fit_h).
+                            * Latched beside fit_sh at every seq
+                            * parse (av1dfd_latch_refresh); the
+                            * pixel-domain flag fit_sh stays 0. */
+    /* DFD v6 (the seventh field report's SPEED round; THE DEFAULT):
+     * 1 = the CHROMA-NATIVE LUMA-FIT lane -- the middle ground the
+     * field asked for ("the old speed, but zero color bleeding").
+     * The LUMA pixel domain runs the old folded lane verbatim
+     * (half-res planes, folded MC over folded refs, native-dims
+     * intra + fold, full-res itx + fold-add -- the old lane's speed
+     * class); the CHROMA pixel domain stays at its CODED size
+     * (which under the exact-2:1 arm EQUALS the fit luma size:
+     * 4:2:0 chroma of a 3840x2160 frame IS 1920x1080): native chroma
+     * refs, native chroma MC with the spec chroma MVs, native
+     * chroma intra (real neighbors, CfL from the fit luma), native
+     * chroma itx, native chroma deblock+CDEF. The color signal is
+     * therefore the native decode's own chroma (the v3 round's
+     * measured walled-MC term -- MAD 37.6/max 67 chaining through
+     * the GOP as flat chroma patches -- cannot occur: the chroma
+     * reference chain never folds); the emit folds ONLY the chroma
+     * 2x2 (round-half-even, the v4 lane's certified kernel) to the
+     * ring's 4:2:0 fit chroma and passes the fit luma 1:1, so the
+     * emitted triple has exactly the v4 lane's geometry. The two
+     * luma-coupled chroma terms (CfL's source is the fit luma, the
+     * chroma CDEF direction comes from the fit-luma census) are
+     * bounded spatial-only deviations -- the v6 differential
+     * quantifies them against the v4 picture (no signed bias, no
+     * patch census, no GOP drift) and the battery gates them.
+     * The LUMA loop filters run at FIT geometry (the v4 lesson --
+     * the refs must carry the filter deltas the encoder assumed;
+     * running them folded bounds the luma LF-delta instead of
+     * letting it compound through the luma ref chain). Luma quality
+     * is the old folded lane's documented approximation tier
+     * (achromatic); luma deviations cannot read as color.
+     * BRAN_DFDV4=1 pins the v4 lane (the native-exact A/B twin
+     * since the tenth round); BRAN_DFDV3=1 / BRAN_DFDV2=1 the
+     * history lanes,
+     * BRAN_DFD=0 fully native. Latched once per decoder at create
+     * (before any geometry). */
+    int dfd_v6;
+    /* DFD v7 (the ELEVENTH round -- THE SPEED PIN, BRAN_DFDV7=1; the
+     * tenth round's decode-1080p experiment, reverted from the
+     * default by the full-clip verification gate): 1 = the field's contract change taken at face value
+     * ("the DisplayFit decoder needs to be decoding the 4k video at
+     * 1080p on a 1080p monitor... It's supposed to cut the work the
+     * decoder does, and that's how it gains speed. It shouldn't
+     * decode in 4k. We can do some workarounds for no color
+     * bleeding."). v7 = the v6 lane's GEOMETRY with the v2 lane's
+     * LOOP-FILTER POSTURE:
+     *   - LUMA reconstructs on the fit grid (the certified v2
+     *     machinery: folded planes, folded MC over folded refs,
+     *     exact-edge intra, full-res itx + the round-half-even
+     *     fold-add) -- the luma pixel work drops to the 1920x1080
+     *     rate the display actually shows;
+     *   - CHROMA reconstructs at its CODED size (the v6 chain:
+     *     4:2:0 chroma of 3840x2160 IS 1920x1080, the display's own
+     *     chroma rate): native chroma refs, native chroma MC with
+     *     the spec MVs, native chroma intra/CfL, native chroma
+     *     itx -- the chroma reference chain NEVER folds, so the
+     *     folded-MC compounding term (the v3 round's wall: MAD
+     *     37.6/max 67 chaining through the GOP as the +14..+20
+     *     flat growing patches the field reported as color bleed)
+     *     cannot occur BY CONSTRUCTION. This is the "workaround
+     *     for no color bleeding" the field sanctioned;
+     *   - the LOOP FILTERS ARE SKIPPED on both planes (the v2
+     *     posture): the seventh round's A/B kill measured the
+     *     folded deblock moving the picture by only MAD 0.20 while
+     *    its single-edge walkers cost 2.5-3.5x the native filter
+     *     stage (the rig: v6 deblock 3118ms + cdef 4687ms vs
+     *     native 1270/1350 on 120 frames) -- folded filters buy
+     *     nothing and cost the speed the field is asking for.
+     * Rig posture (120 sealed frames, 2-core): v2 35.5ms mean /
+     * v4 60.1 / native 54.1 -- v7 lands at the v2 class (the
+     * chroma-coded chain costs ~+1.7ms/frame over the folded
+     * chroma, ~5%) WITH the non-compounding chroma chain.
+     * Luma quality = the old folded lane's documented approximation
+     * tier (achromatic); chroma = the native chain's (bounded
+     * spatial-only deviations, no GOP drift). The rgate stays off
+     * (fit_sh lanes never arm it) so the whole-frame gate collapses
+     * with the filters (the v6 rig's 2294ms gate stage was recon
+     * waiting on its own slow folded-LF -- with LF skipped the refs
+     * finalize at recon completion).
+     * PINS: BRAN_DFDV4=1 restores the v4 native-exact lane as the
+     * picture-certified A/B twin; BRAN_DFDV6=1 the v6 folded-LF
+     * lane; BRAN_DFDV3=1 / BRAN_DFDV2=1 the history lanes;
+     * BRAN_DFD=0 fully native. Latched once per decoder at create
+     * (before any geometry). */
+    int dfd_v7;
+    /* DFD v3 (the inter-bleed round; pinned by BRAN_DFDV3=1): 1 =
+     * the v3 exact-inter lane -- the ref slots store the FULL NATIVE
+     * reconstruction (rebuilt at refresh from the a-plane + the two
+     * shadows) and the inter MC runs the native-geometry kernels
+     * over them, so the fit lane's inter prediction is
+     * bit-identical to the native lane's and the folded frame
+     * bit-identical to fold(native decode). 0 (BRAN_DFDV2=1) pins
+     * the old folded-reference lane (the A/B twin + the emergency
+     * kill-switch). Latched once per decoder at create (before any
+     * geometry). */
+    int dfd_v3;
+    /* DFD v10 (the fifteenth round -- the EXACT-INTER tier): 1 = the
+     * v10 lane = v7's geometry (luma decodes on the fit grid, chroma
+     * at its coded size, the whole-frame LF skip, entropy full-res
+     * bit-exact) + the v3-era EXACT INTER: the reference slots hold
+     * the FULL NATIVE luma reconstruction (rebuilt at refresh from
+     * the ec_row2 + ec_shadow quad-phase maps, exact per sample) and
+     * the LUMA inter prediction runs the native-geometry kernels
+     * over them into the v3 per-thread scratch, folded ONCE per
+     * block into the fit plane with the ec_qres residue written for
+     * INTER cells too -- the inter recon is the EXACT fold of the
+     * native recon (better than the historical v3 fold-add, which
+     * carried the fold-rounding decomposition error), and the CfL
+     * co-site walk reads true native box sums on EVERY frame. The
+     * intra path, the chroma chain and the symbol domain are the
+     * certified v7 machinery UNTOUCHED (av1_pfit keeps the v7
+     * per-plane semantics: luma folds, chroma native). THE QUALITY
+     * CONTRACT: the folded-MC luma tier (0.7-1.0 MAD/frame GOP-
+     * accumulating, the field's "very slight color bleeding" at its
+     * CfL-coupled patch sites) is ELIMINATED at the root -- the only
+     * remaining deviation vs the v4 identity is the documented LF
+     * delta. THE COST: the native luma MC + the quad-phase strip
+     * traffic + the native slot rebuild (measured per lane in the
+     * round-15 ladder); armed by the player's headroom test or
+     * BRAN_DFDV10=1. dfd_v6/dfd_v7 both ride 1 (the cfull chroma +
+     * the LF posture); the v10 keying is luma-only at the inter
+     * sites (av1_dfd_v10_plane). */
+    int dfd_v10;
+    int v10_arm_pending;   /* the adaptive arm: flip dfd_v10 at the
+                            * next KEY frame header (the clean slot
+                            * transition; see parse_frame_header) */
+    int v10_adaptive;      /* the flip came from the player's headroom
+                            * test (the banner names it) */
+    /* THE R16 CHROMA-DEBLOCK ARM (the sixteenth round -- the tail
+     * closure): under the v10 lane the whole-frame LF skip leaves
+     * exactly one residue class vs the v4 identity -- the CHROMA
+     * deblock delta (the skipped 7.14 edge filter on the coded-
+     * geometry chroma planes, compounding through the unfiltered
+     * chroma reference chain as the +0.0003..0.0009/frame slope the
+     * fifteenth round measured and the field still reported as
+     * "very slight color bleeding"). The arm runs the CHROMA
+     * DEBLOCK ONLY, in-chain (the filtered chroma enters the slots
+     * at the pixel commit, so the reference chain carries the same
+     * deltas the encoder's references carried): measured on the
+     * sealed clip, the battery moves U MAD 0.41 -> 0.24, the growth
+     * slope +0.0003 -> +0.0001 (flat), patches 2 -> 1, at +3.9ms
+     * per 4K frame on the rig (~7% of the v10 wall; the CDEF stays
+     * skipped -- the full CLF twin measured +14.5ms for U 0.17 and
+     * the same residual patch, refuted as the default). The luma
+     * LF stays off (av1_lf_luma_off: six rounds of field history
+     * never reported luma softness, and the folded-luma filter was
+     * measured as MAD 0.20 of movement at 3x cost). BRAN_NOV10DB=1
+     * restores the fifteenth-round posture; BRAN_V7CLF=1 still
+     * selects the full chroma LF twin for A/B. */
+    int lf_clf_db;
+    /* THE R17 NATIVE-LUMA DEBLOCK ARM (lf_clf_ydb): the surviving
+     * tail after the chroma-deblock closure is the LUMA-LF coupling
+     * through CfL's AC term -- the identity's reference slots carry
+     * the POST-DEBLOCK native luma, the v10 slots carried the pre-LF
+     * rebuild, and every inter frame's luma recon (predicted from
+     * the slots) hands that delta to its chroma through CfL. The
+     * arm deblocks the REBUILT native luma in-chain (the same lf
+     * kernels + the same native mi-grid decisions the identity's
+     * deblock runs -- the rebuild is bit-exact the native pre-LF
+     * plane, so the deblocked output is bit-exact the identity's
+     * post-deblock luma) at the filter stage, BEFORE the pixel
+     * commit caches the refresh triple: the deblocked plane enters
+     * the slots and the reference chain's luma delta collapses at
+     * the root. The v6-era "3x cost" refutation measured the
+     * FOLDED-luma filters (wrong geometry, useless); this arm
+     * filters the native plane the v10 lane already rebuilt --
+     * bounded cost, exact direction. Requires lf_clf_db (the
+     * chroma closure is the prerequisite tier); BRAN_NOV10YDB=1
+     * restores the r16 posture; CDEF and LR stay skipped. */
+    int lf_clf_ydb;
+    /* THE R17 CHROMA PASSTHROUGH ARM: 1 = the v6-family emit hands
+     * the CODED chroma planes out zero-copy (av1dec_set_chroma_pt;
+     * see dfd_chroma_pt). The player's present detects the shape by
+     * out_cstride == out_ystride and converts with the cfull
+     * converters (av1dec_yuv_cfull_to_*_cc) -- chroma 1:1 on the
+     * display grid, no fold, no upsample. */
+    int chroma_pt;
+    /* the native-luma deblock WINDOW (set only inside
+     * av1_loop_filter_frame's deblock block while the arm runs):
+     * lf_plane returns this plane for plane 0 and lf_psh forces the
+     * native coordinate scale. NULL outside the window. */
+    uint8_t *lf_ydb_p;
+    int      lf_ydb_stride;
+    /* v3 interintra sub-mode: av1_predict_intra produces the native
+     * pred into pred_buf WITHOUT the plane fold / strip writes (the
+     * caller preloads the v3 scratch with it for the blend). */
+    int dfd3_nostore;
     int ent_geom_shift;  /* a pass frame's geometry differed from
                           * the pass anchor's -- the state cannot be
                           * installed into the live bank (the saved
@@ -1320,6 +1835,89 @@ typedef struct av1dec_t {
 } av1dec_t;
 
 /* ------------------------------------------------------------------ */
+/* DFD per-plane fold shift (the v6 lane's one-form lever).            */
+/*                                                                     */
+/* The lane flags are frame-global (fit_sh/dfd_v3/dfd_v6), but from     */
+/* DFD v6 on the PIXEL semantics are PER PLANE: luma folds, chroma      */
+/* stays native. Every per-plane fit gate in the pixel path therefore  */
+/* switches on THIS helper instead of d->fit_sh, and the v3-style       */
+/* "native geometry from fit-shifted metadata" sites derive their      */
+/* extent shift from it:                                               */
+/*                                                                     */
+/*   native lane : PFT == 0 for every plane (fit_sh == 0)              */
+/*   v4 lane     : fit_sh == 0 -- PFT == 0 (nothing folds)             */
+/*   v3 lane     : PFT == 0 for every plane (geometry is native, the  */
+/*                 v3 native-MC/ref machinery runs; the metadata is    */
+/*                 still stored >>fit_sh, so the extent shift below   */
+/*                 reconstructs native dims)                           */
+/*   v2 lane     : PFT == fit_sh for every plane (all planes fold)    */
+/*   v6 lane     : PFT == fit_sh for PLANE 0 only; 0 for chroma       */
+/*                 (chroma is native at its coded size)                */
+/*                                                                     */
+/* and the companion form:                                             */
+/*   fsx = (d->fit_sh && !av1_pfit(d, plane)) ? d->fit_sh : 0         */
+/* gives the "stored-metadata shift to undo" for a plane whose         */
+/* geometry is NATIVE while the lane is armed (the v3 sites' exact     */
+/* formula, now also v6 chroma's).                                     */
+/* ------------------------------------------------------------------ */
+static inline int av1_pfit(const av1dec_t *d, int plane) {
+    if (!d->fit_sh) return 0;
+    if (d->dfd_v3) return 0;          /* v3: native geometry, all planes */
+    if (d->dfd_v6 && plane != 0) return 0;  /* v6-family: chroma native */
+    return d->fit_sh;                 /* v2 / v6-family luma: this plane folds */
+}
+
+/* DFD v10 (the fifteenth round): TRUE when THIS plane's inter
+ * prediction runs at NATIVE geometry over the native-luma reference
+ * slots (the exact-inter tier). Luma only -- the chroma keeps the
+ * v6/v7 coded-native chain verbatim. Every v10 site in the inter
+ * path keys on this (the geometry, the MV halving, the scratch dst,
+ * the OBMC blend, the warp translation, the ref-clamp metadata
+ * undo); the intra path and the chroma never see it. */
+static inline int av1_dfd_v10_plane(const av1dec_t *d, int plane) {
+    return d->fit_sh && d->dfd_v10 && plane == 0;
+}
+
+/* DFD v7 (the ELEVENTH round -- the honest middle): TRUE when the
+ * loop filters must run CHROMA-ONLY on this lane. The tenth round
+ * shipped v7 with the filters skipped entirely (the v2 posture) and
+ * the full-clip verification gate caught what the 120-frame check
+ * missed: the CHROMA reference chain without its deblock/CDEF
+ * deltas COMPOUNDS through the deep GOPs exactly like the old
+ * folded-chroma term, just slower (measured on the sealed clip's
+ * 96-frame segment: U MAD 2.67 -> 11.16, slope +0.13 MAD/frame,
+ * patches at the +12 bleed threshold, Umax 94 -- the sixth round's
+ * own finding, rediscovered: "the LF-skip is the compounding
+ * prediction delta the field saw as bleed"). The fix: the chroma
+ * planes (which are at their CODED/native geometry under v7) run
+ * the deblock + CDEF verbatim -- the v6 lane's certified native
+ * chroma filter paths -- so the chroma refs carry the deltas the
+ * encoder's references carried and the compounding coefficient
+ * collapses to the bounded direction-source term. The LUMA plane
+ * stays the accepted folded approximation tier (achromatic -- six
+ * rounds of field history never once reported luma softness).
+ * The luma deblock passes, the luma CDEF filter and the luma LR
+ * all key on this helper; the CDEF direction search still runs
+ * (the CHROMA direction derives from it) but is skipped when the
+ * chroma primary strength is zero and the luma filter is off. */
+static inline int av1_lf_luma_off(const av1dec_t *d) {
+    return d->fit_sh && d->dfd_v7 && !d->dfd_v3;
+}
+
+/* the chroma plane's pixel-domain ROWS in the current lane: the v6
+ * lane's chroma plane carries CODED chroma rows (== the fit luma
+ * height); every other lane carries buf_h/2. Used by the plane
+ * allocation, the pool capacity test and the emit staging. */
+static inline int av1_chroma_rows(const av1dec_t *d) {
+    return (d->fit_sh && d->dfd_v6 && !d->dfd_v3) ? d->buf_h
+                                                   : (d->buf_h >> 1);
+}
+static inline int av1_chroma_stride_of(const av1dec_t *d, int luma_stride) {
+    return (d->fit_sh && d->dfd_v6 && !d->dfd_v3) ? luma_stride
+                                                   : (luma_stride >> 1);
+}
+
+/* ------------------------------------------------------------------ */
 /* Cross-module functions                                              */
 /* ------------------------------------------------------------------ */
 /* av1_tables.c */
@@ -1339,21 +1937,22 @@ typedef struct {
     int avail_u, avail_l, avail_u_chroma, avail_l_chroma;
 } av1_intra_ctx_t;
 
-void av1_predict_intra(av1dec_t *d, int plane, int x, int y,
-                       int have_left, int have_above,
-                       int have_above_right, int have_below_left,
-                       int mode, int log2w, int log2h,
-                       const av1_intra_ctx_t *ictx);
-/* the topology-aware task-split default (av1_tile.c) */
-int av1_rt_split_default(void);
-void av1_predict_chroma_from_luma(av1dec_t *d, int plane, int start_x,
-                                  int start_y, int tx_sz,
-                                  int alpha, int max_luma_w, int max_luma_h);
+/* av1_intra_ctx_t + the intra prediction entries live in av1_tile.h
+ * (the tile-typed signatures need av1_tile_t, which this header
+ * deliberately does not pull in). */
 
 /* av1_tile.c */
 int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size);
 /* shared with av1dec.c: run loop filter chain after all tiles */
 void av1_apply_loop_filters(av1dec_t *d);
+/* av1_filter.c: THE R17 NATIVE-LUMA DEBLOCK ARM (the v10 slot
+ * luma's in-place deblock at the refresh-triple rebuild; see the
+ * lf_clf_ydb field block). */
+void av1_lf_ydb_deblock(av1dec_t *d, uint8_t *plane, int stride);
+/* av1dec.c: the R17 chroma-passthrough SEF helper -- fold a native
+ * slot luma to the fit geometry (the staged-SEF branch's luma half). */
+int av1_dfdv10_sef_fold_pub(av1dec_t *d, const uint8_t *sp, int ss,
+                            int w, int h, const uint8_t **oy, int *oys);
 
 /* per-band LF pipeline (impl in av1_filter.c, hooks in av1_tile.c).
  * group_begin/end bracket every tile-group dispatch (pool + sequential);

@@ -133,9 +133,19 @@ typedef struct {
      * the single longest tile. sum/max > 1 measures how much of the
      * entropy phase is tile-serialization (a t=2 stream whose two
      * tiles run back-to-back on one lane shows sum ~= 2*max; the
-     * theoretical parallel floor is max). Two atomic adds per tile. */
+     * theoretical parallel floor is max). Two atomic adds per tile.
+     *
+     * smp_p1wall: THE HONEST WALL (the eleventh round) -- the sum of
+     * the sample's per-UNIT p1 phase walls (first ticket handout to
+     * last tile done; the units are chain-serialized, so the sum of
+     * unit walls IS the sample's p1 wall). wall/max-tile is the true
+     * parallelism factor; sum/max reads ~N for equal tiles whether
+     * they ran serial or parallel, so the old tp= could not tell the
+     * story. The player prints wall/max as tpw=. One add per unit
+     * (the p1 last-finisher). */
     volatile int64_t smp_tp1_sum[BT_SMP_RING];
     volatile int64_t smp_tp1_max[BT_SMP_RING];
+    volatile int64_t smp_p1wall[BT_SMP_RING];
     /* pipeline counters */
     volatile int64_t samples;        /* av1ff_submit calls accepted */
     volatile int64_t submit_full;    /* AV1SUBMIT_FULL backpressure */
@@ -233,6 +243,15 @@ static inline void av1_bt_tilep1(int sample, int64_t us) {
                                          cur, us))
         cur = g_av1_bt.smp_tp1_max[k];
 }
+/* the honest p1 phase wall (us), accumulated per UNIT by the p1
+ * last-finisher (ff_try_p1: now - the node's first-ticket stamp).
+ * The units of one sample are chain-serialized, so the accumulated
+ * sum IS the sample's p1 wall. */
+static inline void av1_bt_p1wall(int sample, int64_t us) {
+    if (us <= 0) return;
+    int k = sample & (BT_SMP_RING - 1);
+    __sync_fetch_and_add(&g_av1_bt.smp_p1wall[k], us);
+}
 /* msac symbol census for the sample (single writer: the p1
  * last-finisher; overwrites the census task count so [DECODE+] sym=
  * is the true symbol count in both decode classes) */
@@ -271,6 +290,7 @@ static inline void av1_bt_sample_open(int sample) {
     g_av1_bt.smp_mv[k] = 0;
     g_av1_bt.smp_tp1_sum[k] = 0;
     g_av1_bt.smp_tp1_max[k] = 0;
+    g_av1_bt.smp_p1wall[k] = 0;
     g_av1_bt.smp_open[k] = 1;
     __sync_synchronize();
 }
@@ -278,8 +298,9 @@ static inline void av1_bt_sample_open(int sample) {
 /* snapshot a closed sample for the player's [DECODE] line.
  * Returns 1 when the slot had data. Reader = collector thread.
  * meta widened 6 -> 12 -- [6]=eob [7]=nz [8]=mv [9]=tp1_sum(us)
- * [10]=tp1_max(us) [11]=est nodes (unused, reserved). Callers pass
- * an int64_t[12] (the player is the only caller, updated with it). */
+ * [10]=tp1_max(us) [11]=p1 wall(us; the honest serialization
+ * meter -- wall/max = tpw). Callers pass an int64_t[12] (the
+ * player is the only caller, updated with it). */
 static inline int av1_bt_sample_get(int sample, double *ms,
                                     int64_t *meta) {
     int k = sample & (BT_SMP_RING - 1);
@@ -298,7 +319,7 @@ static inline int av1_bt_sample_get(int sample, double *ms,
     meta[8] = g_av1_bt.smp_mv[k];
     meta[9] = g_av1_bt.smp_tp1_sum[k];
     meta[10] = g_av1_bt.smp_tp1_max[k];
-    meta[11] = 0;
+    meta[11] = g_av1_bt.smp_p1wall[k];
     return 1;
 }
 

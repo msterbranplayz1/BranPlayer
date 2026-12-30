@@ -820,26 +820,32 @@ static void bpw_draw_glowbtn(HDC dc, RECT r, const wchar_t *label,
     float gv = g->glow;
     int hov = g->hover[idx];
     (void)hov;
-    COLORREF face = sel ? RGB(88, 38, 34)
-        : bpw_lerp(RGB(56, 56, 64), RGB(88, 38, 34), gv);
+    COLORREF face = sel ? bp_th(RGB(88, 38, 34))
+        : bpw_lerp(bp_th(RGB(56, 56, 64)), bp_th(RGB(88, 38, 34)), gv);
     HBRUSH fb = CreateSolidBrush(face);
     RECT rr = r; FillRect(dc, &rr, fb); DeleteObject(fb);
-    COLORREF border = sel ? RGB(229, 57, 53)
-        : bpw_lerp(RGB(96, 96, 110), RGB(229, 57, 53), gv);
+    COLORREF border = sel ? bp_th(RGB(229, 57, 53))
+        : bpw_lerp(bp_th(RGB(96, 96, 110)), bp_th(RGB(229, 57, 53)), gv);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
     SelectObject(dc, pen); SelectObject(dc, nb);
     Rectangle(dc, r.left, r.top, r.right, r.bottom);
     DeleteObject(pen);
-    SetTextColor(dc, sel ? RGB(255, 255, 255)
-        : bpw_lerp(RGB(235, 235, 238), RGB(255, 255, 255), gv));
+    SetTextColor(dc, bp_txt_on_face(sel ? bp_th(RGB(88, 38, 34))
+             : bpw_lerp(bp_th(RGB(56, 56, 64)), bp_th(RGB(88, 38, 34)), gv),
+             sel ? bp_txt_hi()
+                 : bpw_lerp(bp_th(RGB(235, 235, 238)), bp_txt_hi(), gv)));
     SelectObject(dc, g_bpw_f_btn);
     DrawTextW(dc, label, -1, &r,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 /* the dark-caption + icon sequence (the official dialog's
- * WM_CREATE block, verbatim for THIS hwnd). */
+ * WM_CREATE block, verbatim for THIS hwnd).  (r32) the immersive-dark
+ * flag follows the RESOLVED theme: TRUE on the dark base, FALSE on the
+ * light base -- Win11 paints the caption text by that flag, and the
+ * r31 build's hardcoded TRUE left WHITE caption text on the light
+ * caption color.  The caption COLOR itself rides bp_th either way. */
 static void bpw_dark_caption(HWND h) {
     {
         HINSTANCE hi = GetModuleHandleW(NULL);
@@ -862,10 +868,10 @@ static void bpw_dark_caption(HWND h) {
             DwmSetWindowAttributePtr p = (DwmSetWindowAttributePtr)
                 GetProcAddress(hdwm, "DwmSetWindowAttribute");
             if (p) {
-                BOOL dark = TRUE;
+                BOOL dark = g_theme_light ? FALSE : TRUE;
                 HRESULT hr = p(h, 20, &dark, 4);
                 if (FAILED(hr)) p(h, 19, &dark, 4);
-                COLORREF cap = RGB(28, 28, 32);
+                COLORREF cap = bp_th(RGB(28, 28, 32));
                 p(h, 35, &cap, 4);
             }
         }
@@ -882,11 +888,11 @@ static void bpw_notify_paint(HWND h, HDC dc, const wchar_t *text,
                               bpw_glow_t *gl, int two_btns,
                               int sel_yes) {
     RECT rc; GetClientRect(h, &rc);
-    HBRUSH bg = CreateSolidBrush(RGB(28, 28, 32));
+    HBRUSH bg = CreateSolidBrush(bp_th(RGB(28, 28, 32)));
     FillRect(dc, &rc, bg); DeleteObject(bg);
     /* the weld: the accent TOP edge (the official sheet's shade
      * language; the field stays the dialog's own 28/28/32) */
-    HPEN tp = CreatePen(PS_SOLID, 2, RGB(229, 57, 53));
+    HPEN tp = CreatePen(PS_SOLID, 2, bp_th(RGB(229, 57, 53)));
     HPEN op = (HPEN)SelectObject(dc, tp);
     MoveToEx(dc, rc.left, rc.top + 1, NULL);
     LineTo(dc, rc.right, rc.top + 1);
@@ -896,7 +902,7 @@ static void bpw_notify_paint(HWND h, HDC dc, const wchar_t *text,
     HICON ic = LoadIconW(NULL, (LPCWSTR)IDI_WARNING);
     DrawIconEx(dc, 18, 20, ic, 32, 32, 0, NULL, DI_NORMAL);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(230, 230, 234));
+    SetTextColor(dc, bp_th(RGB(230, 230, 234)));
     SelectObject(dc, g_bpw_f_body);
     RECT tr; tr.left = 68; tr.top = 18;
     tr.right = rc.right - 18; tr.bottom = rc.bottom - 56;
@@ -1014,7 +1020,8 @@ static LRESULT bpw_notify_msg(HWND h, UINT m, WPARAM w, LPARAM l,
                 return 0;
             }
             if (w == VK_ESCAPE) { DestroyWindow(h); return 0; }
-            if (w == VK_LEFT || w == VK_RIGHT) {
+            if (w == VK_LEFT || w == VK_RIGHT || w == VK_UP
+                || w == VK_DOWN || w == VK_TAB) {
                 g_bpw.confirm_yes ^= 1;
                 InvalidateRect(h, NULL, FALSE);
                 return 0;
@@ -1384,27 +1391,28 @@ static void bpw_draw_btn(HDC dc, RECT r, const wchar_t *label,
                          float g) {
     HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
     if (!enabled) {
-        HBRUSH fb = CreateSolidBrush(RGB(40, 40, 46));
+        HBRUSH fb = CreateSolidBrush(bp_th(RGB(40, 40, 46)));
         RECT rr = r; FillRect(dc, &rr, fb); DeleteObject(fb);
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(58, 58, 66));
+        HPEN pen = CreatePen(PS_SOLID, 1, bp_th(RGB(58, 58, 66)));
         SelectObject(dc, pen); SelectObject(dc, nb);
         Rectangle(dc, r.left, r.top, r.right, r.bottom);
         DeleteObject(pen);
-        SetTextColor(dc, RGB(100, 100, 108));
+        SetTextColor(dc, bp_txt_on_face(bp_th(RGB(40, 40, 46)),
+                                        bp_th(RGB(100, 100, 108))));
     } else {
         /* the red-glow treatment: rest steel, hover warms (eased),
          * focused carries the accent frame (the keyboard's answer). */
-        COLORREF face = bpw_lerp(RGB(56, 56, 64), RGB(88, 38, 34), g);
+        COLORREF face = bpw_lerp(bp_th(RGB(56, 56, 64)), bp_th(RGB(88, 38, 34)), g);
         HBRUSH fb = CreateSolidBrush(face);
         RECT rr = r; FillRect(dc, &rr, fb); DeleteObject(fb);
-        COLORREF border = focused ? RGB(229, 57, 53)
-            : bpw_lerp(RGB(96, 96, 110), RGB(229, 57, 53), g);
+        COLORREF border = focused ? bp_th(RGB(229, 57, 53))
+            : bpw_lerp(bp_th(RGB(96, 96, 110)), bp_th(RGB(229, 57, 53)), g);
         HPEN pen = CreatePen(PS_SOLID, 1, border);
         SelectObject(dc, pen); SelectObject(dc, nb);
         Rectangle(dc, r.left, r.top, r.right, r.bottom);
         DeleteObject(pen);
-        SetTextColor(dc, bpw_lerp(RGB(235, 235, 238), RGB(255, 255, 255),
-                                  g));
+        SetTextColor(dc, bp_txt_on_face(face,
+                bpw_lerp(bp_th(RGB(235, 235, 238)), bp_txt_hi(), g)));
     }
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g_bpw_f_btn);
@@ -1426,10 +1434,10 @@ static void bpw_draw_radio(HDC dc, int x, int y, int selected,
     /* the ring: light red when selected, grey otherwise; the focused
      * (keyboard) row carries a brighter grey ring -- no glow change
      * between selected and not (selection is the dot's job alone) */
-    COLORREF ring = selected ? RGB(240, 128, 120)      /* light red */
-                : (focused  ? RGB(200, 200, 208)
-                            : RGB(150, 150, 158));
-    HBRUSH hole = CreateSolidBrush(RGB(28, 28, 32));   /* the field */
+    COLORREF ring = selected ? bp_th(RGB(240, 128, 120))      /* light red */
+                : (focused  ? bp_th(RGB(200, 200, 208))
+                            : bp_th(RGB(150, 150, 158)));
+    HBRUSH hole = CreateSolidBrush(bp_th(RGB(28, 28, 32)));   /* the field */
     HBRUSH ob = (HBRUSH)SelectObject(dc, hole);
     HPEN pen = CreatePen(PS_SOLID, 1, ring);
     HPEN op = (HPEN)SelectObject(dc, pen);
@@ -1440,9 +1448,9 @@ static void bpw_draw_radio(HDC dc, int x, int y, int selected,
         /* the inner dot, THREE layers: an 8px halo at a light-red
          * blended into the field (the slight glow), a 6px softer
          * red, and the 4px solid accent core */
-        HBRUSH h1 = CreateSolidBrush(RGB(74, 40, 38));  /* halo base */
-        HBRUSH h2 = CreateSolidBrush(RGB(196, 92, 84)); /* mid */
-        HBRUSH h3 = CreateSolidBrush(RGB(240, 128, 120)); /* core */
+        HBRUSH h1 = CreateSolidBrush(bp_th(RGB(74, 40, 38)));  /* halo base */
+        HBRUSH h2 = CreateSolidBrush(bp_th(RGB(196, 92, 84))); /* mid */
+        HBRUSH h3 = CreateSolidBrush(bp_th(RGB(240, 128, 120))); /* core */
         HPEN np = (HPEN)GetStockObject(NULL_PEN);
         op = (HPEN)SelectObject(dc, np);
         ob = (HBRUSH)SelectObject(dc, h1);
@@ -1464,17 +1472,17 @@ static void bpw_paint(HDC dc, RECT rc) {
     SetBkMode(mem, TRANSPARENT);
 
     /* field */
-    HBRUSH bg = CreateSolidBrush(RGB(28, 28, 32));
+    HBRUSH bg = CreateSolidBrush(bp_th(RGB(28, 28, 32)));
     RECT all = rc; FillRect(mem, &all, bg); DeleteObject(bg);
 
     /* the title band: "BranPlayer Playlist File Creation" */
-    SetTextColor(mem, RGB(230, 230, 234));
+    SetTextColor(mem, bp_th(RGB(230, 230, 234)));
     SelectObject(mem, g_bpw_f_title);
     RECT tr = { 24, 18, rc.right - 24, 52 };
     DrawTextW(mem, L"BranPlayer Playlist File Creation", -1, &tr,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     /* the hairline under the title */
-    HPEN lp = CreatePen(PS_SOLID, 1, RGB(58, 58, 66));
+    HPEN lp = CreatePen(PS_SOLID, 1, bp_th(RGB(58, 58, 66)));
     HPEN op = (HPEN)SelectObject(mem, lp);
     MoveToEx(mem, 24, 58, NULL); LineTo(mem, rc.right - 24, 58);
     SelectObject(mem, op); DeleteObject(lp);
@@ -1509,7 +1517,7 @@ static void bpw_paint(HDC dc, RECT rc) {
 
     /* ---------------- page 0: Pick an option. ------------------------- */
     if (g_bpw_page == 0) {
-        SetTextColor(mem, RGB(230, 230, 234));
+        SetTextColor(mem, bp_th(RGB(230, 230, 234)));
         SelectObject(mem, g_bpw_f_page);
         RECT ht = { 24, 72, rc.right - 24, 100 };
         DrawTextW(mem, L"Pick an option.", -1, &ht,
@@ -1533,15 +1541,20 @@ static void bpw_paint(HDC dc, RECT rc) {
             int sel = (g_bpw.mode == 1 + i);
             bpw_draw_radio(mem, 36, ry, sel, g_bpw_radio_focus == i);
             /* the row's hit rect: 36..rc.right-24, 48px tall */
-            /* name: white when selected, normal otherwise */
-            SetTextColor(mem, sel ? RGB(255, 255, 255)
-                                  : RGB(230, 230, 234));
+            /* name: highlighted when selected (the theme's own
+             * highlight-ink polarity -- white on dark, ink on light /
+             * black on HC-light), normal otherwise.  r33 themed the
+             * literal WHITE here: on the light field paper that is
+             * white-on-white, i.e. the SELECTED option's title was the
+             * one invisible label on the page (r34 FIELD screenshot 1). */
+            SetTextColor(mem, sel ? bp_txt_hi()
+                                  : bp_th(RGB(230, 230, 234)));
             SelectObject(mem, g_bpw_f_body);
             RECT nr = { 70, ry + 6, rc.right - 24, ry + 30 };
             DrawTextW(mem, rows[i].name, -1, &nr,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             /* description: GREYED, to the right of the name column */
-            SetTextColor(mem, RGB(150, 150, 158));
+            SetTextColor(mem, bp_th(RGB(150, 150, 158)));
             SelectObject(mem, g_bpw_f_small);
             RECT dr2 = { 70, ry + 30, rc.right - 40, ry + 118 };
             DrawTextW(mem, rows[i].desc, -1, &dr2,
@@ -1551,12 +1564,12 @@ static void bpw_paint(HDC dc, RECT rc) {
     }
     /* ---------------- page 1: Select media files. ---------------------- */
     else if (g_bpw_page == 1) {
-        SetTextColor(mem, RGB(230, 230, 234));
+        SetTextColor(mem, bp_th(RGB(230, 230, 234)));
         SelectObject(mem, g_bpw_f_page);
         RECT ht = { 24, 72, rc.right - 24, 100 };
         DrawTextW(mem, L"Select media files.", -1, &ht,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SetTextColor(mem, RGB(150, 150, 158));
+        SetTextColor(mem, bp_th(RGB(150, 150, 158)));
         SelectObject(mem, g_bpw_f_small);
         RECT st = { 24, 100, rc.right - 24, 120 };
         DrawTextW(mem,
@@ -1599,7 +1612,7 @@ static void bpw_paint(HDC dc, RECT rc) {
                            g_bpw.nfiles,
                            g_bpw.nfiles == 1 ? L"" : L"s",
                            (double)tot / 1024.0);
-            SetTextColor(mem, RGB(150, 150, 158));
+            SetTextColor(mem, bp_th(RGB(150, 150, 158)));
             SelectObject(mem, g_bpw_f_small);
             RECT sr = st;
             DrawTextW(mem, sum, -1, &sr,
@@ -1609,14 +1622,14 @@ static void bpw_paint(HDC dc, RECT rc) {
         /* the drop box: rounded rectangle, panel fill, accent dashed
          * border on hover/dragover */
         RECT box = { 40, 126, rc.right - 40, rc.bottom - 70 };
-        HBRUSH pb = CreateSolidBrush(g_bpw_box_hover ? RGB(44, 40, 44)
-                                                     : RGB(36, 36, 42));
+        HBRUSH pb = CreateSolidBrush(g_bpw_box_hover ? bp_th(RGB(44, 40, 44))
+                                                     : bp_th(RGB(36, 36, 42)));
         HRGN rgn = CreateRoundRectRgn(box.left, box.top, box.right + 1,
                                       box.bottom + 1, 12, 12);
         FillRgn(mem, rgn, pb);
         DeleteObject(pb);
         HBRUSH bbr = CreateSolidBrush(
-            g_bpw_box_hover ? RGB(229, 57, 53) : RGB(64, 64, 72));
+            g_bpw_box_hover ? bp_th(RGB(229, 57, 53)) : bp_th(RGB(64, 64, 72)));
         FrameRgn(mem, rgn, bbr, 1, 1);
         DeleteObject(rgn); DeleteObject(bbr);
 
@@ -1658,10 +1671,10 @@ static void bpw_paint(HDC dc, RECT rc) {
             }
             int sel = (g_bpw_chip_sel == i) && !lift;
             HBRUSH cb2 = CreateSolidBrush(
-                lift ? RGB(64, 46, 44)
-                : (g_bpw_x_hover == i) ? RGB(52, 44, 44)
-                : sel ? RGB(52, 48, 52)
-                      : RGB(46, 46, 54));
+                lift ? bp_th(RGB(64, 46, 44))
+                : (g_bpw_x_hover == i) ? bp_th(RGB(52, 44, 44))
+                : sel ? bp_th(RGB(52, 48, 52))
+                      : bp_th(RGB(46, 46, 54)));
             HRGN crgn = CreateRoundRectRgn(chip.left, chip.top,
                                            chip.right + 1, chip.bottom + 1,
                                            8, 8);
@@ -1669,7 +1682,7 @@ static void bpw_paint(HDC dc, RECT rc) {
             DeleteObject(cb2);
             /* the accent frame: the selected chip or the lifted one */
             if (sel || lift) {
-                HBRUSH fb2 = CreateSolidBrush(RGB(229, 57, 53));
+                HBRUSH fb2 = CreateSolidBrush(bp_th(RGB(229, 57, 53)));
                 FrameRgn(mem, crgn, fb2, 1, 1);
                 DeleteObject(fb2);
             }
@@ -1677,8 +1690,8 @@ static void bpw_paint(HDC dc, RECT rc) {
             /* the name (u8 -> w16, ellipsized head) */
             wchar_t wn[600];
             u8_to_w16(g_bpw.files[i], wn, 600);
-            SetTextColor(mem, lift ? RGB(255, 255, 255)
-                                   : RGB(216, 216, 222));
+            SetTextColor(mem, lift ? bp_txt_hi()   /* never white on a light-theme chip */
+                                   : bp_th(RGB(216, 216, 222)));
             SelectObject(mem, g_bpw_f_body);
             RECT tx = chip; tx.left += 12; tx.right -= 56;
             DrawTextW(mem, wn, -1, &tx,
@@ -1687,7 +1700,7 @@ static void bpw_paint(HDC dc, RECT rc) {
             /* the X button */
             int xcx = chip.right - 30, xcy = (chip.top + chip.bottom) / 2;
             SetTextColor(mem, (g_bpw_x_hover == i)
-                          ? RGB(229, 57, 53) : RGB(150, 150, 158));
+                          ? bp_th(RGB(229, 57, 53)) : bp_th(RGB(150, 150, 158)));
             HPEN xp = CreatePen(PS_SOLID, 1, GetTextColor(mem));
             HPEN xo = (HPEN)SelectObject(mem, xp);
             MoveToEx(mem, xcx - 5, xcy - 5, NULL);
@@ -1704,7 +1717,7 @@ static void bpw_paint(HDC dc, RECT rc) {
                 int ly = box.top + pad + gy * (chip_h + 6) - 3;
                 if (ly < box.top + 2) ly = box.top + 2;
                 if (ly > box.bottom - 6) ly = box.bottom - 6;
-                HPEN gp = CreatePen(PS_SOLID, 2, RGB(229, 57, 53));
+                HPEN gp = CreatePen(PS_SOLID, 2, bp_th(RGB(229, 57, 53)));
                 HPEN go = (HPEN)SelectObject(mem, gp);
                 MoveToEx(mem, box.left + pad + 4, ly, NULL);
                 LineTo(mem, box.right - pad - 4, ly);
@@ -1713,7 +1726,7 @@ static void bpw_paint(HDC dc, RECT rc) {
         }
         /* empty hint */
         if (g_bpw.nfiles == 0) {
-            SetTextColor(mem, RGB(110, 110, 120));
+            SetTextColor(mem, bp_th(RGB(110, 110, 120)));
             SelectObject(mem, g_bpw_f_body);
             DrawTextW(mem, L"Drop files here", -1, &box,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1726,7 +1739,7 @@ static void bpw_paint(HDC dc, RECT rc) {
             int ty = box.top + 2
                 + (sb_h - th) * g_bpw_box_scroll / (g_bpw.nfiles - 1);
             RECT sb = { box.right - 8, ty, box.right - 3, ty + th };
-            HBRUSH sbb = CreateSolidBrush(RGB(70, 70, 80));
+            HBRUSH sbb = CreateSolidBrush(bp_th(RGB(70, 70, 80)));
             FillRect(mem, &sb, sbb); DeleteObject(sbb);
         }
         /* Open file(s) sits at the BOTTOM
@@ -1749,19 +1762,19 @@ static void bpw_paint(HDC dc, RECT rc) {
     }
     /* ---------------- page 2: Choose a Location. ------------------------ */
     else if (g_bpw_page == 2) {
-        SetTextColor(mem, RGB(230, 230, 234));
+        SetTextColor(mem, bp_th(RGB(230, 230, 234)));
         SelectObject(mem, g_bpw_f_page);
         RECT ht = { 24, 72, rc.right - 24, 100 };
         DrawTextW(mem, L"Choose a Location.", -1, &ht,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SetTextColor(mem, RGB(150, 150, 158));
+        SetTextColor(mem, bp_th(RGB(150, 150, 158)));
         SelectObject(mem, g_bpw_f_small);
         RECT st = { 24, 100, rc.right - 24, 124 };
         DrawTextW(mem,
                   L"Choose a location where BranPlayer will write the "
                   L"file to.", -1, &st, DT_LEFT | DT_TOP | DT_WORDBREAK);
 
-        SetTextColor(mem, RGB(190, 190, 196));
+        SetTextColor(mem, bp_th(RGB(190, 190, 196)));
         SelectObject(mem, g_bpw_f_body);
         RECT lt = { 24, 148, 200, 170 };
         DrawTextW(mem, L"Location:", -1, &lt,
@@ -1770,16 +1783,16 @@ static void bpw_paint(HDC dc, RECT rc) {
         /* the edit: a panel rect + the live text (caret drawn when
          * focused) + Browse button on the right */
         RECT ed = { 24, 176, rc.right - 24 - 110, 206 };
-        HBRUSH eb = CreateSolidBrush(RGB(22, 22, 26));
+        HBRUSH eb = CreateSolidBrush(bp_th(RGB(22, 22, 26)));
         FillRect(mem, &ed, eb); DeleteObject(eb);
         HPEN ep = CreatePen(PS_SOLID, 1,
-                            g_bpw_focus == 4 ? RGB(229, 57, 53)
-                                             : RGB(70, 70, 80));
+                            g_bpw_focus == 4 ? bp_th(RGB(229, 57, 53))
+                                             : bp_th(RGB(70, 70, 80)));
         HBRUSH nb3 = (HBRUSH)GetStockObject(NULL_BRUSH);
         SelectObject(mem, ep); SelectObject(mem, nb3);
         Rectangle(mem, ed.left, ed.top, ed.right, ed.bottom);
         DeleteObject(ep);
-        SetTextColor(mem, RGB(230, 230, 234));
+        SetTextColor(mem, bp_th(RGB(230, 230, 234)));
         SelectObject(mem, g_bpw_f_mono);
         RECT tx = ed; tx.left += 10; tx.right -= 10;
         /* THE FULL PATH, never truncated -- a
@@ -1804,7 +1817,7 @@ static void bpw_paint(HDC dc, RECT rc) {
         if (g_bpw_focus == 4 && (g_bpw_anim / 400) % 2 == 0) {
             bpw_caret_clamp();
             int cx = bpw_caret_x(mem, ed);
-            HPEN cp = CreatePen(PS_SOLID, 1, RGB(229, 57, 53));
+            HPEN cp = CreatePen(PS_SOLID, 1, bp_th(RGB(229, 57, 53)));
             HPEN co = (HPEN)SelectObject(mem, cp);
             MoveToEx(mem, cx, ed.top + 5, NULL);
             LineTo(mem, cx, ed.bottom - 5);
@@ -1823,7 +1836,7 @@ static void bpw_paint(HDC dc, RECT rc) {
             w16_to_u8(g_bpw_dest_edit, u8d, sizeof u8d);
             bpw_dest_normalize(u8d, norm, sizeof norm);
         }
-        SetTextColor(mem, RGB(150, 150, 158));
+        SetTextColor(mem, bp_th(RGB(150, 150, 158)));
         SelectObject(mem, g_bpw_f_small);
         RECT pv = { 24, 220, rc.right - 24, 240 };
         wchar_t wnorm[1400];
@@ -1840,7 +1853,7 @@ static void bpw_paint(HDC dc, RECT rc) {
          * WHY (red) or confirms readiness (dim). */
         if (g_bpw_edited && g_bpw_dest_edit[0]) {
             SetTextColor(mem, bpw_dest_dir_exists()
-                              ? RGB(150, 150, 158) : RGB(229, 57, 53));
+                              ? bp_th(RGB(150, 150, 158)) : bp_th(RGB(229, 57, 53)));
             SelectObject(mem, g_bpw_f_small);
             RECT cl = { 24, 250, rc.right - 24, 270 };
             DrawTextW(mem, bpw_dest_dir_exists()
@@ -1853,12 +1866,12 @@ static void bpw_paint(HDC dc, RECT rc) {
     }
     /* ---------------- page 3: Installing... ----------------------------- */
     else if (g_bpw_page == 3) {
-        SetTextColor(mem, RGB(230, 230, 234));
+        SetTextColor(mem, bp_th(RGB(230, 230, 234)));
         SelectObject(mem, g_bpw_f_page);
         RECT ht = { 24, 72, rc.right - 24, 100 };
         DrawTextW(mem, L"Creating...", -1, &ht,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SetTextColor(mem, RGB(190, 190, 196));
+        SetTextColor(mem, bp_th(RGB(190, 190, 196)));
         SelectObject(mem, g_bpw_f_small);
         RECT st = { 24, 104, rc.right - 24, 148 };
         DrawTextW(mem,
@@ -1868,7 +1881,7 @@ static void bpw_paint(HDC dc, RECT rc) {
                   L"embedded.", -1, &st,
                   DT_LEFT | DT_TOP | DT_WORDBREAK);
 
-        SetTextColor(mem, RGB(150, 150, 158));
+        SetTextColor(mem, bp_th(RGB(150, 150, 158)));
         SelectObject(mem, g_bpw_f_small);
         RECT sl = { 24, 158, rc.right - 24, 176 };
         DrawTextW(mem, L"Status:", -1, &sl,
@@ -1890,7 +1903,7 @@ static void bpw_paint(HDC dc, RECT rc) {
             int pct = g_bpw.overall_pct;
             if (pct < 0) pct = 0; if (pct > 100) pct = 100;
             /* frame + panel base */
-            HBRUSH pb2 = CreateSolidBrush(RGB(22, 22, 26));
+            HBRUSH pb2 = CreateSolidBrush(bp_th(RGB(22, 22, 26)));
             FillRect(mem, &bar, pb2); DeleteObject(pb2);
             /* the accent fill = the done portion (accurate: driven by
              * the byte-weighted progress, never a fake 100).
@@ -1964,7 +1977,7 @@ static void bpw_paint(HDC dc, RECT rc) {
                               0, 0, draw_w, bh, dib, &bi, DIB_RGB_COLORS,
                               SRCCOPY);
             }
-            HPEN fp = CreatePen(PS_SOLID, 1, RGB(70, 70, 80));
+            HPEN fp = CreatePen(PS_SOLID, 1, bp_th(RGB(70, 70, 80)));
             HBRUSH nb4 = (HBRUSH)GetStockObject(NULL_BRUSH);
             SelectObject(mem, fp); SelectObject(mem, nb4);
             Rectangle(mem, bar.left, bar.top, bar.right, bar.bottom);
@@ -1975,7 +1988,7 @@ static void bpw_paint(HDC dc, RECT rc) {
         {
             wchar_t wn[300];
             u8_to_w16(g_bpw.cur_name, wn, 300);
-            SetTextColor(mem, RGB(230, 230, 234));
+            SetTextColor(mem, bp_th(RGB(230, 230, 234)));
             SelectObject(mem, g_bpw_f_body);
             RECT fl = { 24, 216, rc.right - 24 - 80, 240 };
             DrawTextW(mem, wn, -1, &fl,
@@ -1986,7 +1999,7 @@ static void bpw_paint(HDC dc, RECT rc) {
                 wchar_t cnt[64];
                 _snwprintf(cnt, 64, L"%d of %d",
                            g_bpw.cur_file + 1, g_bpw.nfiles);
-                SetTextColor(mem, RGB(150, 150, 158));
+                SetTextColor(mem, bp_th(RGB(150, 150, 158)));
                 SelectObject(mem, g_bpw_f_small);
                 RECT cr2 = fl;
                 cr2.right = rc.right - 24 - 160;
@@ -2010,7 +2023,7 @@ static void bpw_paint(HDC dc, RECT rc) {
         }
         /* error line when failed */
         if (g_bpw.phase == 3) {
-            SetTextColor(mem, RGB(229, 57, 53));
+            SetTextColor(mem, bp_th(RGB(229, 57, 53)));
             SelectObject(mem, g_bpw_f_small);
             RECT er = { 24, 246, rc.right - 24, 300 };
             wchar_t we[600];
@@ -2021,12 +2034,12 @@ static void bpw_paint(HDC dc, RECT rc) {
     }
     /* ---------------- page 4: Completed. -------------------------------- */
     else if (g_bpw_page == 4) {
-        SetTextColor(mem, RGB(230, 230, 234));
+        SetTextColor(mem, bp_th(RGB(230, 230, 234)));
         SelectObject(mem, g_bpw_f_page);
         RECT ht = { 24, 72, rc.right - 24, 100 };
         DrawTextW(mem, L"Completed.", -1, &ht,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SetTextColor(mem, RGB(190, 190, 196));
+        SetTextColor(mem, bp_th(RGB(190, 190, 196)));
         SelectObject(mem, g_bpw_f_body);
         wchar_t wpath[1200];
         u8_to_w16(g_bpw.result_path, wpath, 1200);
@@ -3386,7 +3399,11 @@ static void bpw_rig_shot(void) {
         fwrite(&(int){0}, 4, 1, f);
         fwrite(&(int){0}, 4, 1, f);
         const uint8_t *px = (const uint8_t *)bits;
-        for (int y = 0; y < h; y++) {
+        /* (r30 FIX) a positive-height BMP stores rows BOTTOM-UP; this
+         * writer fed them TOP-DOWN, so every captured frame read
+         * vertically mirrored (a pre-existing bug the settings round's
+         * pixel verification caught).  Rows now emit bottom-up. */
+        for (int y = h - 1; y >= 0; y--) {
             for (int x = 0; x < w; x++) {
                 const uint8_t *p = px + (size_t)y * w * 4
                                  + (size_t)x * 4;
@@ -3424,6 +3441,11 @@ static DWORD WINAPI bpw_rig_keys_thread(void *p) {
     const char *mq = ms;
     DWORD start = GetTickCount();
     for (;;) {
+        /* (v1.0.6) tolerate spaces between entries -- the old parser
+         * broke out of the WHOLE timeline at the first space-after-
+         * comma and silently dropped every later event */
+        while (*q == ' ') q++;
+        while (*mq == ' ') mq++;
         /* the next key entry (or none) */
         DWORD kt = 0xFFFFFFFF; DWORD vk = 0;
         if (*q) {
@@ -3667,6 +3689,14 @@ static void bp_branpl_wizard(HWND main) {
         SetForegroundWindow(g_bpw_hwnd);
         return;
     }
+    /* (v1.0.6) THE MUTUAL EXCLUSION: the wizard and the Settings window
+     * never coexist -- the open one flashes (FlashWindowEx) + the
+     * native Windows background sound plays, and the request is
+     * refused.  (The settings side mirrors this guard.) */
+    if (g_bps_hwnd && IsWindow(g_bps_hwnd)) {
+        bp_window_demand_attention(g_bps_hwnd);
+        return;
+    }
     static int cls = 0;
     if (!cls) {
         WNDCLASSW wc = {0};
@@ -3708,22 +3738,25 @@ static void bp_branpl_wizard(HWND main) {
     g_bpw_notice_hwnd = NULL;
 
     /* fonts */
-    g_bpw_f_title = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+    /* (v1.0.6) every height through bpfs(): the Font Size setting
+     * applies to ALL text in every BranPlayer window (the title bar is
+     * the one exempt surface, and this window has none). */
+    g_bpw_f_title = CreateFontW(-bpfs(20), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         L"Segoe UI");
-    g_bpw_f_page = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+    g_bpw_f_page = CreateFontW(-bpfs(16), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         L"Segoe UI");
-    g_bpw_f_body = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    g_bpw_f_body = CreateFontW(-bpfs(13), 0, 0, 0, FW_NORMAL, 0, 0, 0,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         L"Segoe UI");
-    g_bpw_f_btn = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+    g_bpw_f_btn = CreateFontW(-bpfs(13), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         L"Segoe UI");
-    g_bpw_f_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    g_bpw_f_mono = CreateFontW(-bpfs(13), 0, 0, 0, FW_NORMAL, 0, 0, 0,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH,
         L"Consolas");
-    g_bpw_f_small = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    g_bpw_f_small = CreateFontW(-bpfs(12), 0, 0, 0, FW_NORMAL, 0, 0, 0,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH,
         L"Segoe UI");
 
@@ -3779,7 +3812,7 @@ static void bp_branpl_wizard(HWND main) {
                 BOOL dark = TRUE;
                 if (FAILED(p(dlg, 20, &dark, 4)))
                     p(dlg, 19, &dark, 4);
-                COLORREF cap = RGB(28, 28, 32);
+                COLORREF cap = bp_th(RGB(28, 28, 32));
                 p(dlg, 35, &cap, 4);
             }
         }
@@ -3792,14 +3825,17 @@ static void bp_branpl_wizard(HWND main) {
     MSG msg;
     while (!done && GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (!IsWindow(dlg)) { done = 1; break; }
-        /* while an attached notification window
-         * is up, its OWN IsDialogMessage gets the keyboard (Enter =
-         * Okay / the focused pick, Esc = close, Tab cycles) -- the
-         * official error window's message semantics, same shape. */
-        if (g_bpw_confirm_hwnd && IsWindow(g_bpw_confirm_hwnd)
-            && IsDialogMessageW(g_bpw_confirm_hwnd, &msg)) continue;
-        if (g_bpw_notice_hwnd && IsWindow(g_bpw_notice_hwnd)
-            && IsDialogMessageW(g_bpw_notice_hwnd, &msg)) continue;
+        /* (v1.0.6 KEYBOARD FIX) the IsDialogMessageW calls are GONE.
+         * They were the root cause of the field's "can't keyboard
+         * navigate through the options on the custom popup menu to
+         * abort file creation": IsDialogMessageW consumes EVERY
+         * keyboard message into dialog semantics and returns TRUE, so
+         * the popup's own WM_KEYDOWN (Enter/Esc/Left/Right/Y/N) never
+         * fired -- the keys died inside a navigation loop that had no
+         * dialog controls to navigate.  The popups are custom-painted
+         * windows with their own complete keyboard handlers; every
+         * message now goes straight through Translate/Dispatch to the
+         * window that owns it. */
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
         if (!IsWindow(dlg)) done = 1;

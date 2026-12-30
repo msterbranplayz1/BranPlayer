@@ -525,7 +525,11 @@ static int mfmv_project(int v8, int delta, int dstSign, int max8,
  * slot pairs (14 int16) plus 2 never-read pad elements, so the AVX2
  * store below is one clean 32 B write (readers use element indices
  * <= 2*6+1 = 13; the pads at 14/15 are dead). */
+/* also defined in av1_internal.h for av1dec.c's seek-state tail --
+ * keep the two in lockstep (the 32 B AVX2 cell layout is frozen). */
+#ifndef MFMV_CELL_STRIDE
 #define MFMV_CELL_STRIDE 16
+#endif
 #define MFMV_CELL(d, y8, x8) \
     (&(d)->mfmv[((size_t)(y8) * (d)->mfmv_w8 + (x8)) * MFMV_CELL_STRIDE])
 #define MFMV_SLOT(d, y8, x8, ref) \
@@ -4331,21 +4335,27 @@ static void av1_obmc(av1_tile_t *t, int plane, int w, int h,
 static void mv_scaling(av1dec_t *d, int plane, int refIdx, int x, int y,
                        av1_mv_t mv, int *startX, int *startY,
                        int *stepX, int *stepY) {
-    int refUW = refIdx < 0 ? d->fr.upscaled_width
+    /* DFD: every term of this ratio is pixel-domain. ref_* metadata
+     * is stored >>fit_sh at the wrapup; the current frame's side
+     * must shift with it or the scale reads as 2:1 while armed. In
+     * native mode fit_sh == 0 and every expression is unchanged. */
+    int fw = d->fr.frame_width >> d->fit_sh;
+    int fh = d->fr.frame_height >> d->fit_sh;
+    int refUW = refIdx < 0 ? (d->fr.upscaled_width >> d->fit_sh)
                            : d->ref_upscaled_w[refIdx];
-    int refH = refIdx < 0 ? d->fr.frame_height : d->ref_h[refIdx];
-    int refW = refIdx < 0 ? d->fr.frame_width : d->ref_w[refIdx];
+    int refH = refIdx < 0 ? (d->fr.frame_height >> d->fit_sh)
+                          : d->ref_h[refIdx];
+    int refW = refIdx < 0 ? (d->fr.frame_width >> d->fit_sh)
+                          : d->ref_w[refIdx];
     if (refIdx < 0) {
         /* intrabc: use current frame dims (set before scaling per spec) */
-        refUW = d->fr.frame_width;
-        refH = d->fr.frame_height;
+        refUW = fw;
+        refH = fh;
     }
     int subX = plane ? d->seq.subsampling_x : 0;
     int subY = plane ? d->seq.subsampling_y : 0;
-    int xScale = ((refUW << REF_SCALE_SHIFT) + (d->fr.frame_width / 2)) /
-                 d->fr.frame_width;
-    int yScale = ((refH << REF_SCALE_SHIFT) + (d->fr.frame_height / 2)) /
-                 d->fr.frame_height;
+    int xScale = ((refUW << REF_SCALE_SHIFT) + (fw / 2)) / fw;
+    int yScale = ((refH << REF_SCALE_SHIFT) + (fh / 2)) / fh;
     int halfSample = 1 << (SUBPEL_BITS - 1);
     int origX = ((x << SUBPEL_BITS) + ((2 * mv.col) >> subX) + halfSample);
     int origY = ((y << SUBPEL_BITS) + ((2 * mv.row) >> subY) + halfSample);
@@ -4389,13 +4399,34 @@ static void block_inter_predict_inner(av1dec_t *d, av1_tile_t *t, int plane,
     if (refIdx < 0) {
         refPlane = d->cur[plane];
         refStride = plane ? d->c_stride : d->y_stride;
-        lastX = ((d->mi.mi_cols * AV1_MI_SIZE) >> (plane ? d->seq.subsampling_x : 0)) - 1;
-        lastY = ((d->mi.mi_rows * AV1_MI_SIZE) >> (plane ? d->seq.subsampling_y : 0)) - 1;
+        /* DFD: pixel-domain clamp (the mi grid stays full-res, so
+         * the full-res product must shift; intrabc itself is outside
+         * the DFD profile gate, this is belt-and-suspenders).
+         * DFD v6: the shift is PER PLANE -- the luma plane folds,
+         * the chroma plane is native (av1_pfit). */
+        lastX = ((d->mi.mi_cols * AV1_MI_SIZE) >>
+                 ((plane ? d->seq.subsampling_x : 0)
+                  + av1_pfit(d, plane))) - 1;
+        lastY = ((d->mi.mi_rows * AV1_MI_SIZE) >>
+                 ((plane ? d->seq.subsampling_y : 0)
+                  + av1_pfit(d, plane))) - 1;
     } else {
         refPlane = d->ref[refIdx][plane];
         refStride = plane ? d->ref_c_stride[refIdx] : d->ref_y_stride[refIdx];
-        int refUW = refIdx < 0 ? d->fr.upscaled_width : d->ref_upscaled_w[refIdx];
-        int refH = refIdx < 0 ? d->fr.frame_height : d->ref_h[refIdx];
+        /* DFD v3: the slots hold the NATIVE recon; the stored
+         * per-slot metadata is the fit view -- undo it here.
+         * DFD v6: the same form covers the v6 CHROMA plane (its
+         * geometry is native while the metadata is fit-shifted;
+         * av1_pfit(d,plane)==0 there and the fsx shift turns on).
+         * DFD v10: the LUMA refs are native too (the exact-inter
+         * tier) -- the same undo applies. */
+        int fsx = (d->fit_sh &&
+                   (!av1_pfit(d, plane) ||
+                    av1_dfd_v10_plane(d, plane))) ? d->fit_sh : 0;
+        int refUW = (refIdx < 0 ? d->fr.upscaled_width
+                                : d->ref_upscaled_w[refIdx]) << fsx;
+        int refH = (refIdx < 0 ? d->fr.frame_height
+                               : d->ref_h[refIdx]) << fsx;
         int subX = plane ? d->seq.subsampling_x : 0;
         int subY = plane ? d->seq.subsampling_y : 0;
         lastX = ((refUW + subX) >> subX) - 1;
@@ -4419,14 +4450,32 @@ static void block_inter_predict_inner(av1dec_t *d, av1_tile_t *t, int plane,
 
     size_t midx = (size_t)candRow * g->mi_stride + candCol;
     int interpFilterH = g->interp_filters[midx * 2 + 1];
-    if (w <= 4) {
+    int interpFilterV = g->interp_filters[midx * 2];
+    /* DFD (the v1.0.6 inter-bleed fix): the small-block substitution
+     * is a NATIVE-geometry rule -- the substitute filter sets apply
+     * only to blocks <= 4 samples per axis in their own plane's
+     * NATIVE geometry (spec 7.11.3.4's small-block case). Under the
+     * fit lane the plane dims halve, so the test must run on the
+     * NATIVE extent (w << fit_sh): a fit-4 block IS a native-8 block
+     * and native-8 does NOT substitute. Testing the fit dims gave
+     * every native-8 partition the substitute taps at fit -- at
+     * sharp reference edges the wrong filter rings tens of levels
+     * (the fit-only MC garbage patches), and the error chained
+     * through the reference frames across the whole GOP (the field's
+     * 4K DisplayFit color bleed that survived the intra-edge rounds).
+     * The native lane (fit_sh == 0) is byte-identical: nw == w.
+     * DFD v10: the luma coords are ALREADY native (the scratch
+     * path), so the shift must not apply. */
+    int v3sb = (d->fit_sh && d->dfd_v3) || av1_dfd_v10_plane(d, plane);
+    int nw = v3sb ? w : (w << av1_pfit(d, plane));
+    int nh = v3sb ? h : (h << av1_pfit(d, plane));
+    if (nw <= 4) {
         if (interpFilterH == AV1_EIGHTTAP || interpFilterH == AV1_EIGHTTAP_SHARP)
             interpFilterH = 4;
         else if (interpFilterH == AV1_EIGHTTAP_SMOOTH)
             interpFilterH = 5;
     }
-    int interpFilterV = g->interp_filters[midx * 2];
-    if (h <= 4) {
+    if (nh <= 4) {
         if (interpFilterV == AV1_EIGHTTAP || interpFilterV == AV1_EIGHTTAP_SHARP)
             interpFilterV = 4;
         else if (interpFilterV == AV1_EIGHTTAP_SMOOTH)
@@ -5282,11 +5331,177 @@ static inline int mask_plane_sample(av1dec_t *d, av1_tile_t *t, int plane,
                       mask_luma_sample(t, 2 * y + 1, 2 * x + 1), 2);
 }
 
+/* DFD v3 (the inter-bleed final round): the native-geometry inter
+ * prediction scratch. Under v3 the WHOLE inter prediction -- MC,
+ * compound/interintra blends, OBMC -- computes at the block's
+ * NATIVE geometry into this per-thread u8 scratch (the exact
+ * samples the native lane would put in its plane; the reference
+ * slots are native reconstructions, so every kernel is the native
+ * lane's own and the pred is bit-identical to the native plane).
+ * The tail then folds it once into the fit plane and records the
+ * quad-phase strips (odd rows / odd cols / even rows) --
+ * nec_write_recon overwrites those with pred+Residual per TU. */
+static _Thread_local uint8_t v3_pred_scratch[3][128 * 128];
+static _Thread_local struct {
+    const uint8_t *live;            /* NULL when no v3 pred is live */
+    int x, y, w, h;                 /* the block's NATIVE geometry */
+} v3_pred_state[3];
+
+/* compute_prediction's interintra arm: preload the scratch with the
+ * block's NATIVE intra pred (av1_predict_intra ran nostore -- see
+ * d->dfd3_nostore) so predict_inter's blend reads it as pred1. */
+void av1_inter_v3_preset(int plane, int x, int y, int w, int h,
+                         const int16_t *pred_native) {
+    v3_pred_state[plane].live = v3_pred_scratch[plane];
+    v3_pred_state[plane].x = x; v3_pred_state[plane].y = y;
+    v3_pred_state[plane].w = w; v3_pred_state[plane].h = h;
+    uint8_t *dstp = v3_pred_scratch[plane];
+    for (int i = 0; i < h; i++) {
+        const int16_t *srow = pred_native + (size_t)i * w;
+        uint8_t *drow = dstp + (size_t)i * w;
+        for (int j = 0; j < w; j++) {
+            int v = srow[j];
+            drow[j] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+    }
+}
+
+/* nec_write_recon's view of the live v3 pred (NULL = none). Per
+ * PLANE: compute_prediction predicts luma then both chromas before
+ * any TU's reconstruct runs, so a single scratch would serve the
+ * luma TUs the last chroma's pred. */
+const uint8_t *av1_inter_v3_pred(int plane, int *x, int *y, int *w,
+                                int *h) {
+    if (!v3_pred_state[plane].live) return NULL;
+    *x = v3_pred_state[plane].x; *y = v3_pred_state[plane].y;
+    *w = v3_pred_state[plane].w; *h = v3_pred_state[plane].h;
+    return v3_pred_state[plane].live;
+}
+
+/* the v3 tail: fold the native pred into the fit plane (the same
+ * round-half-even 2x2 area average as the intra fold-store; mean-
+ * zero rounding, no chainable bias) + the pred-only quad-phase
+ * strips. Runs ONCE per block after MC/blend/OBMC are final. */
+static void dfdv3_pred_tail(av1dec_t *d, int plane, int x, int y,
+                            int w, int h) {
+    int subX = plane ? d->seq.subsampling_x : 0;
+    int subY = plane ? d->seq.subsampling_y : 0;
+    int pw = (d->mi.mi_cols * AV1_MI_SIZE) >> subX;
+    int ph = (d->mi.mi_rows * AV1_MI_SIZE) >> subY;
+    const uint8_t *s = v3_pred_scratch[plane];
+    int ps = w;
+    uint8_t *base = d->cur[plane];
+    int stride = plane ? d->c_stride : d->y_stride;
+    int xh = x >> 1, yh = y >> 1;
+    /* DFD v10: the fold's residue (s - 4*v) lands in the ec_qres
+     * plane so a SKIP inter TU's CfL co-site read is exact (the
+     * skip TUs never reach reconstruct, so this fold is their FINAL
+     * value; TUs with a residual are overwritten by nec_write_recon's
+     * exact fold + residue). Inert on the true v3 lane (no ec_qres
+     * allocation there -- the rqp test). */
+    int8_t *rqp = (plane == 0 && d->ec_qres)
+        ? d->ec_qres + (size_t)yh * d->ec_qres_stride + xh : NULL;
+    for (int i = 0; i < (h >> 1); i++) {
+        uint8_t *rp = base + (size_t)(yh + i) * stride + xh;
+        int8_t *rq2 = rqp
+            ? rqp + (size_t)i * d->ec_qres_stride : NULL;
+        const uint8_t *r0 = s + (size_t)(2 * i) * ps;
+        const uint8_t *r1 = r0 + ps;
+        for (int j = 0; j < (w >> 1); j++) {
+            int sum = r0[2 * j] + r0[2 * j + 1] + r1[2 * j] +
+                      r1[2 * j + 1];
+            int v = (sum + 2) >> 2;
+            if ((sum & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+            rp[j] = (uint8_t)av1_clip_pix8(v);
+            if (rq2) rq2[j] = (int8_t)(sum - 4 * v);
+        }
+    }
+    {   /* every odd native row (the direct-slot mirror) */
+        int ds3 = 0;
+        uint8_t *dsBase = NULL;
+        if (av1_v3ds_live(d)) {
+            ds3 = plane ? d->v3_dstride / 2 : d->v3_dstride;
+            dsBase = d->v3_dslot[plane];
+        }
+        for (int r = 1; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rowc = d->ec_shadow[plane] +
+                (size_t)((y + r) >> 1) * d->ec_sstride[plane];
+            uint8_t *drow = dsBase
+                ? dsBase + (size_t)(y + r) * ds3 + x : NULL;
+            const uint8_t *srow = s + (size_t)r * ps;
+            for (int c = 0; c < w && x + c < pw; c++) {
+                rowc[x + c] = srow[c];
+                if (drow) drow[c] = srow[c];
+            }
+        }
+    }
+    if (x + w - 1 < pw) {                     /* the right column */
+        uint8_t *colp =
+            d->ec_colsh[plane] + (size_t)((x + w - 1) >> 1);
+        for (int r = 0; r < h && y + r < ph; r++)
+            colp[(size_t)(y + r) * d->ec_csstride[plane]] =
+                s[(size_t)r * ps + (w - 1)];
+    }
+    if (av1_v3ds_live(d)) {                   /* the even rows:
+                                                * DIRECT into the slot */
+        int ds3 = plane ? d->v3_dstride / 2 : d->v3_dstride;
+        uint8_t *dsBase = d->v3_dslot[plane];
+        for (int r = 0; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rr = dsBase + (size_t)(y + r) * ds3 + x;
+            const uint8_t *srow = s + (size_t)r * ps;
+            for (int c = 0; c < w && x + c < pw; c++)
+                rr[c] = srow[c];
+        }
+    } else if (d->ec_row2[plane]) {
+        for (int r = 0; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rr = d->ec_row2[plane] +
+                (size_t)((y + r) >> 1) * d->ec_r2stride[plane];
+            const uint8_t *srow = s + (size_t)r * ps;
+            for (int c = 0; c < w && x + c < pw; c++)
+                rr[x + c] = srow[c];
+        }
+    }
+}
+
 /* predict_inter entry (spec 7.11.3.1) */
 void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
                        int w, int h, int cand_row, int cand_col) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
+    /* DFD: the whole inter pipeline is dimension-agnostic BELOW this
+     * point (the MC kernels take whatever geometry they are given;
+     * dst/stride derive from d->cur which is already the half plane),
+     * so the ONLY change is the coordinate system itself: block
+     * position and extent halve, and the grid MVs (full-res 1/8-pel)
+     * halve into the plane's own 1/8-pel units -- a <=1/16-full-pel
+     * phase error, sub-visual at any 2x downscale. */
+    int fit_sh = av1_pfit(d, plane);   /* DFD v6: per-plane -- luma
+     * folds, chroma native (av1_pfit); the halving below is the
+     * FOLDED-plane branch and simply never fires for v6 chroma. */
+    /* DFD v10 (the fifteenth round): the LUMA inter prediction runs
+     * at the block's NATIVE geometry over the native-luma reference
+     * slots (the exact-inter tier) -- the same scratch path the v3
+     * lane pioneered, keyed luma-only so the chroma keeps the
+     * certified v6/v7 coded-native chain verbatim. */
+    int v3 = (d->fit_sh && d->dfd_v3) || av1_dfd_v10_plane(d, plane);
+    if (v3) {
+        if (t->use_intrabc) return;   /* outside the DFD profile gate;
+                                       * unreachable by construction */
+        /* DFD v3: NO halving -- the prediction computes at the
+         * block's NATIVE geometry into v3_pred_scratch (dst below)
+         * and the tail folds it once. Interintra blocks' intra part
+         * (compute_prediction, nostore) pre-filled the scratch. */
+        v3_pred_state[plane].live = v3_pred_scratch[plane];
+        v3_pred_state[plane].x = x; v3_pred_state[plane].y = y;
+        v3_pred_state[plane].w = w; v3_pred_state[plane].h = h;
+    } else if (fit_sh) {
+        if (t->use_intrabc) return;   /* outside the DFD profile gate;
+                                       * unreachable by construction */
+        x >>= 1; y >>= 1; w >>= 1; h >>= 1;
+    }
     size_t midx = (size_t)cand_row * g->mi_stride + cand_col;
     int isCompound = g->refframes[midx * 2 + 1] > AV1_INTRA_FRAME;
 #ifdef AV1_PRED_DUMP
@@ -5336,9 +5551,18 @@ void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
      * int16 pred_tmp round-trip and the copy loop below. Bit-exact:
      * the old final loop did clip_pix8(pred_tmp[0]) and the vertical
      * pass/copy path now produces exactly that value on store. */
-    uint8_t *dst = d->cur[plane] + (size_t)y *
-                   (plane ? d->c_stride : d->y_stride) + x;
-    int stride = plane ? d->c_stride : d->y_stride;
+    uint8_t *dst;
+    int stride;
+    if (v3) {
+        dst = v3_pred_scratch[plane];  /* the native pred lands here;
+                                        * the tail folds it into the
+                                        * plane */
+        stride = w;
+    } else {
+        dst = d->cur[plane] + (size_t)y *
+              (plane ? d->c_stride : d->y_stride) + x;
+        stride = plane ? d->c_stride : d->y_stride;
+    }
     int direct = (nrefs == 1) && !t->use_intrabc && !t->interintra;
 
 #ifdef AV1_PRED_DUMP
@@ -5378,6 +5602,9 @@ void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
             mv.row = g->mvs[midx * 4 + 2];
             mv.col = g->mvs[midx * 4 + 3];
         }
+        if (fit_sh && !v3) { mv.row >>= 1; mv.col >>= 1; }   /* DFD
+            * (v3: the NATIVE mv -- the whole MC below runs at the
+            * native geometry over the native-reference slots) */
         if (refFrame <= AV1_INTRA_FRAME && !t->use_intrabc) {
             /* interintra second "ref" handled elsewhere. MUST NOT catch
              * intrabc blocks: those carry RefFrame[0] == INTRA_FRAME but
@@ -5523,7 +5750,7 @@ void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
             av1_obmc(t, plane, w, h, interRound0, interRound1);
             AV1_PROF_LEAVE();
         }
-        return;
+        goto ec_inter;
     }
 
     AV1_PROF_ENTER(AV1_PROF_PBLEND);
@@ -5752,6 +5979,68 @@ void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
         AV1_PROF_LEAVE();
     }
     AV1_PROF_LEAVE();   /* pblend */
+
+ec_inter:
+    /* DFD exact-edge cache (the v1.0.6 bleed final round; see the
+     * ec_row field block in av1_tile.h): the inter pred is
+     * now final in the half plane (MC + compound/interintra blend
+     * + OBMC all done; the residual has not run yet). There is no
+     * native recon for inter TUs under DFD, so replicate the folded
+     * value to the two native rows/cols of each quad -- exactly the
+     * values the legacy half-plane gather produced, and what any
+     * later intra block reading this region must see. ROUND-13
+     * COVERAGE: the block's BOTTOM odd native row and its ENTIRE
+     * right column (both parities) -- see nec_write_recon for the
+     * disjointness argument. reconstruct's nec_write_recon
+     * overwrites with pred+res for TUs that carry a residual.
+     * x/y/w/h are the HALVED fit geometry here; the block's native
+     * extent is the even doubling. */
+    if (v3) {
+        /* DFD v3: fold the native pred + the pred-only quad-phase
+         * strips (nec_write_recon overwrites with pred+Residual). */
+        dfdv3_pred_tail(d, plane, x, y, w, h);
+        return;
+    }
+    if (fit_sh && d->ec_shadow[plane] && d->ec_colsh[plane]) {
+        int stride = plane ? d->c_stride : d->y_stride;
+        const uint8_t *src = d->cur[plane];
+        /* plane dims for the clamps (edge blocks legally extend past
+         * the frame; the cache covers only the real dims -- see
+         * av1_pred_ec_strips in av1_pred.c for the argument) */
+        int subXN = plane ? d->seq.subsampling_x : 0;
+        int subYN = plane ? d->seq.subsampling_y : 0;
+        int pw = (d->mi.mi_cols * AV1_MI_SIZE) >> subXN;
+        int ph = (d->mi.mi_rows * AV1_MI_SIZE) >> subYN;
+        int nx = x << 1, ny = y << 1;
+        /* ROUND-13 STRIP-WRITE REDUCTION (take 2): the odd native
+         * rows <r % 4 == 3> of the block's native extent -- every
+         * ec_shadow read lands on such a row (the reader's top is
+         * 4-aligned), covering the corner and above-right reach
+         * the bottom-row-only attempt missed on taller neighbors.
+         * reconstruct's nec_write_recon overwrites with pred+res
+         * for TUs that carry a residual. */
+        for (int r = 3; r < (h << 1); r += 4) {
+            if (ny + r >= ph) break;
+            uint8_t *rowc = d->ec_shadow[plane]
+                + (size_t)((ny + r) >> 1) * d->ec_sstride[plane];
+            const uint8_t *fr =
+                src + (size_t)(y + (r >> 1)) * stride + x;
+            for (int j = 0; j < w && nx + 2 * j < pw; j++) {
+                rowc[nx + 2 * j] = fr[j];
+                if (nx + 2 * j + 1 < pw) rowc[nx + 2 * j + 1] = fr[j];
+            }
+        }
+
+        if (nx + (w << 1) - 1 < pw) {
+            uint8_t *colp =
+                d->ec_colsh[plane] + (size_t)((nx + (w << 1) - 1) >> 1);
+            const uint8_t *rc =
+                src + (size_t)y * stride + (x + w - 1);
+            for (int i = 0; i < (h << 1) && ny + i < ph; i++)
+                colp[(size_t)(ny + i) * d->ec_csstride[plane]] =
+                    rc[(size_t)(i >> 1) * stride];
+        }
+    }
 }
 
 /* has_overlappable_candidates (spec 7.10.3) */
@@ -6207,8 +6496,14 @@ static void av1_block_warp_avx2(av1dec_t *d, int plane, int refIdx,
     int subY = plane ? d->seq.subsampling_y : 0;
     const uint8_t *refPlane = d->ref[refIdx][plane];
     int refStride = plane ? d->ref_c_stride[refIdx] : d->ref_y_stride[refIdx];
-    int lastX = ((d->ref_upscaled_w[refIdx] + subX) >> subX) - 1;
-    int lastY = ((d->ref_h[refIdx] + subY) >> subY) - 1;
+    /* DFD v6: the chroma warp reads the NATIVE chroma extents from
+     * the fit-shifted metadata -- the fsx form (as
+     * block_inter_predict_inner); applies to BOTH warp twins. */
+    int wfsx = (d->fit_sh &&
+                (!av1_pfit(d, plane) ||
+                 av1_dfd_v10_plane(d, plane))) ? d->fit_sh : 0;
+    int lastX = (((d->ref_upscaled_w[refIdx] << wfsx) + subX) >> subX) - 1;
+    int lastY = (((d->ref_h[refIdx] << wfsx) + subY) >> subY) - 1;
 
     int srcX = (x + j8 * 8 + 4) << subX;
     int srcY = (y + i8 * 8 + 4) << subY;
@@ -6412,23 +6707,44 @@ static void av1_block_warp(av1dec_t *d, int plane, int refIdx,
                            int interRound0, int interRound1,
                            uint8_t *dst8, int dst8_stride,
                            int16_t *pred16) {
+    /* DFD: the warp's LINEAR terms (the 2x2 matrix + shears) are
+     * dimensionless (dst-pel per src-pel) and carry over verbatim to
+     * the half grid; only the TRANSLATION (wp[0], wp[1]) is in pel
+     * units and must halve with the coordinate system. */
+    int wph[6];
+    const int *wpx = wp;
+    if (av1_pfit(d, plane) && !av1_dfd_v10_plane(d, plane)) {
+        /* v3: native geometry, native pel; v6: luma folds (the
+         * chroma warp runs native pels); DFD v10: the LUMA warp
+         * runs native geometry (native pel -- no halving). */
+        wph[0] = wp[0] >> 1;
+        wph[1] = wp[1] >> 1;
+        for (int k = 2; k < 6; k++) wph[k] = wp[k];
+        wpx = wph;
+    }
     if (warp_avx2_ok()) {
-        av1_block_warp_avx2(d, plane, refIdx, x, y, i8, j8, w, h, wp,
-                            alpha, beta, gamma, delta, interRound0,
-                            interRound1, dst8, dst8_stride, pred16);
+        av1_block_warp_avx2(d, plane, refIdx, x, y, i8, j8, w, h,
+                             wpx, alpha, beta, gamma, delta, interRound0,
+                             interRound1, dst8, dst8_stride, pred16);
         return;
     }
     int subX = plane ? d->seq.subsampling_x : 0;
     int subY = plane ? d->seq.subsampling_y : 0;
     const uint8_t *refPlane = d->ref[refIdx][plane];
     int refStride = plane ? d->ref_c_stride[refIdx] : d->ref_y_stride[refIdx];
-    int lastX = ((d->ref_upscaled_w[refIdx] + subX) >> subX) - 1;
-    int lastY = ((d->ref_h[refIdx] + subY) >> subY) - 1;
+    /* DFD v6: the chroma warp reads the NATIVE chroma extents from
+     * the fit-shifted metadata -- the fsx form (as
+     * block_inter_predict_inner); applies to BOTH warp twins. */
+    int wfsx = (d->fit_sh &&
+                (!av1_pfit(d, plane) ||
+                 av1_dfd_v10_plane(d, plane))) ? d->fit_sh : 0;
+    int lastX = (((d->ref_upscaled_w[refIdx] << wfsx) + subX) >> subX) - 1;
+    int lastY = (((d->ref_h[refIdx] << wfsx) + subY) >> subY) - 1;
 
     int srcX = (x + j8 * 8 + 4) << subX;
     int srcY = (y + i8 * 8 + 4) << subY;
-    int64_t dstX = (int64_t)wp[2] * srcX + (int64_t)wp[3] * srcY + wp[0];
-    int64_t dstY = (int64_t)wp[4] * srcX + (int64_t)wp[5] * srcY + wp[1];
+    int64_t dstX = (int64_t)wpx[2] * srcX + (int64_t)wpx[3] * srcY + wpx[0];
+    int64_t dstY = (int64_t)wpx[4] * srcX + (int64_t)wpx[5] * srcY + wpx[1];
     int x4 = (int)(dstX >> subX), y4 = (int)(dstY >> subY);
     int ix4 = x4 >> WP_PREC_BITS, sx4 = x4 & ((1 << WP_PREC_BITS) - 1);
     int iy4 = y4 >> WP_PREC_BITS, sy4 = y4 & ((1 << WP_PREC_BITS) - 1);
@@ -6493,10 +6809,14 @@ static void av1_block_warp(av1dec_t *d, int plane, int refIdx,
 /* is_scaled (spec 5.11.27 note / 7.11.3.1 step 7) */
 static int av1_ref_is_scaled(av1dec_t *d, int refFrame) {
     int refIdx = d->fr.ref_frame_idx[refFrame - AV1_LAST_FRAME];
-    int xScale = ((d->ref_upscaled_w[refIdx] << 14) +
-                  (d->fr.frame_width / 2)) / d->fr.frame_width;
-    int yScale = ((d->ref_h[refIdx] << 14) +
-                  (d->fr.frame_height / 2)) / d->fr.frame_height;
+    /* DFD: both ratio sides pixel-domain (ref metadata stored >>sh;
+     * the current side shifts with it) -- the value is identical to
+     * native, so the warp-path reachability (a symbol-domain input)
+     * is preserved. */
+    int fw = d->fr.frame_width >> d->fit_sh;
+    int fh = d->fr.frame_height >> d->fit_sh;
+    int xScale = ((d->ref_upscaled_w[refIdx] << 14) + (fw / 2)) / fw;
+    int yScale = ((d->ref_h[refIdx] << 14) + (fh / 2)) / fh;
     return xScale != (1 << 14) || yScale != (1 << 14);
 }
 
@@ -6541,6 +6861,9 @@ static void av1_obmc_overlap(av1_tile_t *t, int plane, int candRow,
     av1_mv_t mv;
     mv.row = g->mvs[midx * 4];
     mv.col = g->mvs[midx * 4 + 1];
+    if (av1_pfit(d, plane)) { mv.row >>= 1; mv.col >>= 1; }   /* DFD
+        * (v3: the NATIVE mv; v6: the FOLDED-plane branch -- luma only,
+        * the chroma OBMC runs the native mv over native chroma refs) */
     int refIdx = d->fr.ref_frame_idx[candRef - AV1_LAST_FRAME];
     int startX, startY, stepX, stepY;
     mv_scaling(d, plane, refIdx, predX, predY, mv,
@@ -6550,8 +6873,21 @@ static void av1_obmc_overlap(av1_tile_t *t, int plane, int candRow,
                         interRound0, interRound1, NULL, 0);
     /* step 7: obmcPred = Clip1(obmcPred); folded into the blend (the
      * blend is a convex combination of the clipped value). */
-    uint8_t *curr = d->cur[plane];
-    int currStride = plane ? d->c_stride : d->y_stride;
+    uint8_t *curr;
+    int currStride;
+    if ((d->fit_sh && d->dfd_v3) || av1_dfd_v10_plane(d, plane)) {
+        /* DFD v3: blend into the v3 pred scratch (the block's native
+         * pred), scratch-relative. DFD v10: same for the luma (the
+         * chroma under v10 never runs the scratch path). */
+        curr = v3_pred_scratch[plane] +
+               (size_t)(predY - v3_pred_state[plane].y) *
+                   v3_pred_state[plane].w +
+               (predX - v3_pred_state[plane].x);
+        currStride = v3_pred_state[plane].w;
+    } else {
+        curr = d->cur[plane];
+        currStride = plane ? d->c_stride : d->y_stride;
+    }
     for (int i = 0; i < predH; i++) {
         uint8_t *dst = curr + (size_t)(predY + i) * currStride + predX;
         const int16_t *src = &obmc_pred_buf[(size_t)i * predW];
@@ -6581,8 +6917,22 @@ static void av1_obmc(av1_tile_t *t, int plane, int w, int h,
                      int interRound0, int interRound1) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
+    /* DFD: region size halves with the plane geometry; the mi-grid
+     * walk below keeps full-res mi units, and every pixel derivation
+     * picks up the extra shift. */
+    int fit_sh = av1_pfit(d, plane);   /* DFD v6: per-plane (v6
+     * chroma runs the OBMC at its native dims) */
+    int v3 = (d->fit_sh && d->dfd_v3) || av1_dfd_v10_plane(d, plane);
+    /* DFD v3: the OBMC runs at the block's NATIVE geometry and
+     * blends into the v3 pred scratch (the masks/overlap regions
+     * are native-sized). DFD v10: the LUMA OBMC takes the same
+     * native path (the chroma under v10 keeps the v6/v7 native
+     * geometry, where av1_pfit==0 already avoids the halving). */
+    if (fit_sh && !v3) { w >>= 1; h >>= 1; }
     int subX = plane ? d->seq.subsampling_x : 0;
     int subY = plane ? d->seq.subsampling_y : 0;
+    int pshX = subX + (fit_sh && !v3 ? fit_sh : 0);
+    int pshY = subY + (fit_sh && !v3 ? fit_sh : 0);
     int w4 = av1_num_4x4_wide[t->MiSize];
     int h4 = av1_num_4x4_high[t->MiSize];
     int planeSz = av1_subsampled_size[t->MiSize]
@@ -6614,7 +6964,7 @@ static void av1_obmc(av1_tile_t *t, int plane, int w, int h,
                 int predH = (h >> 1) < (32 >> subY)
                                 ? (h >> 1) : (32 >> subY);
                 av1_obmc_overlap(t, plane, candRow, candCol, candRef,
-                                 (x4 * 4) >> subX, (y4 * 4) >> subY,
+                                 (x4 * 4) >> pshX, (y4 * 4) >> pshY,
                                  predW, predH, 0, get_obmc_mask(predH),
                                  interRound0, interRound1);
             }
@@ -6641,7 +6991,7 @@ static void av1_obmc(av1_tile_t *t, int plane, int w, int h,
                 int predH = h < ((step4 * 4) >> subY)
                                 ? h : ((step4 * 4) >> subY);
                 av1_obmc_overlap(t, plane, candRow, candCol, candRef,
-                                 (x4 * 4) >> subX, (y4 * 4) >> subY,
+                                 (x4 * 4) >> pshX, (y4 * 4) >> pshY,
                                  predW, predH, 1, get_obmc_mask(predW),
                                  interRound0, interRound1);
             }

@@ -14,6 +14,21 @@
  * derivation in av1_tile.h (cur_symbol_n4). 1 = SWAR forms for the
  * constant-mask shapes (symbol 0 / symbol >= 3 = 93% of campaign
  * traffic); BRAN_NOSWAR=1 pins 0 at decoder create for the A/B. */
+/* r25 -- the unit's absolute-deadline verdict, shared by every
+ * in-tile spin.  TRUE when the tile's wall-clock budget is spent
+ * (the global progress clock alone cannot bound a partial wedge:
+ * other nodes keep stamping it alive).  unit_t0==0 (never stamped,
+ * or force-cleared by the join's active quiesce) answers TRUE --
+ * the safe direction: the spin bails, the tile ERRs, the node
+ * completes, the lane reaches its stop check.  Defined here, at
+ * the top, so every spin site (the coefficient loop, the task
+ * replay, the partition walk, the row watchdog) can call it. */
+static int av1_tile_unit_dead(const av1_tile_t *t) {
+    extern long long av1_progress_now_ms(void);
+    if (t->unit_t0 == 0) return 1;
+    return av1_progress_now_ms() - t->unit_t0 > 10000;
+}
+
 int av1_klvl_swar = 1;
 
 #ifdef AV1_CENSUS
@@ -113,6 +128,16 @@ static int recon_have_avx2(void) {
     return cached;
 }
 
+/* DFD SPEED ROUND -- the 2x2 residual fold-add's AVX2 twin + probe
+ * (definitions below, ahead of the palette section; the declaration
+ * here sits in front of recon_add_tu's fit branch, the first user).
+ * BRAN_NO_AVX2FOLD=1 pins the scalar fold for the gates' hash A/B
+ * (the same env pins av1_pred.c's fold-store twin). */
+static int fold_have_avx2(void);
+__attribute__((target("avx2")))
+static void recon_fold_add_avx2(uint8_t *rowp, int stride,
+                                const int32_t *res, int w, int h);
+
 /* 8-pixel/row twin of the SSE2 reconstruction add. Per-pixel op
  * sequence is IDENTICAL to the 4-wide kernel: packs_epi32 (signed
  * saturate int32->int16), add_epi16 (same possible wraparound),
@@ -155,6 +180,213 @@ static void recon_add_tu_avx2(uint8_t *rowp, int stride, const int32_t *res,
             int v = rowp[j] + res[j];
             rowp[j] = (uint8_t)av1_clip_pix8(v);
         }
+    }
+}
+
+/* ===== THE R18 WRITEBACK TWINS (fold_have_avx2 family) =====
+ * The v10 exact-luma writeback's six scalar hot loops (the inter and
+ * intra exact folds + the odd/even-row shadow mirrors in
+ * nec_write_recon) were the recon stage's largest scalar block left
+ * (the r17 S4 profile: nec_write_recon 3.0s self + the intra fold's
+ * share of reconstruct's 1.7s self, ~12% of the v10 thread budget).
+ * Every op is integer and SIMD-exact:
+ *   row add:  cv = clip8(pred[c] + res[c])  -- widen, add, min/max,
+ *             the same packs/packus narrowing recipe as
+ *             recon_add_tu_avx2 (bit-exact for all inputs).
+ *   exact fold: clip each of the quad's 4 samples, box-sum, then
+ *             v = (s+2)>>2 with the half-to-even demotion
+ *             (tie==2 && v odd -> v--): all bitwise on epi32; v in
+ *             [0,255] makes packus safe, s-4v in [-2,2] makes the
+ *             signed packs safe.
+ * Flipped transforms (FLIPADST) and sub-width tails keep the scalar
+ * path -- the flip mirrors are shuffles the rare path should pay
+ * for, and the tails are <=3 lanes. BRAN_NO_AVX2FOLD=1 pins every
+ * twin off (the gates' hash A/B). */
+__attribute__((target("avx2")))
+static void nec_row_sp_avx2(uint8_t *dst, uint8_t *dst2,
+                            const uint8_t *prow, const int32_t *rrow,
+                            int n) {
+    const __m256i HI = _mm256_set1_epi32(255);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        __m256i p = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)(prow + j)));
+        __m256i r = _mm256_loadu_si256((const __m256i *)(rrow + j));
+        __m256i v = _mm256_add_epi32(p, r);
+        v = _mm256_min_epi32(_mm256_max_epi32(v, _mm256_setzero_si256()),
+                             HI);
+        __m256i v16 = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(v, v), 0xD8);
+        __m256i v8 = _mm256_packus_epi16(v16, v16);
+        _mm_storel_epi64((__m128i *)(dst + j),
+                         _mm256_castsi256_si128(v8));
+        if (dst2) _mm_storel_epi64((__m128i *)(dst2 + j),
+                                   _mm256_castsi256_si128(v8));
+    }
+    for (; j < n; j++) {
+        int v = prow[j] + rrow[j];
+        dst[j] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        if (dst2) dst2[j] = dst[j];
+    }
+}
+/* same, pred row = int16 pred_buf samples (the intra path) */
+__attribute__((target("avx2")))
+static void nec_row_pb_avx2(uint8_t *dst, uint8_t *dst2,
+                            const int16_t *prow, const int32_t *rrow,
+                            int n) {
+    const __m256i HI = _mm256_set1_epi32(255);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        __m256i p = _mm256_cvtepi16_epi32(
+            _mm_loadu_si128((const __m128i *)(prow + j)));
+        __m256i r = _mm256_loadu_si256((const __m256i *)(rrow + j));
+        __m256i v = _mm256_add_epi32(p, r);
+        v = _mm256_min_epi32(_mm256_max_epi32(v, _mm256_setzero_si256()),
+                             HI);
+        __m256i v16 = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(v, v), 0xD8);
+        __m256i v8 = _mm256_packus_epi16(v16, v16);
+        _mm_storel_epi64((__m128i *)(dst + j),
+                         _mm256_castsi256_si128(v8));
+        if (dst2) _mm_storel_epi64((__m128i *)(dst2 + j),
+                                   _mm256_castsi256_si128(v8));
+    }
+    for (; j < n; j++) {
+        int v = prow[j] + rrow[j];
+        dst[j] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        if (dst2) dst2[j] = dst[j];
+    }
+}
+/* the exact fold, pred rows = uint8 (the inter v3/v10 MC scratch).
+ * cells = w>>1 output cells; writes out[0..cells) and, when rq !=
+ * NULL, the int8 residue row rq[0..cells). */
+__attribute__((target("avx2")))
+static void nec_fold_sp_avx2(uint8_t *out, const uint8_t *p0,
+                             const uint8_t *p1, const int32_t *r0,
+                             const int32_t *r1, int cells, int8_t *rq) {
+    const __m256i HI = _mm256_set1_epi32(255);
+    const __m256i TWO = _mm256_set1_epi32(2);
+    const __m256i THREE = _mm256_set1_epi32(3);
+    const __m256i PERM = _mm256_setr_epi32(0, 1, 4, 5, 6, 7, 6, 7);
+    int j = 0;
+    for (; j + 4 <= cells; j += 4) {
+        __m256i a = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)(p0 + 2 * j)));
+        __m256i b = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)(p1 + 2 * j)));
+        __m256i ra = _mm256_loadu_si256((const __m256i *)(r0 + 2 * j));
+        __m256i rb = _mm256_loadu_si256((const __m256i *)(r1 + 2 * j));
+        a = _mm256_min_epi32(
+            _mm256_max_epi32(_mm256_add_epi32(a, ra),
+                             _mm256_setzero_si256()), HI);
+        b = _mm256_min_epi32(
+            _mm256_max_epi32(_mm256_add_epi32(b, rb),
+                             _mm256_setzero_si256()), HI);
+        /* per-cell sums: hadd pairs the quad columns, PERM gathers
+         * the 4 cell sums into lanes 0..3 */
+        __m256i s = _mm256_permutevar8x32_epi32(
+            _mm256_hadd_epi32(_mm256_add_epi32(a, b),
+                              _mm256_add_epi32(a, b)), PERM);
+        __m256i v = _mm256_srai_epi32(_mm256_add_epi32(s, TWO), 2);
+        __m256i tie = _mm256_cmpeq_epi32(
+            _mm256_and_si256(s, THREE), TWO);
+        __m256i fix = _mm256_and_si256(tie, _mm256_and_si256(
+            v, _mm256_set1_epi32(1)));
+        v = _mm256_sub_epi32(v, fix);
+        __m256i v16 = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(v, v), 0xD8);
+        *(uint32_t *)(out + j) = (uint32_t)_mm_cvtsi128_si32(
+            _mm256_castsi256_si128(
+                _mm256_packus_epi16(v16, v16)));
+        if (rq) {
+            __m256i res = _mm256_sub_epi32(
+                s, _mm256_slli_epi32(v, 2));
+            __m256i r16 = _mm256_permute4x64_epi64(
+                _mm256_packs_epi32(res, res), 0xD8);
+            *(int32_t *)(rq + j) = _mm_cvtsi128_si32(
+                _mm256_castsi256_si128(
+                    _mm256_packs_epi16(r16, r16)));
+        }
+    }
+    for (; j < cells; j++) {
+        int dX0 = 2 * j, dX1 = 2 * j + 1;
+        int a = p0[dX0] + r0[dX0];
+        int b = p0[dX1] + r0[dX1];
+        int c = p1[dX0] + r1[dX0];
+        int e = p1[dX1] + r1[dX1];
+        a = a < 0 ? 0 : (a > 255 ? 255 : a);
+        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+        c = c < 0 ? 0 : (c > 255 ? 255 : c);
+        e = e < 0 ? 0 : (e > 255 ? 255 : e);
+        int s2 = a + b + c + e;
+        int v = (s2 + 2) >> 2;
+        if ((s2 & 3) == 2 && (v & 1)) v--;
+        out[j] = (uint8_t)v;
+        if (rq) rq[j] = (int8_t)(s2 - 4 * v);
+    }
+}
+/* the exact fold, pred rows = int16 pred_buf (the intra path) */
+__attribute__((target("avx2")))
+static void nec_fold_pb_avx2(uint8_t *out, const int16_t *p0,
+                             const int16_t *p1, const int32_t *r0,
+                             const int32_t *r1, int cells, int8_t *rq) {
+    const __m256i HI = _mm256_set1_epi32(255);
+    const __m256i TWO = _mm256_set1_epi32(2);
+    const __m256i THREE = _mm256_set1_epi32(3);
+    const __m256i PERM = _mm256_setr_epi32(0, 1, 4, 5, 6, 7, 6, 7);
+    int j = 0;
+    for (; j + 4 <= cells; j += 4) {
+        __m256i a = _mm256_cvtepi16_epi32(
+            _mm_loadu_si128((const __m128i *)(p0 + 2 * j)));
+        __m256i b = _mm256_cvtepi16_epi32(
+            _mm_loadu_si128((const __m128i *)(p1 + 2 * j)));
+        __m256i ra = _mm256_loadu_si256((const __m256i *)(r0 + 2 * j));
+        __m256i rb = _mm256_loadu_si256((const __m256i *)(r1 + 2 * j));
+        a = _mm256_min_epi32(
+            _mm256_max_epi32(_mm256_add_epi32(a, ra),
+                             _mm256_setzero_si256()), HI);
+        b = _mm256_min_epi32(
+            _mm256_max_epi32(_mm256_add_epi32(b, rb),
+                             _mm256_setzero_si256()), HI);
+        __m256i s = _mm256_permutevar8x32_epi32(
+            _mm256_hadd_epi32(_mm256_add_epi32(a, b),
+                              _mm256_add_epi32(a, b)), PERM);
+        __m256i v = _mm256_srai_epi32(_mm256_add_epi32(s, TWO), 2);
+        __m256i tie = _mm256_cmpeq_epi32(
+            _mm256_and_si256(s, THREE), TWO);
+        __m256i fix = _mm256_and_si256(tie, _mm256_and_si256(
+            v, _mm256_set1_epi32(1)));
+        v = _mm256_sub_epi32(v, fix);
+        __m256i v16 = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(v, v), 0xD8);
+        *(uint32_t *)(out + j) = (uint32_t)_mm_cvtsi128_si32(
+            _mm256_castsi256_si128(
+                _mm256_packus_epi16(v16, v16)));
+        if (rq) {
+            __m256i res = _mm256_sub_epi32(
+                s, _mm256_slli_epi32(v, 2));
+            __m256i r16 = _mm256_permute4x64_epi64(
+                _mm256_packs_epi32(res, res), 0xD8);
+            *(int32_t *)(rq + j) = _mm_cvtsi128_si32(
+                _mm256_castsi256_si128(
+                    _mm256_packs_epi16(r16, r16)));
+        }
+    }
+    for (; j < cells; j++) {
+        int dX0 = 2 * j, dX1 = 2 * j + 1;
+        int a = p0[dX0] + r0[dX0];
+        int b = p0[dX1] + r0[dX1];
+        int c = p1[dX0] + r1[dX0];
+        int e = p1[dX1] + r1[dX1];
+        a = a < 0 ? 0 : (a > 255 ? 255 : a);
+        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+        c = c < 0 ? 0 : (c > 255 ? 255 : c);
+        e = e < 0 ? 0 : (e > 255 ? 255 : e);
+        int s2 = a + b + c + e;
+        int v = (s2 + 2) >> 2;
+        if ((s2 & 3) == 2 && (v & 1)) v--;
+        out[j] = (uint8_t)v;
+        if (rq) rq[j] = (int8_t)(s2 - 4 * v);
     }
 }
 
@@ -1351,11 +1583,15 @@ static void read_motion_mode(av1_tile_t *t, int isCompound) {
         /* is_scaled (5.11.27) */
         int scaled = 0;
         {
+            /* DFD: both sides of the ratio are pixel-domain (the ref
+             * metadata is stored >>fit_sh at the wrapup; the current
+             * frame's side must shift with it or every ref reads as
+             * "scaled 2:1" while armed). */
             int refIdx = d->fr.ref_frame_idx[t->RefFrame[0] - AV1_LAST_FRAME];
-            int xScale = ((d->ref_upscaled_w[refIdx] << 14) + (d->fr.frame_width / 2))
-                         / d->fr.frame_width;
-            int yScale = ((d->ref_h[refIdx] << 14) + (d->fr.frame_height / 2))
-                         / d->fr.frame_height;
+            int fw = d->fr.frame_width >> d->fit_sh;
+            int fh = d->fr.frame_height >> d->fit_sh;
+            int xScale = ((d->ref_upscaled_w[refIdx] << 14) + (fw / 2)) / fw;
+            int yScale = ((d->ref_h[refIdx] << 14) + (fh / 2)) / fh;
             scaled = (xScale != (1 << 14)) || (yScale != (1 << 14));
         }
         if (scaled) {
@@ -2862,8 +3098,12 @@ static int coeffs(av1_tile_t *t, int plane, int startX, int startY, int txSz) {
                 /* coefficient-loop watchdog (the eob can be
                  * garbage on a desynced stream; per-64 check is free).
                  * Bail through the exact golomb-error exit: release,
-                 * zero invariant, tile error. */
-                if ((c & 63) == 63 && av1_progress_dead()) {
+                 * zero invariant, tile error.  (r25: + the unit's
+                 * ABSOLUTE deadline -- a partial wedge keeps the
+                 * global progress clock alive; the wall-clock leg
+                 * cannot be kept alive.) */
+                if ((c & 63) == 63 &&
+                    (av1_progress_dead() || av1_tile_unit_dead(t))) {
                     t->error = 1;
                     t->d->err = 1;
                     coeffs_release(t, txSz, eob);
@@ -3262,6 +3502,398 @@ static void coeffs_release(av1_tile_t *t, int txSz, int eob) {
 /* ------------------------------------------------------------------ */
 /* Reconstruct (7.12.3)                                                */
 /* ------------------------------------------------------------------ */
+/* DFD exact-edge cache -- the recon-side cache writes (the v1.0.6
+ * bleed round; the design lives in the ec_row field block in
+ * av1_tile.h and the ec_shadow/ec_colsh field blocks in
+ * av1_internal.h).
+ *
+ * Three write sites keep the cache exact for every decode path:
+ *   1. THIS one (reconstruct): pred + residual, once each non-skip
+ *      TU completes. Intra TUs read the TU's native-dims prediction
+ *      (pred_buf, still live in av1_pred.c's TLS for this TU) plus
+ *      this TU's Residual; inter TUs have no native recon under
+ *      DFD, so the just-folded plane value is replicated to the
+ *      two native rows/cols of its quad.
+ *   2. av1_pred.c's fold-store (skip / eob-0 intra TUs: pred only).
+ *   3. av1_inter.c's predict_inter tail (inter pred before any
+ *      residual; overwritten here when the residual exists).
+ * COVERAGE (round 13 -- THE STRIP-WRITE REDUCTION, take 2): every
+ * TU writes the odd native rows <r % 4 == 3> of its footprint
+ * (one per 4 native rows) and its ENTIRE right column (both
+ * parities). THE STRUCTURAL FACT that makes this the exact
+ * minimal set: every reader of ec_shadow reads at native row
+ * 2y-1 where 2y is the READER's top row -- and every TU top is
+ * 4-aligned (the TX grid steps by 4), so every read lands on a
+ * row == 3 (mod 4). The round-12 posture (ALL odd rows) paid
+ * ~9-12ms/frame for coverage the reads never touch; the round-12
+ * bottom-row-only attempt (this round's take 1, reproduced its
+ * 4.3-MAD keyframe regression to the byte) broke on the reads
+ * whose owning block is TALLER than the reader's distance to it:
+ * the CORNER (2y-1, 2x-1) and the above-right reach beyond the
+ * reader's span sit on INTERIOR rows of the above-left /
+ * upper-right blocks (forensics: the first divergent TU
+ * (864,24,16x16) read the corner at (23,863) -- the 128 alloc
+ * fill instead of the true 17; its owner spans across the
+ * reader's boundary). Rows == 3 (mod 4) covers every read BY
+ * CONSTRUCTION (the reader's row is in the set), at half the
+ * full-coverage write count. The left-col gather reads down the
+ * odd column 2x-1 over BOTH parities of row, so the right-column
+ * store stays full-height. Direct-mapped, one owner per (row,
+ * col): order-independent, band-parallel safe. Raster order
+ * guarantees every read is preceded by its owner's write. */
+static void nec_write_recon(av1_tile_t *t, int plane, int x, int y,
+                            int w, int h, int flipUD, int flipLR) {
+    av1dec_t *d = t->d;
+    if (!av1_pfit(d, plane) || !d->ec_colsh[plane] || !d->ec_shadow[plane])
+        return;   /* round-12: per-plane gate -- the v6/v7 chroma is
+         * native geometry and must keep the native plane as its edge
+         * source (the shadow machinery is the folded-plane design) */
+    /* Edge TUs legally extend past the frame; the caches only cover
+     * the real plane dims (see av1_pred_ec_strips for the argument). */
+    int subXN = plane ? d->seq.subsampling_x : 0;
+    int subYN = plane ? d->seq.subsampling_y : 0;
+    int pw = (d->mi.mi_cols * AV1_MI_SIZE) >> subXN;
+    int ph = (d->mi.mi_rows * AV1_MI_SIZE) >> subYN;
+    if (t->is_inter) {
+        /* DFD v3 (the inter-bleed final round): the inter TU's TRUE
+         * native samples -- the live v3 native-geometry pred (this
+         * block's MC/blend output, bit-identical to the native lane)
+         * plus this TU's Residual with the full flip mirror -- so
+         * the quad-phase maps (and thus the native reference slot
+         * rebuilt from them at the refresh) are EXACT for inter
+         * regions too. The old lane (the fold-replicate below) is
+         * the BRAN_DFDV2 fallback.
+         * DFD v10 (the fifteenth round): the LUMA takes the same
+         * exact-native path (the v10 inter MC runs the native
+         * kernels into the same scratch) PLUS the EXACT FOLD: the
+         * native recon samples are in hand here, so the fit cell is
+         * written as fold(native recon) DIRECTLY (round-half-even of
+         * the clipped box sum) with the ec_qres residue -- replacing
+         * both the pred tail's provisional fold(pred) and the
+         * historical fold-add decomposition (fold(pred)+fold(res)
+         * != fold(pred+res) under the tie; the v3 lane carried that
+         * +-0.5-level error). The inter recon is thereby the EXACT
+         * fold of the native recon and the CfL walk reads true box
+         * sums on every frame. */
+        if (d->dfd_v3 || (d->dfd_v10 && plane == 0)) {
+            int bx, by, bw, bh;
+            const uint8_t *sp =
+                av1_inter_v3_pred(plane, &bx, &by, &bw, &bh);
+            if (sp && x >= bx && y >= by && x + w <= bx + bw &&
+                y + h <= by + bh) {
+                const int32_t *res = t->Residual;
+                int sx = x - bx, sy = y - by;
+                if (d->dfd_v10 && plane == 0) {
+                    /* THE EXACT INTER FOLD (v10): same per-sample
+                     * clip + box sum + half-to-even + residue as the
+                     * exact INTRA fold above; the residual's flip
+                     * mirror follows the same mapping. */
+                    uint8_t *fb = d->cur[0];
+                    int fstride = d->y_stride;
+                    int xh = x >> 1, yh = y >> 1;
+                    int8_t *rqp = d->ec_qres
+                        ? d->ec_qres + (size_t)yh * d->ec_qres_stride
+                          + xh
+                        : NULL;
+                    int use_avx2 = !flipUD && !flipLR
+                        && (w >> 1) >= 4 && fold_have_avx2();
+                    for (int i = 0; i < (h >> 1); i++) {
+                        uint8_t *rp =
+                            fb + (size_t)(yh + i) * fstride + xh;
+                        int8_t *rq2 = rqp
+                            ? rqp + (size_t)i * d->ec_qres_stride : NULL;
+                        const uint8_t *p0 =
+                            sp + (size_t)(sy + 2 * i) * bw + sx;
+                        const uint8_t *p1 = p0 + bw;
+                        const int32_t *r0 =
+                            res + (size_t)(flipUD ? (h - 1 - 2 * i)
+                                                  : 2 * i) * w;
+                        const int32_t *r1 =
+                            res + (size_t)(flipUD ? (h - 2 - 2 * i)
+                                                  : 2 * i + 1) * w;
+                        if (use_avx2) {
+                            nec_fold_sp_avx2(rp, p0, p1, r0, r1,
+                                             w >> 1, rq2);
+                            continue;
+                        }
+                        for (int j = 0; j < (w >> 1); j++) {
+                            int dX0 = 2 * j, dX1 = 2 * j + 1;
+                            int c0 = flipLR ? (w - 1 - dX0) : dX0;
+                            int c1 = flipLR ? (w - 1 - dX1) : dX1;
+                            int a = p0[dX0] + r0[c0];
+                            int b = p0[dX1] + r0[c1];
+                            int c = p1[dX0] + r1[c0];
+                            int e = p1[dX1] + r1[c1];
+                            a = a < 0 ? 0 : (a > 255 ? 255 : a);
+                            b = b < 0 ? 0 : (b > 255 ? 255 : b);
+                            c = c < 0 ? 0 : (c > 255 ? 255 : c);
+                            e = e < 0 ? 0 : (e > 255 ? 255 : e);
+                            int s2 = a + b + c + e;
+                            int v = (s2 + 2) >> 2;
+                            if ((s2 & 3) == 2 && (v & 1)) v--;
+                            rp[j] = (uint8_t)v;
+                            if (rq2) rq2[j] = (int8_t)(s2 - 4 * v);
+                        }
+                    }
+                }
+                int ds3 = 0;
+                uint8_t *dsBase = NULL;
+                if (av1_v3ds_live(d)) {
+                    ds3 = plane ? d->v3_dstride / 2 : d->v3_dstride;
+                    dsBase = d->v3_dslot[plane];
+                }
+                /* every odd native row (the direct-slot mirror) */
+                int row_sp_vec = !flipUD && !flipLR
+                    && fold_have_avx2();
+                for (int r = 1; r < h; r += 2) {
+                    if (y + r >= ph) break;
+                    uint8_t *rowc = d->ec_shadow[plane]
+                        + (size_t)((y + r) >> 1) * d->ec_sstride[plane];
+                    uint8_t *drow = dsBase
+                        ? dsBase + (size_t)(y + r) * ds3 + x : NULL;
+                    const uint8_t *prow = sp + (size_t)(sy + r) * bw + sx;
+                    const int32_t *rrow =
+                        res + (size_t)(flipUD ? (h - 1 - r) : r) * w;
+                    if (row_sp_vec) {
+                        int n = w;
+                        if (x + n > pw) n = pw - x;
+                        if (n > 0) nec_row_sp_avx2(rowc + x, drow,
+                                                  prow, rrow, n);
+                        continue;
+                    }
+                    for (int c = 0; c < w && x + c < pw; c++) {
+                        int cc = flipLR ? (w - 1 - c) : c;
+                        int v = prow[c] + rrow[cc];
+                        uint8_t cv = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                        rowc[x + c] = cv;
+                        if (drow) drow[c] = cv;
+                    }
+                }
+                if (x + w - 1 < pw) {
+                    uint8_t *colp = d->ec_colsh[plane] +
+                        (size_t)((x + w - 1) >> 1);
+                    int cc0 = flipLR ? 0 : (w - 1);
+                    const int32_t *rcol = res + cc0;
+                    for (int r = 0; r < h && y + r < ph; r++) {
+                        int rr = flipUD ? (h - 1 - r) : r;
+                        int pv = sp[(size_t)(sy + r) * bw + sx + (w - 1)];
+                        int rv = rcol[(size_t)rr * w];
+                        int v = pv + rv;
+                        colp[(size_t)(y + r) * d->ec_csstride[plane]] =
+                            (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                    }
+                }
+                if (dsBase) {
+                    for (int r = 0; r < h; r += 2) {
+                        if (y + r >= ph) break;
+                        uint8_t *rr = dsBase + (size_t)(y + r) * ds3 + x;
+                        const uint8_t *prow =
+                            sp + (size_t)(sy + r) * bw + sx;
+                        const int32_t *rrow =
+                            res + (size_t)(flipUD ? (h - 1 - r) : r) * w;
+                        if (row_sp_vec) {
+                            int n = w;
+                            if (x + n > pw) n = pw - x;
+                            if (n > 0) nec_row_sp_avx2(rr, NULL,
+                                                      prow, rrow, n);
+                            continue;
+                        }
+                        for (int c = 0; c < w && x + c < pw; c++) {
+                            int cc = flipLR ? (w - 1 - c) : c;
+                            int v = prow[c] + rrow[cc];
+                            rr[c] =
+                                (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                        }
+                    }
+                } else if (d->ec_row2[plane]) {
+                    for (int r = 0; r < h; r += 2) {
+                        if (y + r >= ph) break;
+                        uint8_t *rr = d->ec_row2[plane] +
+                            (size_t)((y + r) >> 1) * d->ec_r2stride[plane];
+                        const uint8_t *prow =
+                            sp + (size_t)(sy + r) * bw + sx;
+                        const int32_t *rrow =
+                            res + (size_t)(flipUD ? (h - 1 - r) : r) * w;
+                        if (row_sp_vec) {
+                            int n = w;
+                            if (x + n > pw) n = pw - x;
+                            if (n > 0) nec_row_sp_avx2(rr + x, NULL,
+                                                      prow, rrow, n);
+                            continue;
+                        }
+                        for (int c = 0; c < w && x + c < pw; c++) {
+                            int cc = flipLR ? (w - 1 - c) : c;
+                            int v = prow[c] + rrow[cc];
+                            rr[x + c] =
+                                (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        /* the fold-add has already written the TU's half plane
+         * (geometric positions -- the flip is baked in), so every
+         * folded sample IS the recon; replicate each to the two
+         * native rows/cols of its quad. ROUND-13 STRIP-WRITE
+         * REDUCTION: only rows <r % 4 == 3> of the native extent
+         * are written -- every ec_shadow read lands on such a row
+         * (the reader's top is 4-aligned), which the bottom-row-
+         * only attempt (reverted in-round) missed on the corner /
+         * above-right reach of taller neighbors. */
+        int stride = plane ? d->c_stride : d->y_stride;
+        const uint8_t *src = d->cur[plane];
+        int xh = x >> 1, yh = y >> 1;
+        for (int r = 3; r < h; r += 4) {
+            if (y + r >= ph) break;
+            uint8_t *rowc = d->ec_shadow[plane]
+                + (size_t)((y + r) >> 1) * d->ec_sstride[plane];
+            const uint8_t *fr =
+                src + (size_t)(yh + (r >> 1)) * stride + xh;
+            for (int j = 0; j < (w >> 1) && x + 2 * j < pw; j++) {
+                rowc[x + 2 * j] = fr[j];
+                if (x + 2 * j + 1 < pw) rowc[x + 2 * j + 1] = fr[j];
+            }
+        }
+
+        if (x + w - 1 < pw) {
+            uint8_t *colp =
+                d->ec_colsh[plane] + (size_t)((x + w - 1) >> 1);
+            const uint8_t *fc =
+                src + (size_t)yh * stride + (xh + (w >> 1) - 1);
+            for (int r = 0; r < h && y + r < ph; r++)
+                colp[(size_t)(y + r) * d->ec_csstride[plane]] =
+                    fc[(size_t)(r >> 1) * stride];
+        }
+        return;
+    }
+    /* intra: pred_buf (native dims, this TU's prediction, includes
+     * any CfL AC that av1_predict_chroma_from_luma folded in) plus
+     * this TU's Residual. THE MAPPING: the Residual array holds the
+     * RAW itx output -- for a flipped transform (FLIPADST), array
+     * row r carries the residual of PLANE row h-1-r (the fold-add
+     * compensates by mirroring the destination fit cell, which is
+     * exact for group SUMS but says nothing per-sample). The single
+     * native sample at TU-relative (dX, dY) therefore reads
+     * Residual[(flipUD ? h-1-dY : dY)*w + (flipLR ? w-1-dX : dX)]
+     * -- the PLAIN FULL MIRROR. The old group-index mirror
+     * (rr = 2*(hh-1-gr)+gd) kept the within-group parity bit
+     * unmirrored, reading the ADJACENT row/col's residual for every
+     * flipped TU: at ringing edges that adjacent sample differs by
+     * tens of levels, seeding flat-DC cache patches that the causal
+     * intra chain amplified into the field's bleed. */
+    int16_t *pb = av1_pred_buf();
+    const int32_t *res = t->Residual;
+    /* ROUND-13 STRIP-WRITE REDUCTION (take 2): the odd native rows
+     * <r % 4 == 3> -- every ec_shadow read lands on such a row (the
+     * reader's top row is 4-aligned), covering the corner and the
+     * above-right reach that the bottom-row-only attempt missed on
+     * taller neighbors (their interior rows own the reader's
+     * boundary row). The right column below stays full-height (the
+     * below-left reach reads down it, both parities). */
+    int ds3 = plane ? 0 : 0;
+    uint8_t *dsBase = NULL;
+    if (av1_v3ds_live(d)) {
+        ds3 = plane ? d->v3_dstride / 2 : d->v3_dstride;
+        dsBase = d->v3_dslot[plane];
+    }
+    /* ROUND-15 (the v10 lesson): the r%4==3 reduction serves ONLY
+     * the intra edge gathers (every read lands on such a row). The
+     * REBUILD lanes (v3 / v10) read EVERY odd native row at the
+     * slot refresh (dfdv3/dfdv10_slot_store) -- under them the
+     * shadow writes must cover ALL odd rows or the rebuilt native
+     * reference carries stale rows (the first v10 cut's 23-80 MAD
+     * luma corruption, 3 of every 4 odd rows reading the 128 fill
+     * or the previous frame's strips). */
+    int rfull = d->dfd_v3 || d->dfd_v10;
+    int row_pb_vec = !flipUD && !flipLR && fold_have_avx2();
+    for (int r = rfull ? 1 : 3; r < h; r += rfull ? 2 : 4) {
+        if (y + r >= ph) break;
+        uint8_t *rowc = d->ec_shadow[plane]
+            + (size_t)((y + r) >> 1) * d->ec_sstride[plane];
+        uint8_t *drow = dsBase
+            ? dsBase + (size_t)(y + r) * ds3 + x : NULL;
+        const int16_t *prow = pb + (size_t)r * w;
+        const int32_t *rrow =
+            res + (size_t)(flipUD ? (h - 1 - r) : r) * w;
+        if (row_pb_vec) {
+            int n = w;
+            if (x + n > pw) n = pw - x;
+            if (n > 0) nec_row_pb_avx2(rowc + x, drow, prow, rrow, n);
+            continue;
+        }
+        for (int dX = 0; dX < w && x + dX < pw; dX++) {
+            int cc = flipLR ? (w - 1 - dX) : dX;
+            int v = prow[dX] + rrow[cc];
+            uint8_t cv = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            rowc[x + dX] = cv;
+            if (drow) drow[dX] = cv;
+        }
+    }
+    /* the full right column, both parities (the left-col reads) */
+    if (x + w - 1 < pw) {
+        uint8_t *colp = d->ec_colsh[plane] + (size_t)((x + w - 1) >> 1);
+        int cc0 = flipLR ? 0 : (w - 1);
+        const int32_t *rcol = res + cc0;
+        for (int r = 0; r < h && y + r < ph; r++) {
+            int rr = flipUD ? (h - 1 - r) : r;
+            int pv = pb[(size_t)r * w + (w - 1)];
+            int rv = rcol[(size_t)rr * w];
+            int v = pv + rv;
+            colp[(size_t)(y + r) * d->ec_csstride[plane]] =
+                (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+    }
+    /* DFD v3: the even rows -- DIRECT into the live slot when the
+     * single-slot mode is armed, else the even-row plane. ROUND-13:
+     * the even-row plane's writes are now dfd_v3-gated (mirroring
+     * av1_pred.c's strips fix): nothing on the v2/v6/v7 pins reads
+     * ec_row2 (the sole reader is dfdv3_slot_store, the v3 quad-
+     * phase rebuild), so the writes were pure dead work there. */
+    if (dsBase) {
+        for (int r = 0; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rr = dsBase + (size_t)(y + r) * ds3 + x;
+            const int16_t *prow = pb + (size_t)r * w;
+            const int32_t *rrow =
+                res + (size_t)(flipUD ? (h - 1 - r) : r) * w;
+            if (row_pb_vec) {
+                int n = w;
+                if (x + n > pw) n = pw - x;
+                if (n > 0) nec_row_pb_avx2(rr, NULL, prow, rrow, n);
+                continue;
+            }
+            for (int c = 0; c < w && x + c < pw; c++) {
+                int cc = flipLR ? (w - 1 - c) : c;
+                int v = prow[c] + rrow[cc];
+                rr[c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+        }
+    } else if ((d->dfd_v3 || d->dfd_v10) && d->ec_row2[plane]) {
+        /* DFD v10: the intra TUs' even rows feed the same rebuild
+         * (the v10 slot store reads ec_row2 exactly as the v3 one) */
+        for (int r = 0; r < h; r += 2) {
+            if (y + r >= ph) break;
+            uint8_t *rr = d->ec_row2[plane] +
+                (size_t)((y + r) >> 1) * d->ec_r2stride[plane];
+            const int16_t *prow = pb + (size_t)r * w;
+            const int32_t *rrow =
+                res + (size_t)(flipUD ? (h - 1 - r) : r) * w;
+            if (row_pb_vec) {
+                int n = w;
+                if (x + n > pw) n = pw - x;
+                if (n > 0) nec_row_pb_avx2(rr + x, NULL, prow, rrow, n);
+                continue;
+            }
+            for (int c = 0; c < w && x + c < pw; c++) {
+                int cc = flipLR ? (w - 1 - c) : c;
+                int v = prow[c] + rrow[cc];
+                rr[x + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+        }
+    }
+}
+
 static void reconstruct(av1_tile_t *t, int plane, int x, int y, int txSz) {
     av1dec_t *d = t->d;
     int log2w = av1_tx_width_log2[txSz];
@@ -3630,8 +4262,20 @@ static void reconstruct(av1_tile_t *t, int plane, int x, int y, int txSz) {
     }
 #endif
 #ifdef AV1_PRED_DUMP
-    if (getenv("AV1_DBG_TU2") &&
-        plane == 0 && x < 640 && y < 128) {
+    if (getenv("AV1_DBG_TU2")) {
+        /* env-windowed (round 12 forensics): AV1_DBG_TU2_X/Y/W/H bound
+         * the dump (native coords); unset = the old top-left window. */
+        static _Thread_local int wx0 = -1, wy0 = -1, ww = 640, wh = 128;
+        if (wx0 < 0) {
+            const char *e;
+            wx0 = 0; wy0 = 0;
+            if ((e = getenv("AV1_DBG_TU2_X"))) wx0 = atoi(e);
+            if ((e = getenv("AV1_DBG_TU2_Y"))) wy0 = atoi(e);
+            if ((e = getenv("AV1_DBG_TU2_W"))) ww = atoi(e);
+            if ((e = getenv("AV1_DBG_TU2_H"))) wh = atoi(e);
+        }
+        if (plane == 0 && x >= wx0 && y >= wy0 && x < wx0 + ww &&
+            y < wy0 + wh) {
         fprintf(stderr, "TU2 %s x=%d y=%d %dx%d ptt=%d q0=%d d0=%d d1=%d r0=%d c0=%d\n",
                 t->rlog ? "TASK" : "INLINE", x, y, w, h, t->PlaneTxType,
                 (int)t->Quant[0], (int)t->Dequant[0], (int)t->Dequant[1],
@@ -3643,9 +4287,215 @@ static void reconstruct(av1_tile_t *t, int plane, int x, int y, int txSz) {
             _hr ^= (unsigned)t->Residual[_i]; _hr *= 1099511628211ULL;
         }
         fprintf(stderr, " dqh=%016llx rh=%016llx\n", _hd, _hr);
+        }
+    }
+#endif
+#ifdef AV1_PRED_DUMP
+    {   /* round-12 quiet TU collector: in-memory per-TU hashes, dumped
+         * once at destroy (no hot-path I/O -- the fprintf forensics
+         * perturbed the very scheduling under investigation). Env:
+         * AV1_QUIET_TULOG (1 = collect luma TUs of frame 1). */
+        static int qt_on = -1;
+        if (qt_on < 0) qt_on = getenv("AV1_QUIET_TULOG") ? 1 : 0;
+        if (qt_on && plane == 0 && d->frame_counter == 1) {
+            extern void av1_qt_log(int x, int y, int w, int h,
+                                   unsigned long long rh,
+                                   unsigned long long ph);
+            unsigned long long ph = 1469598103934665603ULL;
+            const int16_t *pb2 = av1_pred_buf();
+            for (int i = 0; i < w * h; i++) {
+                ph ^= (unsigned)(int16_t)pb2[i]; ph *= 1099511628211ULL;
+            }
+            unsigned long long rh2 = 1469598103934665603ULL;
+            for (int i = 0; i < w * h; i++) {
+                rh2 ^= (unsigned)t->Residual[i];
+                rh2 *= 1099511628211ULL;
+            }
+            av1_qt_log(x, y, w, h, rh2, ph);
+        }
     }
 #endif
     AV1_PROF_ENTER(AV1_PROF_ADD);
+    if (av1_pfit(d, plane)) {
+        /* DFD fold-add: the TU's full-res residual folds 2x2 (with
+         * ROUND-HALF-TO-EVEN rounding) into the half-res plane. TX
+         * grids are >=4-aligned in both axes, so every 2x2 fold group
+         * lies inside this TU. The fold is exact linear math
+         * (fold(a+b) == fold(a)+fold(b)), so flipUD/flipLR only mirror
+         * WHICH half-cell a residual group lands in -- the folded value
+         * is the same sum either way.
+         *
+         * THE ROUNDING (the v1.0.6 bleed round): the old (+2)>>2
+         * round-half-up carries a +0.125 MEAN DC bias per fold op on
+         * mod-4-uniform residual sums -- and the DFD lane CHAINS the
+         * bias: through the intra edge chain within every keyframe
+         * (+0.11 per causal block-row: the measured keyframe U error
+         * climbed 0 -> +15 top-to-bottom) and through the reference
+         * frames across the GOP (+0.03/frame: the simulated +0.125/op
+         * drift on sparse inter residuals). The accumulated wash --
+         * measured +12.5 U / +6.5 V DC bias with the chroma GAIN
+         * contracted to 0.75-0.93 -- is the field's "color bleeding
+         * with 4K on a 1080p monitor". Round-half-to-even breaks the
+         * tie toward the even quotient, making the per-op bias ZERO
+         * (simulated 200-generation drift: +5.97 -> -0.13) and keeping
+         * every deterministic bit-exactness contract: the AVX2 twin
+         * below mirrors the adjustment exactly, so BRAN_NO_AVX2FOLD
+         * hash A/B still holds; the native lane never enters this
+         * branch (fit_sh == 0).
+         * DFD SPEED ROUND: the no-flip case runs the AVX2 twin
+         * (16 int32 per iteration, bit-exact by construction -- the
+         * gates hash-compare against BRAN_NO_AVX2FOLD=1); flips keep
+         * the scalar loop (the mirror-charged destination cannot be
+         * vectorized without per-group reversal). */
+        int hw = w >> 1, hh = h >> 1;
+        int xh = x >> 1, yh = y >> 1;
+        /* DFD v8 (the twelfth round -- THE REAL DISPLAYFIT): INTRA
+         * TUs fold the CLIPPED NATIVE RECON, not fold(pred)+fold(res).
+         * The twelfth-round forensics (frame 0, zero references,
+         * edges 0/36570 mismatches + residuals 0/502 hash
+         * mismatches vs the native pre-LF reference) isolated the
+         * folded lane's whole luma deviation to the FOLD
+         * COMPOSITION: the old path stored fold(pred) then added
+         * fold(res), but the native lane clips PER SAMPLE before
+         * its emit fold -- and clip and fold do NOT commute when
+         * the residual swings within a 2x2 quad (sharp-edge quads:
+         * fold collapses a +/-100 swing to ~0 while the native
+         * clip-then-fold keeps the extremes; measured seeds -11..-27
+         * at the keyframe's detailed regions, ~18 MAD plane wash).
+         * That luma wash is exactly what the CHROMA CfL walk reads
+         * (av1_predict_chroma_from_luma's co-site identity: the fit
+         * sample IS the CfL luma input), injecting the error the
+         * chroma reference chain compounds into the deep-GOP drift
+         * (slope +0.134, U 2.67->11.16) the eleventh round gated.
+         * THE FIX: for !is_inter TUs pred_buf still holds the
+         * NATIVE-dims prediction (every intra kernel clips its
+         * output to [0,255]; predict_palette fills the same buffer
+         * with its uint8 colors; the RT path predicts and
+         * reconstructs in the same loop iteration), so the exact
+         * native recon per sample is
+         *    clip8(pred_buf[dY][dX] +
+         *          Residual[flipUD? h-1-dY : dY][flipLR? w-1-dX : dX])
+         * (the same mapping nec_write_recon uses for the exact-edge
+         * shadows); folding THE CLIPPED SAMPLES with the emit fold's
+         * round-half-even kernel makes the fit cell BYTE-IDENTICAL
+         * to fold(native recon) -- the v4 lane's own emit value --
+         * for every intra/palette TU, so the CfL input at intra-luma
+         * footprints is exact BY CONSTRUCTION and the keyframe
+         * chroma chain cannot drift. Skip/eob-0 TUs never reach
+         * reconstruct: their fold-store(pred) is already exact
+         * (pred in [0,255]; fold of in-range values is in-range).
+         * INTER TUs keep the old fold-add (the folded-MC
+         * approximation tier -- achromatic, and the accepted
+         * DisplayFit work reduction). */
+        if (d->fit_sh && d->dfd_v10 && plane == 0 && t->is_inter) {
+            /* DFD v10 (the fifteenth round): the inter LUMA recon is
+             * nec_write_recon's EXACT fold (the native scratch + this
+             * Residual, clipped per sample, boxed and folded once
+             * with the ec_qres residue). The fold-add below must NOT
+             * run: it would decompose the fold (fold(pred) +
+             * fold(res) != fold(pred+res) under the half-to-even
+             * tie) on top of the pred tail's provisional value.
+             * Coverage-guarded exactly like nec's own branch: a TU
+             * outside the live pred (the defensive fallback) keeps
+             * the legacy fold-add path. */
+            int bx2, by2, bw2, bh2;
+            const uint8_t *sp2 =
+                av1_inter_v3_pred(plane, &bx2, &by2, &bw2, &bh2);
+            if (sp2 && x >= bx2 && y >= by2 && x + w <= bx2 + bw2 &&
+                y + h <= by2 + bh2) {
+                nec_write_recon(t, plane, x, y, w, h, flipUD, flipLR);
+                AV1_PROF_LEAVE();
+                return;
+            }
+        }
+        {
+            static _Thread_local int no_exactfold = -1;
+            if (no_exactfold < 0)
+                no_exactfold = getenv("BRAN_NO_EXACTFOLD") ? 1 : 0;
+            if (!no_exactfold && !t->is_inter) {
+            const int16_t *pb = av1_pred_buf();
+            const int32_t *res = t->Residual;
+            /* DFD v9: the residue row base -- same fit coords the
+             * value store uses (see the ec_qres field block); the
+             * exact fold's quad sum s IS the native CfL walk's box
+             * sum, so delta = s - 4*v makes the co-site walk's L
+             * bit-identical to the native lane's. */
+            int8_t *rqp = (plane == 0 && d->ec_qres)
+                ? d->ec_qres + (size_t)yh * d->ec_qres_stride + xh
+                : NULL;
+            int fold_pb_vec = !flipUD && !flipLR
+                && hw >= 4 && fold_have_avx2();
+            for (int i = 0; i < hh; i++) {
+                uint8_t *rowp = base + (size_t)(yh + i) * stride + xh;
+                int8_t *rq2 = rqp
+                    ? rqp + (size_t)i * d->ec_qres_stride : NULL;
+                const int16_t *p0 = pb + (size_t)(2 * i) * w;
+                const int16_t *p1 = p0 + w;
+                const int32_t *r0 =
+                    res + (size_t)(flipUD ? (h - 1 - 2 * i) : 2 * i) * w;
+                const int32_t *r1 =
+                    res + (size_t)(flipUD ? (h - 2 - 2 * i) : 2 * i + 1) * w;
+                if (fold_pb_vec) {
+                    nec_fold_pb_avx2(rowp, p0, p1, r0, r1, hw, rq2);
+                    continue;
+                }
+                for (int j = 0; j < hw; j++) {
+                    int dX0 = 2 * j, dX1 = 2 * j + 1;
+                    int c0 = flipLR ? (w - 1 - dX0) : dX0;
+                    int c1 = flipLR ? (w - 1 - dX1) : dX1;
+                    int a = p0[dX0] + r0[c0];
+                    int b = p0[dX1] + r0[c1];
+                    int c = p1[dX0] + r1[c0];
+                    int e = p1[dX1] + r1[c1];
+                    a = a < 0 ? 0 : (a > 255 ? 255 : a);
+                    b = b < 0 ? 0 : (b > 255 ? 255 : b);
+                    c = c < 0 ? 0 : (c > 255 ? 255 : c);
+                    e = e < 0 ? 0 : (e > 255 ? 255 : e);
+                    int s = a + b + c + e;
+                    int v = (s + 2) >> 2;
+                    if ((s & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+                    rowp[j] = (uint8_t)v;
+                    if (rq2) rq2[j] = (int8_t)(s - 4 * v);
+                }
+            }
+            nec_write_recon(t, plane, x, y, w, h, flipUD, flipLR);
+            AV1_PROF_LEAVE();
+            return;
+            }
+        }
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+        if (!flipUD && !flipLR && hw >= 8 && fold_have_avx2()) {
+            recon_fold_add_avx2(
+                base + (size_t)yh * stride + xh, stride,
+                &t->Residual[0], w, h);
+            nec_write_recon(t, plane, x, y, w, h, flipUD, flipLR);
+            AV1_PROF_LEAVE();
+            return;
+        }
+#endif
+        for (int i = 0; i < hh; i++) {
+            const int32_t *r0 = &t->Residual[(size_t)(2 * i) * w];
+            const int32_t *r1 = &t->Residual[(size_t)(2 * i + 1) * w];
+            int fi = flipUD ? (hh - 1 - i) : i;
+            uint8_t *rowp = base + (size_t)(yh + fi) * stride + xh;
+            for (int j = 0; j < hw; j++) {
+                int s = r0[2 * j] + r0[2 * j + 1]
+                      + r1[2 * j] + r1[2 * j + 1];
+                int v = (s + 2) >> 2;
+                if ((s & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+                int fj = flipLR ? (hw - 1 - j) : j;
+                int ov = rowp[fj] + v;
+                rowp[fj] = (uint8_t)av1_clip_pix8(ov);
+            }
+        }
+        nec_write_recon(t, plane, x, y, w, h, flipUD, flipLR);
+        AV1_PROF_LEAVE();
+        return;
+    }
+    /* DFD v6 note: the chroma planes reach this point (the native
+     * add below) -- av1_pfit(d,plane)==0 for chroma under v6, so the
+     * native residual add runs at the CODED chroma geometry exactly
+     * as the native lane. */
     if (!flipUD && !flipLR) {
         /* common case: no flips -- straight rows. SSE2: the per-pixel
          * clip_pix8(dst + res) is 16-bit add + unsigned saturation
@@ -3710,6 +4560,91 @@ static void reconstruct(av1_tile_t *t, int plane, int x, int y, int txSz) {
     AV1_PROF_LEAVE();
 }
 
+/* AVX2 capability probe for the DFD fold-add (twin-gated):
+ * BRAN_NO_AVX2FOLD=1 forces the scalar fold on AVX2-capable boxes
+ * (the A/B twin the gates hash-compare). */
+static int fold_have_avx2(void) {
+    static _Thread_local int cached = -1;
+    if (cached < 0) {
+        cached = __builtin_cpu_supports("avx2") ? 1 : 0;
+        if (cached && getenv && getenv("BRAN_NO_AVX2FOLD")) cached = 0;
+    }
+    return cached;
+}
+
+/* DFD SPEED ROUND -- the AVX2 twin of the 2x2 residual fold-add.
+ * 4 fold groups per iteration (8 int32 per source row pair). The
+ * per-group op sequence is the scalar fold's EXACTLY:
+ *   s = r0[2j] + r0[2j+1] + r1[2j] + r1[2j+1]
+ *   v = (s + 2) >> 2; if ((s&3)==2 && (v&1)) v--   (half-to-even)
+ *   out = clip_pix8(rowp[j] + v)
+ * (the half-to-even tie adjustment kills the chained +0.125/op DC
+ * bias -- the v1.0.6 bleed round; see the scalar fold's note. The
+ * tie/odd tests below are the two's-complement EXACT of the scalar
+ * bit tests, so negative residual sums round identically.)
+ * Lane choreography (a = r0[2j..2j+7] = 4 interleaved groups, c the
+ * r1 twin):
+ *   t = hadd_epi32(a, c)   ->  low128 [r0g0, r0g1, r1g0, r1g1],
+ *                              high128 [r0g2, r0g3, r1g2, r1g3]
+ *   perm_cross (0,2,1,3|4,6,5,7) -> [r0g0, r1g0, r0g1, r1g1|...]
+ *   hadd with itself       -> low [g0sum, g1sum, d, d],
+ *                             high [g2sum, g3sum, d, d]
+ *   perm_pack (0,1,4,5|.)  -> lanes 0..3 = the 4 group sums s
+ *   q = srai_epi32(s + 2, 2), then the half-to-even adjustment:
+ *   tie = (s&3)==2, odd = q&1, q -= tie&odd; packs_epi32 (int16
+ *   signed saturation: |fold| < 2^15 by the dequant clip bound),
+ *   cvtepu8_epi16 (dest) + add_epi16 (same documented wraparound
+ *   semantics as the native add twin), packus_epi16 (== clip_pix8),
+ *   store 4 bytes. Bit-exact with the scalar fold for every input --
+ *   the gates hash-compare the two lanes frame by frame
+ *   (BRAN_NO_AVX2FOLD). */
+__attribute__((target("avx2")))
+static void recon_fold_add_avx2(uint8_t *rowp, int stride,
+                                const int32_t *res, int w, int h) {
+    int hw = w >> 1, hh = h >> 1;
+    for (int i = 0; i < hh; i++, res += 2 * w, rowp += stride) {
+        const int32_t *r0 = res, *r1 = res + w;
+        int j = 0;
+        static const int perm_cross[8] = { 0, 2, 1, 3, 4, 6, 5, 7 };
+        static const int perm_pack[8] = { 0, 1, 4, 5, 0, 1, 4, 5 };
+        const __m256i pcross = _mm256_loadu_si256(
+            (const __m256i *)perm_cross);
+        const __m256i ppack = _mm256_loadu_si256(
+            (const __m256i *)perm_pack);
+        for (; j + 4 <= hw; j += 4) {
+            __m256i a = _mm256_loadu_si256((const __m256i *)(r0 + 2 * j));
+            __m256i c = _mm256_loadu_si256((const __m256i *)(r1 + 2 * j));
+            __m256i t = _mm256_hadd_epi32(a, c);
+            __m256i tc = _mm256_permutevar8x32_epi32(t, pcross);
+            __m256i s = _mm256_hadd_epi32(tc, tc);
+            __m256i g = _mm256_permutevar8x32_epi32(s, ppack);
+            __m256i q = _mm256_srai_epi32(
+                _mm256_add_epi32(g, _mm256_set1_epi32(2)), 2);
+            __m256i tie = _mm256_cmpeq_epi32(
+                _mm256_and_si256(g, _mm256_set1_epi32(3)),
+                _mm256_set1_epi32(2));
+            __m256i adj = _mm256_and_si256(
+                tie, _mm256_and_si256(q, _mm256_set1_epi32(1)));
+            q = _mm256_sub_epi32(q, adj);
+            __m256i f16 = _mm256_packs_epi32(q, q);
+            f16 = _mm256_permute4x64_epi64(f16, 0xD8);
+            __m256i d16 = _mm256_cvtepu8_epi16(
+                _mm_cvtsi32_si128(ld4(rowp + j)));
+            __m256i o16 = _mm256_add_epi16(d16, f16);
+            __m256i pk = _mm256_packus_epi16(o16, o16);
+            st4(rowp + j, _mm_cvtsi128_si32(
+                    _mm256_castsi256_si128(pk)));
+        }
+        for (; j < hw; j++) {
+            int s = r0[2 * j] + r0[2 * j + 1] + r1[2 * j] + r1[2 * j + 1];
+            int v = (s + 2) >> 2;
+            if ((s & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+            int ov = rowp[j] + v;
+            rowp[j] = (uint8_t)av1_clip_pix8(ov);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Palette prediction (7.11.4)                                         */
 /* ------------------------------------------------------------------ */
@@ -3738,12 +4673,72 @@ static void predict_palette(av1_tile_t *t, int plane, int startX, int startY,
     (void)subX; (void)subY;
     /* Spec 7.11.4: CurrFrame[plane][startY+i][startX+j] =
      * palette[ map[ y*4 + i ][ x*4 + j ] ] -- x,y are the transform
-     * block position in 4x4 units relative to the block top-left. */
+     * block position in 4x4 units relative to the block top-left.
+     * DFD: the map traversal stays full-res (symbol domain); the
+     * writes land on the half-res grid -- every even source pixel
+     * writes its half-pixel (runs duplicate harmlessly, boundaries
+     * resolve to the even sample). */
     int w = av1_tx_width[txSz], h = av1_tx_height[txSz];
-    for (int i = 0; i < h; i++) {
-        uint8_t *rp = base + (size_t)(startY + i) * stride + startX;
-        for (int j = 0; j < w; j++) {
-            rp[j] = (uint8_t)colors[map[y * 4 + i][x * 4 + j]];
+    /* round-12: per-plane fold -- the v6/v7 CHROMA runs at its CODED
+     * (native) geometry; keying this on the lane's fit_sh sent the
+     * chroma palette prediction through the half-res writes (both
+     * the position and the values wrong for a native chroma plane).
+     * Luma (the plane that folds) keeps the folded palette store. */
+    int sh = av1_pfit(d, plane);
+    int startXh = startX >> sh, startYh = startY >> sh;
+    if (!sh) {
+        for (int i = 0; i < h; i++) {
+            uint8_t *rp = base + (size_t)(startY + i) * stride + startX;
+            for (int j = 0; j < w; j++) {
+                rp[j] = (uint8_t)colors[map[y * 4 + i][x * 4 + j]];
+            }
+        }
+    } else {
+        /* DFD v8 (the twelfth round): fold the palette prediction's
+         * 2x2 quads (round-half-even), not the even-sample
+         * replicate. The replicate deviated from fold(native
+         * palette pred) by half the odd-even palette color delta
+         * wherever a palette edge crosses a quad (the same class of
+         * fit-luma wash the exact intra fold kills -- palette
+         * colors are uint8/in-range, so the quad average IS the
+         * exact fold). The pred_buf fill below (the exact-edge
+         * cache's native view) is unchanged; palette TUs WITH a
+         * residual are overwritten by reconstruct's exact intra
+         * fold (clip per native sample, then fold). */
+        for (int i = 0; i < h; i += 2) {
+            uint8_t *rp =
+                base + (size_t)(startYh + (i >> 1)) * stride + startXh;
+            int8_t *rq2 = (plane == 0 && d->ec_qres)
+                ? d->ec_qres
+                      + (size_t)(startYh + (i >> 1)) * d->ec_qres_stride
+                      + startXh
+                : NULL;
+            for (int j = 0; j < w; j += 2) {
+                int s = colors[map[y * 4 + i][x * 4 + j]] +
+                        colors[map[y * 4 + i][x * 4 + j + 1]] +
+                        colors[map[y * 4 + i + 1][x * 4 + j]] +
+                        colors[map[y * 4 + i + 1][x * 4 + j + 1]];
+                int v = (s + 2) >> 2;
+                if ((s & 3) == 2 && (v & 1)) v--;   /* half-to-even */
+                rp[j >> 1] = (uint8_t)v;
+                /* DFD v9: the palette quads' residue (skip palette
+                 * TUs stop here; a residual routes through
+                 * reconstruct's exact fold, which overwrites it). */
+                if (rq2) rq2[j >> 1] = (int8_t)(s - 4 * v);
+            }
+        }
+        /* exact-edge cache: the palette pred at native dims. The
+         * palette path bypasses av1_predict_intra's pred_buf, so
+         * fill it here (nec_write_recon reads pred_buf for the
+         * recon strips; the values match the map exactly), then
+         * record the pred-only boundary strips for skip/eob-0 TUs. */
+        {
+            int16_t *pb = av1_pred_buf();
+            for (int i = 0; i < h; i++)
+                for (int j = 0; j < w; j++)
+                    pb[(size_t)i * w + j] =
+                        (int16_t)colors[map[y * 4 + i][x * 4 + j]];
+            av1_pred_ec_strips(t, plane, startX, startY, w, h);
         }
     }
 }
@@ -3923,14 +4918,14 @@ static void transform_block(av1_tile_t *t, int plane, int baseX, int baseY,
                         haveBelowLeft);
 #endif
             AV1_PROF_ENTER(AV1_PROF_INTRA);
-            av1_predict_intra(d, plane, startX, startY, haveLeft, haveAbove,
+            av1_predict_intra(t, plane, startX, startY, haveLeft, haveAbove,
                               haveAboveRight, haveBelowLeft, mode,
                               log2W, log2H, &g_ictx);
             AV1_PROF_LEAVE();
             if (isCfl) {
                 AV1_PROF_ENTER(AV1_PROF_CFL);
                 av1_predict_chroma_from_luma(
-                    d, plane, startX, startY, txSz,
+                    t, plane, startX, startY, txSz,
                     plane == 1 ? t->CflAlphaU : t->CflAlphaV,
                     t->MaxLumaW, t->MaxLumaH);
                 AV1_PROF_LEAVE();
@@ -3949,7 +4944,7 @@ static void transform_block(av1_tile_t *t, int plane, int baseX, int baseY,
             bd_on = (e && *e) ? 1 : 0;
             bd_frame = e ? atoi(e) : 0;
         }
-        if (bd_on && d->frame_counter == bd_frame && bd_cnt < 4000) {
+        if (bd_on && d->frame_counter == bd_frame && bd_cnt < 400000) {
             bd_cnt++;
             int bw = av1_tx_width[txSz], bh = av1_tx_height[txSz];
             int st = plane == 0 ? d->y_stride : d->c_stride;
@@ -4323,6 +5318,29 @@ typedef struct rt_tile_s {
     int error;
     /* geometry the recon template needs */
     int MiRowStart, MiRowEnd, MiColStart, MiColEnd;
+    /* DFD exact-edge cache: GONE in the v1.0.6 final round -- both
+     * halves are decoder-global direct-mapped shadows
+     * (av1dec_t's ec_shadow / ec_colsh), written at
+     * tile-column-disjoint positions, so the band-parallel recon
+     * needs no per-tile cache state. */
+    /* region-gated recon (the v1.0.6 pipeline round): the per-band
+     * per-slot reference READ EXTENT (luma rows, exclusive, clamped
+     * to the frame), built ONCE by the tile's phase-1 worker at
+     * rt_tile_end (before the `produced` release store -- every
+     * band claimer then reads it behind the same acquire). Row 0 of
+     * the fence math: MC's (w+7)-window reads [y-3, y+h+3] around
+     * the MV-displaced block; +8 covers the chroma co-site mapping
+     * and the mv_scaling rounding (the fence is in LUMA rows and a
+     * chroma read at chroma row c needs the frontier past 2c+2);
+     * WARP adds 32 (the projection's displacement around the
+     * MV-translation estimate); OBMC applies the WINDOW'S worst MV
+     * at the band's bottom (the above/left neighbors' predictions
+     * overlap the block's top/left 16-32px, displaced by the
+     * NEIGHBOR's mv -- the neighbors are raster-earlier, i.e. band
+     * b-1 at the worst). All bounds are over-estimates by design:
+     * a late fence costs a little overlap, an early one would cost
+     * bit-exactness. */
+    uint16_t needRow[RT_MAX_BANDS][AV1_NUM_REF_FRAMES];
 } rt_tile_t;
 
 #define RTB_GARBAGE_MAX 256  /* capacities are retained across groups, so
@@ -4525,19 +5543,24 @@ static size_t arena_set_bytes(const rt_tile_t *L) {
          + (size_t)L->capPayload;
 }
 static long rt_arena_pool_budget(void) {
-    /* default 48 -> 192MB. The foundry's node ring
+    /* default 48 -> 192 -> 96MB. The foundry's node ring
      * rotates one instance per sample (FF_MAX_NODES deep); with a
      * ~10MB 4K arena set per instance the 48MB budget freed the
      * give-side of the rotation and the miss side re-grew from the
  * 1024 seed every sample -- the census measured ~12
      * rt_grow mallocs + ~12MB copy traffic per boss frame (default
-     * sync-drain pattern). 192MB covers the rotation window so
+     * sync-drain pattern). 192MB covered the rotation window so
      * steady state hits the pool; still byte-capped (hard bound),
      * still emptied at foundry stop / destroy, and BRAN_ARENAPOOL_MB
-     * remains the override. */
+     * remains the override. THE PACK-DOWN ROUND'S CUT to 96MB: the
+     * r16 host probe measured the pool's PEAK at 46.8MB over a
+     * 417-frame lead-22 pipe pass (the READY-transition gives moved
+     * the rotation to the pool and the takes come right back); 96
+     * keeps 2x margin over the measured peak while halving the
+     * worst-case idle bound -- the RAM round's budget math. */
     static long cap = -1;
     if (cap < 0) {
-        long mb = 192;
+        long mb = 96;
         const char *e = getenv("BRAN_ARENAPOOL_MB");
         if (e && atol(e) >= 0) mb = atol(e);
         cap = mb * 1024L * 1024L;
@@ -4676,6 +5699,22 @@ void av1_rt_board_release_arenas(rt_board_t *rb) {
     }
 }
 
+/* r25 -- force-error every tile on the board (the foundry teardown's
+ * active quiesce): the recon band runners, the replay loop and the
+ * rt_help claimers all poll their tile's error flag, so erroring
+ * every tile unparks any lane waiting on this board regardless of
+ * what kept it waiting.  Idempotent, lock-free, safe under the
+ * foundry's life lock. */
+void av1_rt_board_error_all(rt_board_t *rb) {
+    if (!rb) return;
+    int nt = rb->nTiles;
+    if (nt < 0) nt = 0;
+    if (nt > RT_MAX_TILES) nt = RT_MAX_TILES;
+    for (int i = 0; i < nt; i++) {
+        __atomic_store_n(&rb->tile[i].error, 1, __ATOMIC_RELAXED);
+    }
+}
+
 /* drain a board's retired arenas (reader-free points only: next
  * board_begin of the same instance, or the foundry node recycle) */
 void av1_rt_board_garbage_drain(rt_board_t *rb) {
@@ -4774,6 +5813,11 @@ static void rt_tile_begin(av1_tile_t *t, int slot) {
     if (!t->d->rtboard) { t->rlog = NULL; return; }
     rt_tile_t *L = &t->d->rtboard->tile[slot];
     t->rlog = L;
+    /* exact-edge cache: the v1.0.6 final round moved BOTH halves
+     * into decoder-global direct-mapped shadows (ec_shadow /
+     * ec_colsh in av1dec_t) -- tiles write tile-column-disjoint
+     * positions, so the band-parallel recon needs NO per-tile
+     * cache plumbing here anymore. */
     /* relaxed stores (rt_run_band / av1_rt_rows_done readers) */
     __atomic_store_n(&L->MiRowStart, t->MiRowStart, __ATOMIC_RELAXED);
     __atomic_store_n(&L->MiRowEnd, t->MiRowEnd, __ATOMIC_RELAXED);
@@ -4782,6 +5826,84 @@ static void rt_tile_begin(av1_tile_t *t, int slot) {
 }
 
 /* phase 1 finished (error or not): publish + mark */
+/* region-gated recon: build the tile's needRow table from the
+ * task log (the log is final here; the caller publishes it with the
+ * produced release store right after). Over-estimating bounds by
+ * construction -- see the needRow comment above. */
+static void rt_fence_build(av1dec_t *d, rt_tile_t *L) {
+    av1_frame_t *fr = &d->fr;
+    const int H = d->h > 0 ? d->h : fr->frame_height;
+    int nb = L->nBands;
+    if (nb > RT_MAX_BANDS) nb = RT_MAX_BANDS;
+    for (int b = 0; b < nb; b++)
+        for (int s = 0; s < AV1_NUM_REF_FRAMES; s++)
+            L->needRow[b][s] = 0;
+    if (!L->tasks || !L->nBands) return;
+    for (int b = 0; b < nb; b++) {
+        uint32_t t0 = L->bandFirst[b];
+        uint32_t t1 = (b + 1 < (uint32_t)L->nBands)
+                          ? L->bandFirst[b + 1]
+                          : L->nTasks;
+        if (t1 > L->nTasks) t1 = L->nTasks;
+        if (t0 > t1) t0 = t1;
+        /* the OBMC window: this band + the previous one (the above
+         * neighbors of the band's top rows live in band b-1); the
+         * left neighbors are same-band. */
+        uint32_t w0 = b > 0 ? L->bandFirst[b - 1] : t0;
+        if (w0 > t1) w0 = t0;
+        int wmax = 0;               /* window's worst |mv| in px */
+        int wslots = 0;             /* every slot the window reads */
+        int have_obmc = 0;
+        for (uint32_t i = w0; i < t1; i++) {
+            recon_task_t *t = &L->tasks[i];
+            for (int k = 0; k < 2; k++) {
+                int rf = t->RefFrame[k];
+                if (rf < AV1_LAST_FRAME) continue;
+                int slot = fr->ref_frame_idx[rf - AV1_LAST_FRAME];
+                if (slot < 0 || slot >= AV1_NUM_REF_FRAMES) continue;
+                wslots |= 1 << slot;
+                int mvy = t->Mv[k].row >> 3;
+                if (mvy < 0) mvy = -mvy;
+                if (mvy > wmax) wmax = mvy;
+            }
+            if (t->is_inter && t->motion_mode == 1) have_obmc = 1;
+        }
+        int sbMi = d->seq.use_128x128_superblock ? 32 : 16;
+        int band_bot = (b + 1) * sbMi * AV1_MI_SIZE;
+        if (band_bot > H) band_bot = H;
+        for (uint32_t i = t0; i < t1; i++) {
+            recon_task_t *t = &L->tasks[i];
+            if (!t->is_inter) continue;
+            for (int k = 0; k < 2; k++) {
+                int rf = t->RefFrame[k];
+                if (rf < AV1_LAST_FRAME) continue;
+                int slot = fr->ref_frame_idx[rf - AV1_LAST_FRAME];
+                if (slot < 0 || slot >= AV1_NUM_REF_FRAMES) continue;
+                int bot = t->MiRow * AV1_MI_SIZE + t->bh4 * AV1_MI_SIZE
+                          + (t->Mv[k].row >> 3) + 3 + 8;
+                if (t->motion_mode == 2) bot += 32;   /* WARP */
+                if (bot < 0) bot = 0;
+                if (bot > H) bot = H;
+                if ((int)L->needRow[b][slot] < bot)
+                    L->needRow[b][slot] = (uint16_t)bot;
+            }
+        }
+        if (have_obmc && wslots) {
+            /* the OBMC overlap prediction reads at the CURRENT
+             * band's rows displaced by the NEIGHBOR's mv (worst of
+             * the window) with the subpel taps: bound every slot
+             * the window references. */
+            int ob = band_bot + wmax + 3 + 8;
+            if (ob > H) ob = H;
+            if (ob < 0) ob = 0;
+            for (int s = 0; s < AV1_NUM_REF_FRAMES; s++)
+                if ((wslots >> s) & 1)
+                    if ((int)L->needRow[b][s] < ob)
+                        L->needRow[b][s] = (uint16_t)ob;
+        }
+    }
+}
+
 static void rt_tile_end(av1_tile_t *t, int error) {
     rt_tile_t *L = t->rlog;
     if (!L) return;
@@ -4792,6 +5914,9 @@ static void rt_tile_end(av1_tile_t *t, int error) {
         __atomic_store_n(&L->error, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&L->published, 1, __ATOMIC_RELEASE);
     } else {
+        /* region-gated recon: the fence table rides the same
+         * release (the task log is final at this point) */
+        rt_fence_build(t->d, L);
         /* release-store: publishes this tile's bands (bandFirst /
          * nTasks / the task+TU+coeff logs were written before) */
         __atomic_store_n(&L->produced, (uint32_t)L->nBands,
@@ -5463,14 +6588,14 @@ static void recon_block(av1_tile_t *wt, const recon_task_t *rt_in,
                         haveBelowLeft);
 #endif
             AV1_PROF_ENTER(AV1_PROF_INTRA);
-            av1_predict_intra(d, plane, startX, startY, haveLeft, haveAbove,
+            av1_predict_intra(wt, plane, startX, startY, haveLeft, haveAbove,
                               haveAboveRight, haveBelowLeft, mode,
                               log2W, log2H, &g_ictx);
             AV1_PROF_LEAVE();
             if (isCfl) {
                 AV1_PROF_ENTER(AV1_PROF_CFL);
                 av1_predict_chroma_from_luma(
-                    d, plane, startX, startY, txSz,
+                    wt, plane, startX, startY, txSz,
                     plane == 1 ? wt->CflAlphaU : wt->CflAlphaV,
                     wt->MaxLumaW, wt->MaxLumaH);
                 AV1_PROF_LEAVE();
@@ -5594,14 +6719,24 @@ static void rt_run_band(av1_tile_t *wt, rt_tile_t *L, int band) {
     wt->MiRowEnd = __atomic_load_n(&L->MiRowEnd, __ATOMIC_RELAXED);
     wt->MiColStart = __atomic_load_n(&L->MiColStart, __ATOMIC_RELAXED);
     wt->MiColEnd = __atomic_load_n(&L->MiColEnd, __ATOMIC_RELAXED);
+    /* exact-edge cache: nothing to rebind in the final round -- the
+     * shadows are decoder-global direct-mapped buffers. */
     recon_task_t *tasks = __atomic_load_n(&L->tasks, __ATOMIC_RELAXED);
+    /* r25 -- this band's ABSOLUTE wall deadline: a LOCAL stamp (NOT
+     * the tile's unit_t0, which the entropy phase stamped and which
+     * may be arbitrarily stale by recon time on a gated node).  A
+     * band is a bounded task set; ten seconds of wall time is a
+     * wedge by definition, whatever the global progress clock says
+     * (the partial-wedge shape keeps it alive). */
+    long long band_t0 = av1_progress_now_ms();
     for (uint32_t i = b0; i < b1; i++) {
         /* the replay can wedge on garbage task records (the
          * post-jump desync class). Stamped per task; a wedged replay
          * drains out through the watchdog with the tile errored. */
         if ((i & 63) == 0) {
             extern int av1_progress_dead(void);
-            if (av1_progress_dead()) {
+            if (av1_progress_dead() ||
+                av1_progress_now_ms() - band_t0 > 10000) {
                 __atomic_store_n(&L->error, 1, __ATOMIC_RELAXED);
                 wt->d->err = 1;
                 return;
@@ -5621,7 +6756,7 @@ static void rt_run_band(av1_tile_t *wt, rt_tile_t *L, int band) {
             int sbp4 = d->seq.use_128x128_superblock ? 32 : 16;
             unsigned long long h = 1469598103934665603ULL;
             int y0 = r * AV1_MI_SIZE, y1 = y0 + sbp4 * AV1_MI_SIZE;
-            if (y1 > d->fr.frame_height) y1 = d->fr.frame_height;
+            if (y1 > d->h) y1 = d->h;   /* DFD: pixel-domain clamp */
             int x0 = L->MiColStart * AV1_MI_SIZE,
                 x1 = L->MiColEnd * AV1_MI_SIZE;
             for (int y = y0; y < y1; y++)
@@ -5874,7 +7009,14 @@ static void compute_prediction(av1_tile_t *t) {
             g_ictx.avail_u_chroma = t->AvailUChroma;
             g_ictx.avail_l_chroma = t->AvailLChroma;
             AV1_PROF_ENTER(AV1_PROF_INTRA);
-            av1_predict_intra(d, plane, baseX, baseY,
+            /* DFD v3: predict at the block's NATIVE geometry,
+             * pred-only (no plane fold / strips); preload the v3
+             * scratch so the inter blend reads the true native
+             * intra pred as pred1. */
+            int v3ii = (d->fit_sh && d->dfd_v3)
+                     || av1_dfd_v10_plane(d, plane);
+            if (v3ii) d->dfd3_nostore = 1;
+            av1_predict_intra(t, plane, baseX, baseY,
                               plane == 0 ? t->AvailL : t->AvailLChroma,
                               plane == 0 ? t->AvailU : t->AvailUChroma,
                               t->BlockDecoded[plane]
@@ -5884,6 +7026,12 @@ static void compute_prediction(av1_tile_t *t) {
                                   [(subBlockMiRow >> subY) + num4x4H + 1]
                                   [(subBlockMiCol >> subX) - 1 + 1],
                               mode, log2W, log2H, &g_ictx);
+            if (v3ii) {
+                d->dfd3_nostore = 0;
+                av1_inter_v3_preset(plane, baseX, baseY,
+                                    1 << log2W, 1 << log2H,
+                                    av1_pred_buf());
+            }
             AV1_PROF_LEAVE();
         }
         if (t->is_inter) {
@@ -6364,16 +7512,21 @@ static void decode_block(av1_tile_t *t, int r, int c, int subSize) {
 #endif
 }
 
+/* r25 -- the unit's absolute-deadline verdict lives at the top of
+ * this file (av1_tile_unit_dead): every in-tile spin calls it in
+ * addition to the global progress clock. */
 static void decode_partition(av1_tile_t *t, int r, int c, int bSize) {
     { extern volatile int g_av1_site; g_av1_site = 33; }
     /* per-block watchdog stamp (the wedge lives INSIDE one SB --
      * a per-block stamp+check converts any block-level runaway into
      * the tile-error exit). Every 16 blocks: the stamp only feeds a
-     * 2.5-10s budget, so the granularity is free. */
+     * 2.5-10s budget, so the granularity is free.  (r25: the check
+     * is progress-dead OR unit-dead -- the absolute leg survives a
+     * partial wedge that keeps the global clock alive.) */
     {
         static unsigned s246_ctr;
         if ((++s246_ctr & 15) == 0) {
-            if (av1_progress_dead()) {
+            if (av1_progress_dead() || av1_tile_unit_dead(t)) {
                 t->error = 1;
                 t->d->err = 1;
                 return;
@@ -6965,6 +8118,14 @@ static void grid_zero_advance(av1_tile_t *t, int r) {
 static void decode_tile(av1_tile_t *t) {
     av1dec_t *d = t->d;
     av1_mi_grid_t *g = &d->mi;
+    /* r25 -- the unit's absolute-entry stamp: every in-tile spin
+     * below reads this (via av1_tile_unit_dead) so a partial wedge
+     * (the global progress clock kept alive by OTHER nodes) cannot
+     * keep a garbage-state tile looping forever.  Ten seconds of
+     * WALL time per tile is two orders past the heaviest legit tile
+     * (a 4K keyframe tile is ~100-200ms); the deadline only ever
+     * fires on the wedge class. */
+    t->unit_t0 = av1_progress_now_ms();
 #ifdef BRAN_TELEM
     /* LOG2: census zeroed per tile (plain fields, owning lane
      * writes; decode_tile exit flushes them + the tile P1 wall into
@@ -7020,11 +8181,13 @@ static void decode_tile(av1_tile_t *t) {
         /* the watchdog -- a decode that makes no progress for
          * the whole budget is wedged on garbage state (the wedge
          * class); ERR the tile and drain out through the error
-         * semantics instead of spinning forever. */
+         * semantics instead of spinning forever.  (r25: + the
+         * unit's ABSOLUTE wall deadline -- the partial-wedge
+         * shape keeps the global clock alive.) */
         {
             extern int av1_progress_dead(void);
             extern void av1_progress_stamp(void);
-            if (av1_progress_dead()) {
+            if (av1_progress_dead() || av1_tile_unit_dead(t)) {
                 t->error = 1;
                 t->d->err = 1;
                 break;
@@ -7070,8 +8233,8 @@ static void decode_tile(av1_tile_t *t) {
                 unsigned long long h = 1469598103934665603ULL;
                 int px0 = c * AV1_MI_SIZE, py0 = r * AV1_MI_SIZE;
                 int sbp = d->seq.use_128x128_superblock ? 128 : 64;
-                for (int y = py0; y < py0 + sbp && y < d->fr.frame_height; y++)
-                    for (int x = px0; x < px0 + sbp && x < d->fr.frame_width; x++) {
+                for (int y = py0; y < py0 + sbp && y < d->h; y++)   /* DFD: pixel domain */
+                    for (int x = px0; x < px0 + sbp && x < d->w; x++) {
                         h ^= d->cur[0][(size_t)y * d->y_stride + x];
                         h *= 1099511628211ULL;
                     }
@@ -7118,7 +8281,7 @@ static void decode_tile(av1_tile_t *t) {
             /* inline mode: the SB row strip is final right here */
             unsigned long long h = 1469598103934665603ULL;
             int y0 = r * AV1_MI_SIZE, y1 = y0 + sbSize4 * AV1_MI_SIZE;
-            if (y1 > d->fr.frame_height) y1 = d->fr.frame_height;
+            if (y1 > d->h) y1 = d->h;   /* DFD: pixel-domain clamp */
             int x0 = t->MiColStart * AV1_MI_SIZE,
                 x1 = t->MiColEnd * AV1_MI_SIZE;
             for (int y = y0; y < y1; y++)
@@ -7198,6 +8361,9 @@ static void decode_tile(av1_tile_t *t) {
 typedef struct {
     uint8_t *above_level[3], *above_dc[3], *above_seg;
     uint8_t *left_level[3], *left_dc[3], *left_seg;
+    /* exact-edge cache: NO per-worker state in the v1.0.6 final
+     * round -- both halves are decoder-global direct-mapped
+     * shadows (av1dec_t's ec_shadow / ec_colsh). */
     int cols, rows;   /* allocated mi dims (mi_cols+16 / mi_rows+16) */
 } av1_tile_scratch_t;
 
@@ -7231,7 +8397,8 @@ static int av1_tp_scratch(av1dec_t *d, int slot, av1_tile_t *t) {
         if (s->above_seg && s->left_seg) {
             for (int p = 0; p < 3; p++)
                 if (!s->above_level[p] || !s->above_dc[p] ||
-                    !s->left_level[p] || !s->left_dc[p]) { s->cols = s->rows = 0; return 0; }
+                    !s->left_level[p] || !s->left_dc[p])
+                    { s->cols = s->rows = 0; return 0; }
             s->cols = cols; s->rows = rows;
         } else return 0;
     }
@@ -9037,6 +10204,8 @@ void av1_rt_board_free(av1dec_t *d) {
         if (RB->tile[i].tus) free(RB->tile[i].tus);
         if (RB->tile[i].coeffs) free(RB->tile[i].coeffs);
         if (RB->tile[i].payload) free(RB->tile[i].payload);
+        /* DFD exact-edge cache: decoder-global shadows, freed with
+         * the decoder (av1dec_destroy) -- nothing per-tile here. */
     }
     /* retired arenas are per-board now -- free them here too
      * (destroy-time: every reader of this instance is joined) */
@@ -9418,6 +10587,36 @@ int av1ff_p1_tile(av1dec_t *d, int lane, const av1_tp_desc_t *ds,
  * the number of bands completed (0 = nothing claimable right now).
  * `lane` supplies the template tile context (its geometry is set per
  * band from the board). */
+/* region-gated recon: is band `b` of tile L allowed to run now?
+ * Every slot this band READS must have its writer's filtered
+ * frontier past the band's read extent. Non-blocking: 0 = not yet
+ * (the scan moves on; the LF thread's per-band publishes re-wake
+ * the lanes). Only consulted when d->rgate_on (the foundry's
+ * region-gated nodes; the bind seeded fence_seq per slot). */
+static int rt_band_fence_ok(av1dec_t *d, rt_tile_t *L, int b) {
+    static long rg_blocks = 0;
+    if (b < 0 || b >= RT_MAX_BANDS) return 1;
+    for (int s = 0; s < AV1_NUM_REF_FRAMES; s++) {
+        int need = L->needRow[b][s];
+        if (!need) continue;
+        int ws = d->fence_seq[s];
+        if (ws < 0) continue;      /* slot bound from the bank: final */
+        int fr = av1ff_frontier_rows(ws);
+        if (fr >= 0 && fr < need) {
+            if ((++rg_blocks & 0xFFFF) == 1) {
+                static int dbg = -1;
+                if (dbg < 0) dbg = getenv("RGATE_DEBUG") ? 1 : 0;
+                if (dbg)
+                    fprintf(stderr, "RGATE block #%ld band=%d "
+                            "slot=%d need=%d fr=%d\n",
+                            rg_blocks, b, s, need, fr);
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int av1ff_recon_once(av1dec_t *d, int lane) {
     rt_board_t *RB = d->rtboard;
     /* this runs on EVERY foundry scan pass (thousands/sec) --
@@ -9459,6 +10658,13 @@ int av1ff_recon_once(av1dec_t *d, int lane) {
                     __atomic_load_n(&L->done, __ATOMIC_ACQUIRE);
                 if (dprev < b) break;
             }
+            /* region-gated recon: the band's reference fence (the
+             * writer's filtered frontier past the band's read
+             * extent). Break (not spin): the claiming lane moves on
+             * to other work; the LF thread's per-band publishes
+             * re-wake the scan. */
+            if (d->rgate_on && !rt_band_fence_ok(d, L, (int)b))
+                break;
             if (__sync_bool_compare_and_swap(&L->cursor, b, b + 1)) {
                 /* prep the template (per-band geometry comes from the
                  * board inside rt_run_band; scratch must be clean) */
@@ -9482,12 +10688,12 @@ int av1ff_recon_once(av1dec_t *d, int lane) {
                     if (hr0 < L->MiRowStart) hr0 = L->MiRowStart;
                     if (hr1 > L->MiRowEnd) hr1 = L->MiRowEnd;
                     int y0 = hr0 * AV1_MI_SIZE, y1 = hr1 * AV1_MI_SIZE;
-                    if (y1 > d->fr.frame_height)
-                        y1 = d->fr.frame_height;
+                    if (y1 > d->h)
+                        y1 = d->h;   /* DFD: pixel-domain clamp */
                     int x0 = L->MiColStart * AV1_MI_SIZE;
                     int x1 = L->MiColEnd * AV1_MI_SIZE;
-                    if (x1 > d->fr.frame_width)
-                        x1 = d->fr.frame_width;
+                    if (x1 > d->w)
+                        x1 = d->w;   /* DFD: pixel-domain clamp */
                     unsigned long long rh = 1469598103934665603ULL;
                     for (int y = y0; y < y1; y++)
                         for (const uint8_t *p = d->cur[0] +
@@ -10042,6 +11248,59 @@ int av1_decode_tile_group(av1dec_t *d, const uint8_t *data, int size) {
 void av1_apply_loop_filters(av1dec_t *d) {
     extern void av1_loop_filter_frame(av1dec_t *d);
     if (getenv("AV1_NO_LF")) return;   /* diagnostic: disable in-loop filters */
+    /* DFD: the in-loop filters are display-justified SKIPPED on the
+     * folded lanes -- at >=2x monitor downscale the deblock/CDEF
+     * deltas (1..4-pel-scale corrections) average out under the
+     * present-side 2x2 fold, and the half-res pixel grid makes their
+     * full-res edge walks meaningless anyway. The filter-stage node
+     * still completes (instantly) so the foundry state machine is
+     * untouched. THE V6 FAMILY OVERRIDES THE SKIP (the seventh
+     * field report): the v4 round proved the chroma LF-skip is a
+     * compounding prediction delta (the field's bleed) -- the v6
+     * lane runs the LUMA filters folded at fit geometry and the
+     * CHROMA filters at their coded/native size, and DFD v7 (the
+     * eleventh round) runs CHROMA-ONLY (the luma deblock/CDEF/LR
+     * are keyed off by av1_lf_luma_off: the tenth round's full-clip
+     * gate measured the chroma LF-skip compounding through the deep
+     * GOPs -- U MAD 2.67 -> 11.16 at +0.13/frame -- while the v6
+     * round measured the FOLDED LUMA filters as MAD 0.20 of picture
+     * movement for 3x the native filter cost; v7 keeps the v2-class
+     * speed by skipping exactly the part that buys nothing and runs
+     * the part the chroma reference chain needs).
+     * ROUND 13 (the v2-v3 speed round): the chroma-only LF at CODED
+     * geometry cost ~11ms/frame on the 2-core box (deblock ~645 +
+     * cdef ~1520ms per 168 frames -- 25% of the v7 pipe wall; v2
+     * pays ZERO: this gate returns before it). THE ROUND'S A/B
+     * MEASUREMENT (120-frame sync differential vs the v4 reference,
+     * sealed clip): NOCLF Y=1.55 U=4.16 V=2.19 vs CLF Y=1.55
+     * U=4.11 V=2.12 -- the chroma filters move the picture by
+     * ~0.05 MAD chroma (the 11th round's 0.0006-slope finding holds
+     * on the round-12 fixed lane), nowhere near worth 25% of the
+     * wall. THE DEFAULT IS NOW THE V2-CLASS WHOLE-FRAME SKIP under
+     * v7 (the field's directive: DisplayFit at v2-v3 speed);
+     * BRAN_V7CLF=1 restores the chroma-only filter lane as the A/B
+     * twin. */
+    if (d->fit_sh && !d->dfd_v6) return;
+    /* THE R16 CHROMA-DEBLOCK ARM: under the v10 lane the chroma
+     * DEBLOCK runs in-chain (the tail closure -- the filtered chroma
+     * enters the reference slots at the pixel commit, killing the
+     * +0.0003..0.0009/frame compounding slope the field reported as
+     * the remaining "very slight color bleeding"; +3.9ms/4K-frame
+     * measured, the CDEF + LR stay skipped). The arm takes
+     * precedence over the v7 whole-frame skip below; BRAN_NOV10DB=1
+     * restores the fifteenth-round posture; BRAN_V7CLF=1 (the full
+     * chroma-LF twin) still selects its own path for A/B. Falls
+     * through to av1_loop_filter_frame: the deblock block runs
+     * chroma-only (av1_lf_luma_off keys the luma off) and the
+     * CDEF/LR sections carry the arm's own skip. */
+    if (d->fit_sh && d->dfd_v7 && !d->dfd_v3 && !d->lf_clf_db) {
+        /* v7: the round-13 default skips the whole frame (the v2
+         * LF posture); BRAN_V7CLF=1 runs the chroma-only filters */
+        static int v7clf = -1;
+        if (v7clf < 0)
+            v7clf = getenv("BRAN_V7CLF") ? 1 : 0;
+        if (!v7clf) return;
+    }
     if (getenv("AV1_DUMP_PRELF")) {
         /* dump the pre-filter reconstruction for filter-vs-recon triage */
         char nm[128];

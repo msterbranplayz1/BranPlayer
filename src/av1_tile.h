@@ -698,6 +698,23 @@ typedef struct {
 
     int error;
 
+    /* r25 -- THE ABSOLUTE UNIT DEADLINE.  decode_tile stamps this
+     * at entry; every in-tile spin (the coefficient loop, the
+     * partition walk, the row watchdog, the task replay) checks it
+     * IN ADDITION to the global progress clock.  Why both: the
+     * progress clock is GLOBAL -- a partial wedge (one node's
+     * dependency graph dead while OTHER nodes keep decoding and
+     * stamping) keeps the clock alive forever, so a progress-only
+     * bound never fires (the exact failure the LF-drain loop's own
+     * absolute cap documents).  A tile that runs longer than the
+     * deadline in WALL TIME is a wedge by definition, whatever the
+     * rest of the process is doing.  Plain long long, no atomics:
+     * written once by the owning lane at unit entry, read back by
+     * the same lane (or, at teardown, force-bumped to 0 by the
+     * join's active quiesce -- a torn read there only flips the
+     * verdict to "wedged", the safe direction). */
+    long long unit_t0;
+
     /* LOG2 census (BRAN_TELEM builds only; plain stores, no
      * atomics -- the owning lane is the only writer and the flush
      * to the sample slot is one atomic add per TILE at exit):
@@ -724,6 +741,43 @@ typedef struct {
      * replay's scatter loop from its captured records -- both before
      * reconstruct().  In the prefix, so the per-tile zero clears it. */
     int32_t dq_rows;
+
+    /* ---- DFD exact-edge cache (the v1.0.6 bleed round) --------------
+     * DisplayFit decodes the pixel domain at half res, but AV1's
+     * intra prediction reads BOUNDARY rows/cols of the reconstructed
+     * neighborhood at FULL res. The half plane only stores the 2x2
+     * area-average of each native sample quad, so an edge gathered
+     * from it mixes the boundary-adjacent native row (2y-1 / col
+     * 2x-1) 50/50 with the one-farther row/col (2y-2 / 2x-2). With
+     * residual-bearing recon those two native rows differ by the
+     * residual's per-sample AC, so every intra block's prediction DC
+     * inherited half of it -- and the causal DC_PRED chain
+     * accumulated the error into the per-region DC drift the field
+     * reported as color bleeding (keyframe luma MAD 14 with a
+     * -16 top-to-bottom DC drift; the same frame with TRUE native
+     * edges measures 0.15).
+     *
+     * THE ROW HALF lives in the decoder: av1dec_t's ec_shadow
+     * (the ODD-ROW SHADOW -- every odd native row, direct-mapped,
+     * written span-wise by each TU's FULL odd-row strips: the corner
+     * sample (2x-1, 2y-1) and the above-right reach read INTERIOR
+     * rows of taller above/above-left neighbors, so a
+     * bottom-row-only store left them at the 128 alloc fill and every
+     * mixed-height partition poisoned its downstream chain).
+     *
+     * THE COL HALF lives in the decoder too (the v1.0.6 final
+     * round): av1dec_t's ec_colsh (the ODD-COL SHADOW -- every odd
+     * native col at EVERY native row, direct-mapped, written full-
+     * height by each TU's right-col strip). The per-tile rolling
+     * single-column cache it replaced served FOREIGN values
+     * whenever the raster Z-order (TL,TR,BL,BR) or a mixed-height
+     * band separated a left col from its last write -- the BL/BR
+     * blocks read whole-parent-widths-stale columns. Direct mapping
+     * has no such class, and being decoder-global it carries NO
+     * per-tile plumbing: tiles write tile-column-disjoint positions,
+     * so band-parallel stores are race-free. NULL = the legacy
+     * half-plane gather (the whole story for the native lane,
+     * byte-identical). */
 
     /* ---- diet boundary: everything below is NOT zeroed at tile
      * start (AV1_TILE_POISON battery proven read-after-write). The
@@ -806,5 +860,39 @@ void av1_predict_inter(av1_tile_t *t, int plane, int x, int y,
                        int w, int h, int cand_row, int cand_col);
 int av1_has_overlappable_candidates(av1_tile_t *t);
 void av1_find_warp_samples(av1_tile_t *t, int *num_samples);
+
+/* av1_pred.c -- the intra entries take the tile context for the DFD
+ * exact-edge cache (the v1.0.6 bleed round; see the ec_row field
+ * block above). av1_rt_split_default stays here too (it was
+ * declared from av1_internal.h before the move). */
+void av1_predict_intra(av1_tile_t *t, int plane, int x, int y,
+                       int have_left, int have_above,
+                       int have_above_right, int have_below_left,
+                       int mode, int log2w, int log2h,
+                       const av1_intra_ctx_t *ictx);
+int av1_rt_split_default(void);
+void av1_predict_chroma_from_luma(av1_tile_t *t, int plane,
+                                  int start_x, int start_y, int tx_sz,
+                                  int alpha, int max_luma_w,
+                                  int max_luma_h);
+/* DFD exact-edge cache: the current thread's TU prediction buffer
+ * (av1_tile.c's recon-side strip write reads it while the TU's
+ * prediction is still live), the pred-side boundary strip write used
+ * by the fold-store, the CfL amendment, and the palette path, and
+ * the row-slot helpers every row-cache writer/read goes through (the
+ * two-slot tagged design lives in the ec_row field block above). */
+int16_t *av1_pred_buf(void);
+/* DFD v3: the live native-geometry inter pred (nec_write_recon's
+ * true-odd inter writes) + the interintra scratch preload. */
+const uint8_t *av1_inter_v3_pred(int plane, int *x, int *y, int *w,
+                                 int *h);
+void av1_inter_v3_preset(int plane, int x, int y, int w, int h,
+                         const int16_t *pred_native);
+void av1_pred_ec_strips(av1_tile_t *t, int plane, int x, int y,
+                        int w, int h);
+/* the odd-row shadow accessors (direct-mapped; NULL when the fit
+ * lane is off or the row is out of the shadow's range) */
+const uint8_t *av1_pred_ec_row_find(av1dec_t *d, int plane, int rowY);
+uint8_t *av1_pred_ec_row_slot(av1dec_t *d, int plane, int rowY);
 
 #endif

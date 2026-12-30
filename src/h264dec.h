@@ -22,6 +22,13 @@ int h264dec_decode_frame(h264dec_t *dec, const uint8_t *data, size_t size,
 int h264dec_reorder_active(const h264dec_t *dec);
 void h264dec_flush(h264dec_t *dec);   /* EOS tailout (reorder streams) */
 
+/* the v1.0.6 refusal lane: the last out-of-scope reason an SPS/PPS
+ * parse set ("" when the last parse succeeded).  The open probe reads
+ * it to TELL the user WHY a video track fell back to audio mode
+ * instead of failing silently ("resolution exceeds the decoder cap",
+ * "chroma is not 4:2:0", "interlaced video", ...). */
+const char *h264_last_refusal(void);
+
 void h264dec_destroy(h264dec_t *dec);
 
 #ifdef __cplusplus
